@@ -939,6 +939,21 @@ describe("API Routes", () => {
       expect(res.body.error).toBe("Subscription not found");
     });
 
+    it("maps P2025 on an update to 404 when the row existed at lookup time and vanished before the update", async () => {
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      mockedPrisma.alertSubscription.findFirst.mockResolvedValueOnce({ channel: "SLACK", config: {} });
+      const notFound = Object.assign(new Error("Record to update not found."), { code: "P2025" });
+      mockedPrisma.alertSubscription.update.mockRejectedValueOnce(notFound);
+
+      const res = await app
+        .put("/api/v1/subscriptions/vanished-sub")
+        .set("Authorization", "Bearer sess_admin")
+        .send({ channel: "SLACK" });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe("Subscription not found");
+    });
+
     it("maps P2025 on a delete to 404 (DELETE /subscriptions/:id)", async () => {
       mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       const notFound = Object.assign(new Error("Record to delete does not exist."), { code: "P2025" });
