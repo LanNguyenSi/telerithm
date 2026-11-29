@@ -1180,7 +1180,7 @@ set_caps 550000 default
 # timestamp; the 10 lines after it must start from an empty tracked size. A
 # held send that keeps the old size splits the next lines early (about 608 KB
 # would be tracked) and sends an extra request.
-LOGS32="${SCRATCH}/logs33.txt"
+LOGS32="${SCRATCH}/logs32.txt"
 : > "${LOGS32}"
 i=0
 while [ "${i}" -lt 60 ]; do
@@ -1188,7 +1188,7 @@ while [ "${i}" -lt 60 ]; do
   printf '2026-06-01T00:03:%02d.000000000Z %s\n' "${i}" "$(pad_msg "${E32_TAG}" 10000)" >> "${LOGS32}"
   i=$((i + 1))
 done
-STATE32="${SCRATCH}/state33"
+STATE32="${SCRATCH}/state32"
 STUB_LOG_FILE="${LOGS32}" run_collector TELERITHM_STATE_DIR="${STATE32}"
 if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "50" ] \
   && [ "$(cap_last_len)" = "10" ] && [ "$(max_body)" -le "${BCAP}" ] \
@@ -1363,6 +1363,20 @@ STUB_LOG_FILE="${LOGS36C}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state36
 if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "7" ] && [ "$(max_body)" -le "${DBC}" ]; then
   ok "byte cap override 'abc' is ignored: nine 1 MiB lines still split 7 + 2 at the default cap"
 else bad "byte cap override 'abc' at the default cap: rc=${RC} batches=$(batches) first=$(first_batch_len) max=$(max_body) out=${OUT}"; fi
+
+# An override above the default must not raise a cap past the backend limits:
+# a byte cap of 99999999 leaves the nine 1 MiB lines split 7 + 2, and a message
+# cap of twice the default still cuts a line just over the default.
+STUB_LOG_FILE="${LOGS36C}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state36d" COLLECTOR_TEST_MAX_INGEST_BYTES=99999999
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "7" ] && [ "$(max_body)" -le "${DBC}" ]; then
+  ok "byte cap override above the default is ignored: nine 1 MiB lines still split 7 + 2"
+else bad "byte cap override above the default: rc=${RC} batches=$(batches) first=$(first_batch_len) max=$(max_body) out=${OUT}"; fi
+LOGS36E="${SCRATCH}/logs36e.txt"
+printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "s" $((DMC + 10)))" > "${LOGS36E}"
+STUB_LOG_FILE="${LOGS36E}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state36e" COLLECTOR_TEST_MAX_MESSAGE_BYTES=$((DMC * 2))
+if [ "${RC}" -eq 0 ] && [ "$(jq -s -r '.[0].logs[0].message | length' "${STUB_CURL_LOG}")" = "$((DMC + ${#SUFFIX}))" ]; then
+  ok "message cap override above the default is ignored: a line just over the default is still cut"
+else bad "message cap override above the default: rc=${RC} len=$(jq -s -r '.[0].logs[0].message | length' "${STUB_CURL_LOG}") out=${OUT}"; fi
 
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"

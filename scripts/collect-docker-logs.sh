@@ -64,12 +64,16 @@ MAX_INGEST_BYTES=8388608
 MAX_MESSAGE_BYTES=1048576
 # Test-only overrides: scripts/collect-docker-logs.test.sh sets these so its
 # large-line cases reach the same branches with small fixtures. They are not a
-# user setting. Only a positive decimal integer (at most 15 digits) is taken;
-# an empty, non-numeric, zero or oversized value leaves the default above.
-if [[ "${COLLECTOR_TEST_MAX_INGEST_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+# user setting. Only a positive decimal integer (at most 15 digits) that does
+# not exceed the default is taken, so an override can lower a cap but never
+# raise it past the backend limits; an empty, non-numeric, zero, oversized or
+# larger-than-default value leaves the default above.
+if [[ "${COLLECTOR_TEST_MAX_INGEST_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]] \
+  && [ "${COLLECTOR_TEST_MAX_INGEST_BYTES}" -le "${MAX_INGEST_BYTES}" ]; then
   MAX_INGEST_BYTES="${COLLECTOR_TEST_MAX_INGEST_BYTES}"
 fi
-if [[ "${COLLECTOR_TEST_MAX_MESSAGE_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+if [[ "${COLLECTOR_TEST_MAX_MESSAGE_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]] \
+  && [ "${COLLECTOR_TEST_MAX_MESSAGE_BYTES}" -le "${MAX_MESSAGE_BYTES}" ]; then
   MAX_MESSAGE_BYTES="${COLLECTOR_TEST_MAX_MESSAGE_BYTES}"
 fi
 

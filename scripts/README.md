@@ -147,7 +147,8 @@ where it stopped instead of replaying the container history:
   becomes U+FFFD, and the API fingerprints the truncated text, not the
   original). The two caps can be lowered for the test suite through
   `COLLECTOR_TEST_MAX_INGEST_BYTES` and `COLLECTOR_TEST_MAX_MESSAGE_BYTES`
-  (only a positive decimal integer is taken, anything else leaves the default);
+  (only a positive decimal integer up to the default is taken, anything else,
+  including a larger value, leaves the default);
   they exist so `scripts/collect-docker-logs.test.sh` can use small fixtures and
   are not a setting for users.
 - Follow mode (`TELERITHM_FOLLOW=true`, the systemd setup below) passes
