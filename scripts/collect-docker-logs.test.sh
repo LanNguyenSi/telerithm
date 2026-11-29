@@ -1347,6 +1347,23 @@ for v36 in '' abc 0 -5 12x 007 1e6 ' 100000' 1000000000000000; do
   else bad "message cap override '${v36}': rc=${RC} len=$(jq -s -r '.[0].logs[0].message | length' "${STUB_CURL_LOG}") out=${OUT}"; fi
 done
 
+# A non-numeric byte cap override must leave the real default in force, not just
+# differ from a small cap: nine lines of 1 MiB do not fit one request at the
+# default 8 MiB cap (seven per request), but a cap taken as the text "abc" would
+# never split them.
+LOGS36C="${SCRATCH}/logs36c.txt"
+: > "${LOGS36C}"
+i=0
+while [ "${i}" -lt 9 ]; do
+  printf -v E36_TAG 'r%02d ' "${i}"
+  printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E36_TAG}" "${DMC}")" >> "${LOGS36C}"
+  i=$((i + 1))
+done
+STUB_LOG_FILE="${LOGS36C}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state36c" COLLECTOR_TEST_MAX_INGEST_BYTES=abc
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "7" ] && [ "$(max_body)" -le "${DBC}" ]; then
+  ok "byte cap override 'abc' is ignored: nine 1 MiB lines still split 7 + 2 at the default cap"
+else bad "byte cap override 'abc' at the default cap: rc=${RC} batches=$(batches) first=$(first_batch_len) max=$(max_body) out=${OUT}"; fi
+
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"
 [ "${FAIL}" -eq 0 ]
