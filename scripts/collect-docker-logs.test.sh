@@ -778,6 +778,18 @@ if [ -n "${S23_SCRIPT_CAP}" ] && [ -n "${S23_API_CAP}" ] \
   && [ "${S23_SCRIPT_CAP}" = "${S23_API_CAP}" ]; then
   ok "cap drift pin: the script's MAX_INGEST_BATCH (${S23_SCRIPT_CAP}) equals the API's MAX_INGEST_BATCH (${S23_API_CAP})"
 else bad "cap drift pin: script='${S23_SCRIPT_CAP}' api='${S23_API_CAP}' (api source: ${S23_API})"; fi
+# The byte cap must stay below the body limit of express.json in
+# backend/src/app.ts (a larger body is refused before the ingest route). The
+# strict pattern is part of the pin: if the limit changes form (other unit,
+# other call shape) the capture is empty and this case fails until both sides
+# are reviewed. "10mb" is read as 10 x 1024 x 1024 bytes.
+S23_APP="${SCRIPT_DIR}/../backend/src/app.ts"
+S23_LIMIT_MB="$(grep -E '^ *app\.use\(express\.json\(\{ limit: "[0-9]+mb" \}\)\);$' "${S23_APP}" | head -n 1 | grep -oE '"[0-9]+mb"' | tr -dc '0-9')"
+S23_BYTES="$(grep -E '^MAX_INGEST_BYTES=[0-9]+$' "${COLLECT_SH}" | head -n 1 | cut -d= -f2)"
+if [ -n "${S23_LIMIT_MB}" ] && [ -n "${S23_BYTES}" ] \
+  && [ "${S23_BYTES}" -lt $((S23_LIMIT_MB * 1024 * 1024)) ]; then
+  ok "byte cap drift pin: the script's MAX_INGEST_BYTES (${S23_BYTES}) is below the backend's express.json body limit (${S23_LIMIT_MB} MiB)"
+else bad "byte cap drift pin: script='${S23_BYTES}' limit_mb='${S23_LIMIT_MB}' (limit not parsed as <n>mb from ${S23_APP})"; fi
 
 # --- 24. tracing never prints the API key ---------------------------------------
 # The script handles an API key, so it switches xtrace off before expanding it:
@@ -805,6 +817,358 @@ case "${OUT}" in
        ok "SHELLOPTS=xtrace: the API key is absent from the output and the line was sent"
      else bad "SHELLOPTS=xtrace run: rc=${RC} batches=$(batches)"; fi ;;
 esac
+
+# --- 25. the byte cap: no request body passes MAX_INGEST_BYTES ------------------
+# This case is also the "byte cap fires first" precedence case: 131 entries are
+# far below the entry cap, so the one forced send comes from the bytes alone.
+# backend/src/app.ts refuses a body over its express.json limit before the
+# ingest route runs, so few but very long lines can freeze a container's state
+# like too many entries did. The collector tracks the byte size of the body jq
+# prints for the batch (18 bytes of wrapper, 96 bytes of braces, quotes, keys,
+# indentation and separators per entry, plus the escaped field values) and
+# sends the batch before an entry would pass MAX_INGEST_BYTES.
+BCAP="$(grep -E '^MAX_INGEST_BYTES=[0-9]+$' "${COLLECT_SH}" | head -n 1 | cut -d= -f2)"
+MCAP="$(grep -E '^MAX_MESSAGE_BYTES=[0-9]+$' "${COLLECT_SH}" | head -n 1 | cut -d= -f2)"
+if [ -z "${BCAP}" ] || [ -z "${MCAP}" ]; then
+  bad "byte cap fixtures: MAX_INGEST_BYTES or MAX_MESSAGE_BYTES not found in the script"
+  BCAP=8388608
+  MCAP=1048576
+fi
+SUFFIX=' [truncated by collector]'
+
+# body_sizes: byte size of every POST body the curl stub received since the
+# last run_collector, one per line. The stub appends each body plus one newline;
+# a pretty-printed body starts with a "{" line and ends with a "}" line, both
+# in column 0 (every other line is indented, and no fixture message holds a
+# brace or a newline), so the bodies split exactly; the stub's newline is not
+# part of the size (the collector sends the body without a trailing newline).
+body_sizes() {
+  LC_ALL=C awk '
+    inbody == 0 { if ($0 == "{") { inbody = 1; tot = length($0) + 1 }; next }
+    { tot += length($0) + 1; if ($0 == "}") { print tot - 1; inbody = 0 } }
+  ' "${STUB_CURL_LOG}"
+}
+max_body() { body_sizes | LC_ALL=C sort -n | tail -n 1; }
+first_body() { body_sizes | head -n 1; }
+# number of "(split batch)" log lines of the run in OUT
+split_logs() { grep -c ' (split batch)$' <<< "${OUT}" || true; }
+# first four characters of every message received, in order: unique per fixture
+# line, so presence, order and count are checked without moving megabytes of
+# message text through bash
+msg_prefixes() { jq -s -r '[.[].logs[].message[0:4]] | join(",")' "${STUB_CURL_LOG}" 2>/dev/null; }
+# smallest entry count over the POSTs received
+min_batch_len() { jq -s -r '[.[].logs | length] | min' "${STUB_CURL_LOG}" 2>/dev/null; }
+# a fixed-length message "<tag>" followed by padding up to <len> characters
+pad_msg() { printf '%s%*s' "$1" "$(($2 - ${#1}))" ''; }
+
+# 10 short lines at distinct timestamps, then 120 lines of 100 KiB at one
+# timestamp (a group no single request can hold), then one trailing line.
+LONGLEN=102400
+LOGS25="${SCRATCH}/logs25.txt"
+: > "${LOGS25}"
+i=0
+while [ "${i}" -lt 10 ]; do
+  printf '2026-06-01T00:00:%02d.000000000Z d%d\n' "${i}" "${i}" >> "${LOGS25}"
+  i=$((i + 1))
+done
+E25_PREFIXES=""
+i=0
+while [ "${i}" -lt 10 ]; do E25_PREFIXES="${E25_PREFIXES:+${E25_PREFIXES},}d${i}"; i=$((i + 1)); done
+i=0
+while [ "${i}" -lt 120 ]; do
+  printf -v E25_TAG 'b%03d' "${i}"
+  printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E25_TAG}" "${LONGLEN}")" >> "${LOGS25}"
+  E25_PREFIXES="${E25_PREFIXES},${E25_TAG}"
+  i=$((i + 1))
+done
+printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS25}"
+E25_PREFIXES="${E25_PREFIXES},tail"
+# entries that fit in the first request: 10 short lines (each 30 + 4 + 2 + 2
+# bytes of values) plus as many long ones as stay at or under the cap
+E25_BYTES=$((18 + 10 * (96 + 38)))
+E25_FIRST=10
+while [ $((E25_BYTES + 96 + 36 + LONGLEN)) -le "${BCAP}" ]; do
+  E25_BYTES=$((E25_BYTES + 96 + 36 + LONGLEN))
+  E25_FIRST=$((E25_FIRST + 1))
+done
+
+STATE25="${SCRATCH}/state25"
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS25}" run_collector TELERITHM_STATE_DIR="${STATE25}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "${E25_FIRST}" ] \
+  && [ "$(cap_entries)" = "131" ]; then
+  ok "byte cap: 131 lines (120 of 100 KiB) go out as two POSTs, the first holding exactly the ${E25_FIRST} entries that fit"
+else bad "byte cap run: rc=${RC} batches=$(batches) first=$(first_batch_len) want=${E25_FIRST} entries=$(cap_entries) out=${OUT}"; fi
+if [ "$(max_body)" -le "${BCAP}" ] && [ "$(first_body)" = "${E25_BYTES}" ]; then
+  ok "byte cap: no body is larger than MAX_INGEST_BYTES (${BCAP}) and the first body is exactly the tracked ${E25_BYTES} bytes"
+else bad "byte cap body sizes: max=$(max_body) first=$(first_body) want_first=${E25_BYTES}"; fi
+if [ "$(msg_prefixes)" = "${E25_PREFIXES}" ] && [ "$(cap_accepted_unique)" = "131" ]; then
+  ok "byte cap: every line arrived exactly once and in order, none lost or duplicated"
+else bad "byte cap content: prefixes=$(msg_prefixes | cut -c1-60) unique=$(cap_accepted_unique)"; fi
+if [ "$(cat "${STATE25}/src_test__c1" 2>/dev/null)" = "${CAP_TAIL_TS}" ]; then
+  ok "byte cap: the state holds the trailing line's timestamp once the last part of the group was accepted"
+else bad "byte cap state: $(cat "${STATE25}/src_test__c1" 2>/dev/null)"; fi
+if [ "$(split_logs)" = "1" ] && grep -q "Sent ${E25_FIRST} logs from c1 (split batch)" <<< "${OUT}"; then
+  ok "byte cap: the byte-forced send logs 'Sent ${E25_FIRST} logs from c1 (split batch)'"
+else bad "byte cap split log: split=$(split_logs) out=${OUT}"; fi
+
+# --- 26. a failed byte-forced send freezes the state, the next run resends ------
+# 15 lines of MAX_MESSAGE_BYTES at one timestamp and a tail line: seven fit in a
+# body, so POST 1 and POST 2 are byte-forced sends (seven entries each) and POST
+# 3 carries the last line and the tail. A refused send must leave the state
+# where it was (absent: nothing older was saved), and the next run re-reads the
+# window.
+LOGS26="${SCRATCH}/logs26.txt"
+: > "${LOGS26}"
+i=0
+while [ "${i}" -lt 15 ]; do
+  printf -v E26_TAG 'h%02d ' "${i}"
+  printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E26_TAG}" "${MCAP}")" >> "${LOGS26}"
+  i=$((i + 1))
+done
+printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS26}"
+STATE26A="${SCRATCH}/state26a"
+STUB_LOG_FILE="${LOGS26}" run_collector TELERITHM_STATE_DIR="${STATE26A}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "3" ] && [ "$(first_batch_len)" = "7" ] \
+  && [ "$(cap_last_len)" = "2" ] && [ "$(max_body)" -le "${BCAP}" ] && [ "$(split_logs)" = "2" ]; then
+  ok "1 MiB lines: 15 of them and a tail go out as 7 + 7 + 2, two split batches logged, no body past the cap"
+else bad "1 MiB lines run: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) max=$(max_body) split=$(split_logs) out=${OUT}"; fi
+STATE26="${SCRATCH}/state26"
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS26}" run_collector TELERITHM_STATE_DIR="${STATE26}" STUB_FAIL_CALL=1
+if [ "${RC}" -ne 0 ] && [ ! -f "${STATE26}/src_test__c1" ]; then
+  ok "failed byte-forced send: the run exits non-zero and no state is written"
+else bad "failed byte-forced send: rc=${RC} state=$(cat "${STATE26}/src_test__c1" 2>/dev/null) out=${OUT}"; fi
+STUB_LOG_FILE="${LOGS26}" run_collector TELERITHM_STATE_DIR="${STATE26}"
+if [ "${RC}" -eq 0 ] && [ "$(cap_accepted_unique)" = "16" ] \
+  && [ "$(cat "${STATE26}/src_test__c1")" = "${CAP_TAIL_TS}" ]; then
+  ok "failed byte-forced send: the next run re-sends the whole window, every line accepted, state recorded"
+else bad "failed byte-forced send recovery: rc=${RC} unique=$(cap_accepted_unique) state=$(cat "${STATE26}/src_test__c1" 2>/dev/null)"; fi
+# POST 2 is the second byte-forced send: with POST 1 accepted and this one
+# refused, the group's timestamp must not have been saved by POST 1 (a later
+# --since would skip the group's remaining lines for good).
+STATE26B="${SCRATCH}/state26b"
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS26}" run_collector TELERITHM_STATE_DIR="${STATE26B}" STUB_FAIL_CALL=2
+if [ "${RC}" -ne 0 ] && [ ! -f "${STATE26B}/src_test__c1" ]; then
+  ok "accepted byte-forced send, next send failed: the forced send did not save the group's timestamp"
+else bad "split byte group mid-failure: rc=${RC} state=$(cat "${STATE26B}/src_test__c1" 2>/dev/null) out=${OUT}"; fi
+STUB_LOG_FILE="${LOGS26}" run_collector TELERITHM_STATE_DIR="${STATE26B}"
+if [ "${RC}" -eq 0 ] && [ "$(cap_accepted_unique)" = "16" ] \
+  && [ "$(cat "${STATE26B}/src_test__c1")" = "${CAP_TAIL_TS}" ]; then
+  ok "split byte group with a failure between its parts: the recovery run gets every line accepted"
+else bad "split byte group recovery: rc=${RC} unique=$(cap_accepted_unique) state=$(cat "${STATE26B}/src_test__c1" 2>/dev/null)"; fi
+
+# --- 27. the byte cap boundary: a body exactly at the cap is sent whole ---------
+# Ten entries are sized so that their body is exactly MAX_INGEST_BYTES bytes:
+# the tenth must still join the batch (at the cap is allowed) and the eleventh,
+# one entry over it, forces the split. A comparison that is too strict splits
+# after nine entries.
+M27=$(( (BCAP - 18) / 10 - 96 - 36 ))
+if [ $((18 + 10 * (96 + 36 + M27))) -ne "${BCAP}" ]; then
+  bad "byte cap boundary: MAX_INGEST_BYTES (${BCAP}) is not ten equal entries plus the wrapper (fixture sizing needs a review)"
+else
+  LOGS27="${SCRATCH}/logs27.txt"
+  : > "${LOGS27}"
+  E27_PREFIXES=""
+  i=0
+  while [ "${i}" -lt 11 ]; do
+    printf -v E27_TAG 'c%02d ' "${i}"
+    printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E27_TAG}" "${M27}")" >> "${LOGS27}"
+    E27_PREFIXES="${E27_PREFIXES:+${E27_PREFIXES},}${E27_TAG}"
+    i=$((i + 1))
+  done
+  printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS27}"
+  STATE27="${SCRATCH}/state27"
+  STUB_LOG_FILE="${LOGS27}" run_collector TELERITHM_STATE_DIR="${STATE27}"
+  if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "10" ] \
+    && [ "$(cap_last_len)" = "2" ]; then
+    ok "byte cap boundary: ten entries stay in the first batch, the eleventh starts the next"
+  else bad "byte cap boundary: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) out=${OUT}"; fi
+  if [ "$(first_body)" = "${BCAP}" ] && [ "$(max_body)" = "${BCAP}" ]; then
+    ok "byte cap boundary: the first body is exactly MAX_INGEST_BYTES bytes and none is larger"
+  else bad "byte cap boundary sizes: first=$(first_body) max=$(max_body) cap=${BCAP}"; fi
+  if [ "$(msg_prefixes)" = "${E27_PREFIXES},tail" ] \
+    && [ "$(cat "${STATE27}/src_test__c1" 2>/dev/null)" = "${CAP_TAIL_TS}" ]; then
+    ok "byte cap boundary: every line arrived once and in order, state at the tail"
+  else bad "byte cap boundary content: prefixes=$(msg_prefixes | cut -c1-60) state=$(cat "${STATE27}/src_test__c1" 2>/dev/null)"; fi
+fi
+
+# One byte over: the same ten entries, the last one a character longer, build a
+# body of MAX_INGEST_BYTES + 1 bytes, so the tenth entry must start the next
+# request. A check that leaves the per-entry overhead out of the comparison
+# lets it join the first batch.
+if [ $((18 + 10 * (96 + 36 + M27))) -eq "${BCAP}" ]; then
+  LOGS27B="${SCRATCH}/logs27b.txt"
+  : > "${LOGS27B}"
+  i=0
+  while [ "${i}" -lt 10 ]; do
+    printf -v E27B_TAG 'o%02d ' "${i}"
+    if [ "${i}" -eq 9 ]; then E27B_LEN=$((M27 + 1)); else E27B_LEN="${M27}"; fi
+    printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E27B_TAG}" "${E27B_LEN}")" >> "${LOGS27B}"
+    i=$((i + 1))
+  done
+  printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS27B}"
+  STUB_LOG_FILE="${LOGS27B}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state27b"
+  if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "9" ] \
+    && [ "$(cap_last_len)" = "2" ] && [ "$(max_body)" -le "${BCAP}" ]; then
+    ok "byte cap one byte over: the tenth entry (body would be MAX_INGEST_BYTES + 1) starts the next request"
+  else bad "byte cap one byte over: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) max=$(max_body) out=${OUT}"; fi
+fi
+
+# --- 28. the byte accounting counts the 96 bytes of per-entry overhead ----------
+# Entries sized so that ten fit only WITH their overhead and eleven would fit
+# without it: 18 + 11 * (36 + m) <= cap < 18 + 11 * (96 + 36 + m) while ten
+# entries are at most the cap. A tracking that leaves the overhead out puts the
+# eleventh entry into the first batch and sends a body over the cap.
+M28=$(( (BCAP - 18) / 11 - 36 ))
+if [ $((18 + 11 * (36 + M28))) -gt "${BCAP}" ] || [ $((18 + 10 * (96 + 36 + M28))) -gt "${BCAP}" ] \
+  || [ $((18 + 11 * (96 + 36 + M28))) -le "${BCAP}" ]; then
+  bad "byte cap overhead: unexpected cap/entry layout (cap=${BCAP} m=${M28}), fixture sizing needs a review"
+else
+  LOGS28="${SCRATCH}/logs28.txt"
+  : > "${LOGS28}"
+  i=0
+  while [ "${i}" -lt 11 ]; do
+    printf -v E28_TAG 'e%02d ' "${i}"
+    printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E28_TAG}" "${M28}")" >> "${LOGS28}"
+    i=$((i + 1))
+  done
+  printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS28}"
+  STATE28="${SCRATCH}/state28"
+  STUB_LOG_FILE="${LOGS28}" run_collector TELERITHM_STATE_DIR="${STATE28}"
+  if [ "${RC}" -eq 0 ] && [ "$(first_batch_len)" = "10" ] && [ "$(max_body)" -le "${BCAP}" ] \
+    && [ "$(first_body)" = "$((18 + 10 * (96 + 36 + M28)))" ]; then
+    ok "byte cap overhead: ten entries fill the first body (exactly $((18 + 10 * (96 + 36 + M28))) bytes), the eleventh would have passed the cap"
+  else bad "byte cap overhead: rc=${RC} first=$(first_batch_len) first_body=$(first_body) max=$(max_body) out=${OUT}"; fi
+fi
+
+# --- 29. one oversized line is truncated, its neighbours are untouched ----------
+# A 3 MiB message is a single entry far over MAX_MESSAGE_BYTES; it is cut to
+# that many raw bytes plus the marker, so it is one request-sized entry again.
+LOGS29="${SCRATCH}/logs29.txt"
+{
+  printf '%s before\n' "${TS1}"
+  printf '%s %s\n' "${TS2}" "$(pad_msg "m" 3145728)"
+  printf '%s after\n' "${TS3}"
+} > "${LOGS29}"
+STATE29="${SCRATCH}/state29"
+STUB_LOG_FILE="${LOGS29}" run_collector TELERITHM_STATE_DIR="${STATE29}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "1" ] && [ "$(cap_entries)" = "3" ]; then
+  ok "truncation: a 3 MiB line and its two neighbours go out as one POST of three entries"
+else bad "truncation run: rc=${RC} batches=$(batches) entries=$(cap_entries) out=${OUT}"; fi
+if [ "$(jq -s -r '.[0].logs[1].message | length' "${STUB_CURL_LOG}")" = "$((MCAP + ${#SUFFIX}))" ] \
+  && [ "$(jq -s -r --arg s "${SUFFIX}" '.[0].logs[1].message | endswith($s)' "${STUB_CURL_LOG}")" = "true" ] \
+  && [ "$(jq -s -r --argjson n "${MCAP}" '.[0].logs[1].message[0:$n] | test("^m *$")' "${STUB_CURL_LOG}")" = "true" ]; then
+  ok "truncation: the message is exactly MAX_MESSAGE_BYTES (${MCAP}) bytes of the original plus '${SUFFIX}'"
+else bad "truncation size: len=$(jq -s -r '.[0].logs[1].message | length' "${STUB_CURL_LOG}") want=$((MCAP + ${#SUFFIX}))"; fi
+if [ "$(jq -s -r '[.[0].logs[0].message, .[0].logs[2].message] | join(",")' "${STUB_CURL_LOG}")" = "before,after" ]; then
+  ok "truncation: the neighbouring lines arrive untouched"
+else bad "truncation neighbours: $(jq -s -r '[.[0].logs[0].message, .[0].logs[2].message] | join(",")' "${STUB_CURL_LOG}")"; fi
+if [ "$(cat "${STATE29}/src_test__c1" 2>/dev/null)" = "${TS3}" ]; then
+  ok "truncation: the state advances normally"
+else bad "truncation state: $(cat "${STATE29}/src_test__c1" 2>/dev/null)"; fi
+
+# A line of exactly MAX_MESSAGE_BYTES is not touched; a cut inside a multi-byte
+# character leaves valid JSON (jq turns the broken tail into U+FFFD).
+LOGS29B="${SCRATCH}/logs29b.txt"
+{
+  printf '%s %s\n' "${TS1}" "$(pad_msg "k" "${MCAP}")"
+  # "x" plus 600000 two-byte characters: the cut at MCAP bytes lands inside one
+  printf '%s x%s\n' "${TS2}" "$(printf 'é%.0s' $(seq 1 600000))"
+} > "${LOGS29B}"
+STUB_LOG_FILE="${LOGS29B}" run_collector TELERITHM_STATE_DIR="${SCRATCH}/state29b"
+if [ "${RC}" -eq 0 ] && [ "$(jq -s -r '.[0].logs[0].message | length' "${STUB_CURL_LOG}")" = "${MCAP}" ] \
+  && [ "$(jq -s -r --arg s "${SUFFIX}" '.[0].logs[0].message | endswith($s)' "${STUB_CURL_LOG}")" = "false" ]; then
+  ok "truncation: a message of exactly MAX_MESSAGE_BYTES is sent whole, unmarked"
+else bad "truncation boundary: rc=${RC} len=$(jq -s -r '.[0].logs[0].message | length' "${STUB_CURL_LOG}") out=${OUT}"; fi
+if [ "$(jq -s -r --arg s "${SUFFIX}" '.[0].logs[1].message | (endswith($s) and contains("�"))' "${STUB_CURL_LOG}")" = "true" ]; then
+  ok "truncation: a cut inside a multi-byte character is sent as valid JSON with U+FFFD and the marker"
+else bad "truncation multibyte: $(jq -s -r '.[0].logs[1].message[-40:]' "${STUB_CURL_LOG}")"; fi
+
+# --- 30. precedence: the count cap fires first (1001 short lines) ---------------
+LOGS30="${SCRATCH}/logs30.txt"
+: > "${LOGS30}"
+E30_PREFIXES=""
+i=0
+while [ "${i}" -lt 1001 ]; do
+  printf '%s y%03d\n' "${CAP_GROUP_TS}" "${i}" >> "${LOGS30}"
+  printf -v E30_TAG 'y%03d' "${i}"
+  E30_PREFIXES="${E30_PREFIXES:+${E30_PREFIXES},}${E30_TAG:0:4}"
+  i=$((i + 1))
+done
+printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS30}"
+STATE30="${SCRATCH}/state30"
+STUB_LOG_FILE="${LOGS30}" run_collector TELERITHM_STATE_DIR="${STATE30}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "1000" ] \
+  && [ "$(cap_last_len)" = "2" ] && [ "$(msg_prefixes)" = "${E30_PREFIXES},tail" ]; then
+  ok "count cap first: 1001 short lines and a tail go out as 1000 + 2, every line once and in order"
+else bad "count cap first: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) out=${OUT}"; fi
+if [ "$(split_logs)" = "1" ] && grep -q 'Sent 1000 logs from c1 (split batch)' <<< "${OUT}" \
+  && [ "$(max_body)" -lt "${BCAP}" ] && [ "$(cat "${STATE30}/src_test__c1" 2>/dev/null)" = "${CAP_TAIL_TS}" ]; then
+  ok "count cap first: one 'Sent 1000 logs ... (split batch)' line, bodies far below the byte cap, state at the tail"
+else bad "count cap first logs/state: split=$(split_logs) max=$(max_body) state=$(cat "${STATE30}/src_test__c1" 2>/dev/null) out=${OUT}"; fi
+
+# --- 31. precedence: both caps are met on the same line, one send ---------------
+# 993 short lines, 7 lines of exactly MAX_MESSAGE_BYTES (about 7.3 MiB pending)
+# and one more such line: at the last line the batch holds 1000 entries (count
+# cap) and the line would also pass the byte cap. The count-cap send empties the
+# batch, so the byte check finds nothing to send: one forced send, not two.
+LOGS31="${SCRATCH}/logs31.txt"
+: > "${LOGS31}"
+E31_PREFIXES=""
+i=0
+while [ "${i}" -lt 993 ]; do
+  printf -v E31_TAG 's%03d' "${i}"
+  printf '%s %s\n' "${CAP_GROUP_TS}" "${E31_TAG}" >> "${LOGS31}"
+  E31_PREFIXES="${E31_PREFIXES:+${E31_PREFIXES},}${E31_TAG}"
+  i=$((i + 1))
+done
+i=0
+while [ "${i}" -lt 8 ]; do
+  printf -v E31_TAG 'L%03d' "${i}"
+  printf '%s %s\n' "${CAP_GROUP_TS}" "$(pad_msg "${E31_TAG}" "${MCAP}")" >> "${LOGS31}"
+  E31_PREFIXES="${E31_PREFIXES},${E31_TAG}"
+  i=$((i + 1))
+done
+printf '%s tail\n' "${CAP_TAIL_TS}" >> "${LOGS31}"
+E31_PENDING=$((18 + 993 * (96 + 40) + 7 * (96 + 36 + MCAP)))
+if [ $((E31_PENDING + 96 + 36 + MCAP)) -le "${BCAP}" ]; then
+  bad "both caps: the pending batch plus the last line (${E31_PENDING}) does not pass the byte cap (fixture sizing needs a review)"
+else
+  STATE31="${SCRATCH}/state31"
+  STUB_LOG_FILE="${LOGS31}" run_collector TELERITHM_STATE_DIR="${STATE31}"
+  if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "1000" ] \
+    && [ "$(min_batch_len)" = "2" ] && [ "$(msg_prefixes)" = "${E31_PREFIXES},tail" ]; then
+    ok "both caps on one line: exactly one forced send (1000 entries), then the last line and the tail, no empty request"
+  else bad "both caps: rc=${RC} batches=$(batches) first=$(first_batch_len) min=$(min_batch_len) out=${OUT}"; fi
+  if [ "$(split_logs)" = "1" ] && [ "$(max_body)" -le "${BCAP}" ] \
+    && [ "$(cat "${STATE31}/src_test__c1" 2>/dev/null)" = "${CAP_TAIL_TS}" ]; then
+    ok "both caps on one line: one split log line, no body past the cap, state at the tail"
+  else bad "both caps logs/state: split=$(split_logs) max=$(max_body) state=$(cat "${STATE31}/src_test__c1" 2>/dev/null)"; fi
+fi
+
+# --- 33. a held send resets the byte tracking -----------------------------------
+# 60 lines of 150 KiB at distinct timestamps: the batch is full at 50 entries
+# (about 7.3 MiB, under the cap) and goes out when the 51st line shows a new
+# timestamp; the 10 lines after it must start from an empty tracked size. A
+# held send that keeps the old size splits the next lines early (9 MiB would be
+# tracked) and sends an extra request.
+LOGS33="${SCRATCH}/logs33.txt"
+: > "${LOGS33}"
+i=0
+while [ "${i}" -lt 60 ]; do
+  printf -v E33_TAG 'w%02d ' "${i}"
+  printf '2026-06-01T00:03:%02d.000000000Z %s\n' "${i}" "$(pad_msg "${E33_TAG}" 153600)" >> "${LOGS33}"
+  i=$((i + 1))
+done
+STATE33="${SCRATCH}/state33"
+STUB_LOG_FILE="${LOGS33}" run_collector TELERITHM_STATE_DIR="${STATE33}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "50" ] \
+  && [ "$(cap_last_len)" = "10" ] && [ "$(max_body)" -le "${BCAP}" ] \
+  && [ "$(cat "${STATE33}/src_test__c1" 2>/dev/null)" = "2026-06-01T00:03:59.000000000Z" ]; then
+  ok "held send: 60 lines of 150 KiB go out as 50 + 10 (the held send starts the next batch from an empty size), state at the last line"
+else bad "held send byte reset: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) max=$(max_body) out=${OUT}"; fi
 
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"

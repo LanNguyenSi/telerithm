@@ -44,6 +44,24 @@ STATE_DIR="${TELERITHM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/telerith
 # run. scripts/collect-docker-logs.test.sh pins the two values against each
 # other, so a cap change on either side fails that test until both are moved.
 MAX_INGEST_BATCH=1000
+# A second cap, on the request body. backend/src/app.ts mounts
+# express.json({ limit: "10mb" }), so a body over 10 MiB (10 x 1024 x 1024
+# bytes) is refused before the ingest route runs, and a batch past it would
+# fail every run and freeze that container's state like one past the entry
+# cap. Long lines reach that limit with far fewer than 1000 entries. The
+# batch loop tracks the exact byte size of the body jq prints for the batch
+# and sends the batch before an entry would take it past MAX_INGEST_BYTES (8
+# MiB, below the limit with room for the wrapper). The count cap and this cap
+# are independent; whichever is reached first sends the batch.
+# scripts/collect-docker-logs.test.sh pins this value below the limit parsed
+# from backend/src/app.ts.
+MAX_INGEST_BYTES=8388608
+# One log line is cut to this many raw bytes plus a marker before it is
+# batched, so a single line can never be a request the backend refuses (a
+# fully escaped control-byte message grows up to six times). The cut is
+# byte-wise (LC_ALL=C above); a cut inside a multi-byte UTF-8 sequence is
+# replaced with U+FFFD when jq escapes the message.
+MAX_MESSAGE_BYTES=1048576
 
 # SEND_FAILED freezes ONE container's state for the rest of its processing once
 # one of its sends has failed, because a later accepted batch for the same
@@ -267,6 +285,13 @@ process_container_logs() {
   local batch_size=50
   local logs_array="[]"
   local count=0
+  # Exact byte size of the body `jq '{logs: .}'` prints for logs_array: 18
+  # bytes for the empty batch, then 96 bytes of braces, quotes, keys,
+  # indentation and separators per entry plus the entry's field values as jq
+  # escaped them. scripts/collect-docker-logs.test.sh pins the figure against
+  # the bodies the curl stub receives.
+  local batch_bytes=18
+  local entry_bytes=0
   # Last docker timestamp in the current batch; the state advances to it only
   # once the batch itself was accepted (per batch, not per line: the loop runs
   # in this shell, but a failed send must roll the whole batch back).
@@ -281,9 +306,9 @@ process_container_logs() {
   # group is complete by definition. This holds while timestamps do not
   # decrease: docker merges stdout and stderr and can interleave them slightly
   # out of order, so a saved timestamp guarantees all its lines accepted only
-  # for non-decreasing timestamps. A group longer than MAX_INGEST_BATCH cannot
-  # be held back (the API refuses a request over the cap), so a batch that
-  # reaches the cap is sent without saving any state: the group is not complete
+  # for non-decreasing timestamps. A group longer than MAX_INGEST_BATCH entries
+  # or MAX_INGEST_BYTES bytes cannot be held back (the API refuses a request
+  # over either cap), so a batch that reaches a cap is sent without saving any state: the group is not complete
   # yet, batch_last_ts is kept and the group's timestamp is saved by the next
   # held send or the final send, once the batch holding the group's last lines
   # was accepted. Such a group therefore goes out in several requests and the
@@ -351,6 +376,7 @@ process_container_logs() {
         fi
         logs_array="[]"
         count=0
+        batch_bytes=18
         batch_last_ts=""
         batch_full=0
       fi
@@ -372,19 +398,50 @@ process_container_logs() {
     # state like every other failed send, so the group is re-sent whole.
     if [ "$count" -ge "$MAX_INGEST_BATCH" ]; then
       payload=$(printf '%s' "$logs_array" | jq '{logs: .}')
-      if ! send_logs "$payload"; then
+      if send_logs "$payload"; then
+        log_info "Sent $count logs from $container (split batch)"
+      else
         note_send_failure
       fi
       logs_array="[]"
       count=0
+      batch_bytes=18
       batch_full=0
     fi
     
-    # Parse log level
+    # Parse log level (from the whole line, before any cut below)
     level=$(parse_level "$message")
+    
+    # One line must not be able to stall the container behind a body the
+    # backend refuses: cut an over-long message (bytes, C locale) and mark it.
+    if [ "${#message}" -gt "$MAX_MESSAGE_BYTES" ]; then
+      message="${message:0:$MAX_MESSAGE_BYTES} [truncated by collector]"
+    fi
     
     # Escape JSON
     message_escaped=$(printf '%s' "$message" | jq -Rs .)
+    
+    # Byte cap: when this entry would take the body past MAX_INGEST_BYTES, send
+    # the batch first, exactly like the count-cap send above (no state write,
+    # batch_last_ts kept, a failure freezes this container's state). The
+    # entry's own bytes are its escaped values (the quotes of message_escaped
+    # are part of the 96) so batch_bytes + 96 + entry_bytes is the size the
+    # body has with the entry in it. After a count-cap send the batch is empty
+    # and nothing is sent twice; a truncated entry is far below the cap, so an
+    # empty batch never needs a send of its own.
+    entry_bytes=$(( ${#timestamp} + ${#level} + ${#container} + ${#message_escaped} - 2 ))
+    if [ "$count" -gt 0 ] && [ $((batch_bytes + 96 + entry_bytes)) -gt "$MAX_INGEST_BYTES" ]; then
+      payload=$(printf '%s' "$logs_array" | jq '{logs: .}')
+      if send_logs "$payload"; then
+        log_info "Sent $count logs from $container (split batch)"
+      else
+        note_send_failure
+      fi
+      logs_array="[]"
+      count=0
+      batch_bytes=18
+      batch_full=0
+    fi
     
     # Add to batch
     log_entry=$(cat <<EOF
@@ -401,6 +458,7 @@ EOF
     # string: a very long single log line could exceed ARG_MAX there); the
     # output matches the old `jq ". += [$log_entry]"`.
     logs_array=$(printf '%s\n%s' "$logs_array" "$log_entry" | jq -s '.[0] + [.[1]]')
+    batch_bytes=$((batch_bytes + 96 + entry_bytes))
     count=$((count + 1))
     
     # The batch is full once the size is reached; it is sent when the next
