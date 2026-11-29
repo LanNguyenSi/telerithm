@@ -6577,6 +6577,27 @@ describe("API Routes", () => {
       expect(mockedPrisma.logView.create).not.toHaveBeenCalled();
     });
 
+    it("looks up membership and stores the copy under the teamId of the body", async () => {
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+        id: "member-2",
+        teamId: "t2",
+        userId: "user-1",
+        role: "MEMBER",
+        joinedAt: stamp,
+      });
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view({ teamId: "t2" }));
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy", teamId: "t2" }));
+
+      const res = await duplicate({ teamId: "t2", name: "Copy" });
+
+      expect(res.status).toBe(201);
+      expect(mockedPrisma.teamMember.findUnique).toHaveBeenCalledWith({
+        where: { teamId_userId: { teamId: "t2", userId: "user-1" } },
+      });
+      expect(mockedPrisma.logView.create.mock.calls[0][0].data.teamId).toBe("t2");
+    });
+
     it("rejects a duplicate body without teamId", async () => {
       asMember();
       mockedPrisma.logView.findUnique.mockResolvedValueOnce(view());
