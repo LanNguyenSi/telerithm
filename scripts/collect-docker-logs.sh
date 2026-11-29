@@ -62,6 +62,16 @@ MAX_INGEST_BYTES=8388608
 # byte-wise (LC_ALL=C above); a cut inside a multi-byte UTF-8 sequence is
 # replaced with U+FFFD when jq escapes the message.
 MAX_MESSAGE_BYTES=1048576
+# Test-only overrides: scripts/collect-docker-logs.test.sh sets these so its
+# large-line cases reach the same branches with small fixtures. They are not a
+# user setting. Only a positive decimal integer (at most 15 digits) is taken;
+# an empty, non-numeric, zero or oversized value leaves the default above.
+if [[ "${COLLECTOR_TEST_MAX_INGEST_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+  MAX_INGEST_BYTES="${COLLECTOR_TEST_MAX_INGEST_BYTES}"
+fi
+if [[ "${COLLECTOR_TEST_MAX_MESSAGE_BYTES:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+  MAX_MESSAGE_BYTES="${COLLECTOR_TEST_MAX_MESSAGE_BYTES}"
+fi
 
 # SEND_FAILED freezes ONE container's state for the rest of its processing once
 # one of its sends has failed, because a later accepted batch for the same

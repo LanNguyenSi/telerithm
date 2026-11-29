@@ -145,7 +145,11 @@ where it stopped instead of replaying the container history:
   (1 MiB) is cut to that many bytes and ends with ` [truncated by collector]`,
   so one line can never stall a container (a cut inside a multi-byte character
   becomes U+FFFD, and the API fingerprints the truncated text, not the
-  original).
+  original). The two caps can be lowered for the test suite through
+  `COLLECTOR_TEST_MAX_INGEST_BYTES` and `COLLECTOR_TEST_MAX_MESSAGE_BYTES`
+  (only a positive decimal integer is taken, anything else leaves the default);
+  they exist so `scripts/collect-docker-logs.test.sh` can use small fixtures and
+  are not a setting for users.
 - Follow mode (`TELERITHM_FOLLOW=true`, the systemd setup below) passes
   `--follow --since <state>` and writes the state after every accepted batch,
   so `systemctl restart` resumes; a first start with no state reads only the
