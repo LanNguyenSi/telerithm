@@ -30,6 +30,7 @@ import {
   createSavedViewSchema,
   createSubscriptionSchema,
   createTeamSchema,
+  duplicateSavedViewSchema,
   incidentActionSchema,
   ingestSchema,
   MAX_INGEST_BATCH,
@@ -1080,20 +1081,19 @@ apiRouter.post(
   asyncHandler(async (req, res) => {
     const userId = await requireAuth(req, res);
     if (userId === null) return;
-    const teamId = String(req.body?.teamId ?? "");
-    if (!teamId) {
-      res.status(400).json({ error: "teamId is required" });
+    const parsed = duplicateSavedViewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const name = typeof req.body?.name === "string" ? req.body.name : undefined;
-    const role = await requireTeamRole(userId, teamId, res);
+    const role = await requireTeamRole(userId, parsed.data.teamId, res);
     if (role === null) return;
     try {
       const view = await logViewService.duplicate(String(req.params.id), {
-        teamId,
+        teamId: parsed.data.teamId,
         userId,
         canManageShared: canManageShared(role),
-        name,
+        name: parsed.data.name,
       });
       res.status(201).json({ view });
     } catch (error) {
@@ -1839,12 +1839,14 @@ apiRouter.post(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
+    // Membership first: the URL check resolves host names, so running it for a
+    // non-member would hand out a DNS verdict before the 403.
+    if ((await requireTeamRole(userId, parsed.data.teamId, res)) === null) return;
     const webhookError = await validateSubscriptionWebhook(parsed.data.channel, parsed.data.config);
     if (webhookError) {
       res.status(400).json({ error: webhookError });
       return;
     }
-    if ((await requireTeamRole(userId, parsed.data.teamId, res)) === null) return;
     // A rule id from another team must not be subscribable: listByUser returns
     // the rule's name. A foreign and a nonexistent rule answer the same 404, so
     // the id gives no existence oracle.
@@ -1873,13 +1875,36 @@ apiRouter.put(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const webhookError = await validateSubscriptionWebhook(parsed.data.channel, parsed.data.config);
+    const subscriptionId = String(req.params.id);
+    // A body that sets a channel or a config is checked against what will be
+    // stored: the body's value wins, the stored row fills in the other half. The
+    // row is looked up (scoped to the caller) before any URL work, so a caller
+    // gets neither a DNS verdict nor a different answer for a row it does not own.
+    let effectiveChannel: string | undefined = parsed.data.channel;
+    let effectiveConfig: Record<string, unknown> | undefined = parsed.data.config;
+    if (parsed.data.channel !== undefined || parsed.data.config !== undefined) {
+      const stored = await prisma.alertSubscription.findFirst({
+        where: { id: subscriptionId, userId },
+        select: { channel: true, config: true },
+      });
+      if (!stored) {
+        res.status(404).json({ error: "Subscription not found" });
+        return;
+      }
+      effectiveChannel = parsed.data.channel ?? stored.channel;
+      effectiveConfig =
+        parsed.data.config ??
+        (typeof stored.config === "object" && stored.config !== null && !Array.isArray(stored.config)
+          ? (stored.config as Record<string, unknown>)
+          : undefined);
+    }
+    const webhookError = await validateSubscriptionWebhook(effectiveChannel, effectiveConfig);
     if (webhookError) {
       res.status(400).json({ error: webhookError });
       return;
     }
     try {
-      const subscription = await subscriptionService.update(String(req.params.id), userId, parsed.data);
+      const subscription = await subscriptionService.update(subscriptionId, userId, parsed.data);
       res.json({ subscription });
     } catch (error) {
       if (handlePrismaError(error, res, { notFound: "Subscription not found" })) return;
