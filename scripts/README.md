@@ -127,6 +127,30 @@ where it stopped instead of replaying the container history:
   failure between its parts costs duplicates, never loss (the same rule as any
   other failed send). Lines without a docker timestamp obey the cap too, and
   never advance the state.
+- A request is also capped by body size: `MAX_INGEST_BYTES` (8 MiB, below the
+  10 MiB `express.json` limit in `backend/src/app.ts`, which refuses a larger
+  body before the ingest route runs, so a few very long lines could freeze a
+  container's state like too many entries). The collector tracks the byte size
+  of the body it will send and sends the batch before an entry would pass the
+  cap. If the line that triggers the send opens a new timestamp, every line in
+  the batch is older, so the send is a held send: the batch's last timestamp is
+  saved once it was accepted, and the state keeps advancing for lines too long
+  to fill a batch of 50. If the line continues the batch's last timestamp group
+  (or has no docker timestamp), the send is like the one at the entry cap: no
+  state write, logged as `Sent N logs from <container> (split batch)`, and the
+  group's timestamp is saved by a later send. The entry cap's forced send logs
+  the same split-batch line. A failure freezes the container's state in every
+  case. Whichever cap is reached first splits the batch; when both are reached
+  on one line it is one send. A single message longer than `MAX_MESSAGE_BYTES`
+  (1 MiB) is cut to that many bytes and ends with ` [truncated by collector]`,
+  so one line can never stall a container (a cut inside a multi-byte character
+  becomes U+FFFD, and the API fingerprints the truncated text, not the
+  original). The two caps can be lowered for the test suite through
+  `COLLECTOR_TEST_MAX_INGEST_BYTES` and `COLLECTOR_TEST_MAX_MESSAGE_BYTES`
+  (only a positive decimal integer up to the default is taken, anything else,
+  including a larger value, leaves the default);
+  they exist so `scripts/collect-docker-logs.test.sh` can use small fixtures and
+  are not a setting for users.
 - Follow mode (`TELERITHM_FOLLOW=true`, the systemd setup below) passes
   `--follow --since <state>` and writes the state after every accepted batch,
   so `systemctl restart` resumes; a first start with no state reads only the
