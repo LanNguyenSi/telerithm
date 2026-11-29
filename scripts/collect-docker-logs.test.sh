@@ -779,6 +779,33 @@ if [ -n "${S23_SCRIPT_CAP}" ] && [ -n "${S23_API_CAP}" ] \
   ok "cap drift pin: the script's MAX_INGEST_BATCH (${S23_SCRIPT_CAP}) equals the API's MAX_INGEST_BATCH (${S23_API_CAP})"
 else bad "cap drift pin: script='${S23_SCRIPT_CAP}' api='${S23_API_CAP}' (api source: ${S23_API})"; fi
 
+# --- 24. tracing never prints the API key ---------------------------------------
+# The script handles an API key, so it switches xtrace off before expanding it:
+# neither bash -x nor SHELLOPTS=xtrace may put the key into the output, and the
+# run still sends its lines.
+STATE24="${SCRATCH}/state24"
+logs_lines "${STUB_LOG_FILE}" "2026-01-01T00:00:00.000000001Z" "trace line"
+: > "${STUB_DOCKER_LOG}"; : > "${STUB_CURL_LOG}"; : > "${STUB_CURL_N}"
+RC=0
+OUT24="$(env -u XDG_STATE_HOME -u TELERITHM_FOLLOW -u TELERITHM_TAIL_LINES \
+  -u STUB_HTTP -u STUB_FAIL_CALL \
+  TELERITHM_STATE_DIR="${STATE24}" TELERITHM_API="http://stub.invalid/api/v1" \
+  TELERITHM_SOURCE_ID="src_test" TELERITHM_API_KEY="${API_KEY_USED}" \
+  TELERITHM_CONTAINERS="c1" bash -x "${COLLECT_SH}" 2>&1)" || RC=$?
+case "${OUT24}" in
+  *"${API_KEY_USED}"*) bad "bash -x printed the API key" ;;
+  *) if [ "${RC}" -eq 0 ] && [ "$(batches)" = "1" ]; then
+       ok "bash -x: the API key is absent from the output and the line was sent"
+     else bad "bash -x run: rc=${RC} batches=$(batches)"; fi ;;
+esac
+STUB_LOG_FILE="${STUB_LOG_FILE}" run_collector TELERITHM_STATE_DIR="${STATE24}b" SHELLOPTS=xtrace
+case "${OUT}" in
+  *"${API_KEY_USED}"*) bad "SHELLOPTS=xtrace printed the API key" ;;
+  *) if [ "${RC}" -eq 0 ] && [ "$(batches)" = "1" ]; then
+       ok "SHELLOPTS=xtrace: the API key is absent from the output and the line was sent"
+     else bad "SHELLOPTS=xtrace run: rc=${RC} batches=$(batches)"; fi ;;
+esac
+
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"
 [ "${FAIL}" -eq 0 ]

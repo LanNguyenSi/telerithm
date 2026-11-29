@@ -334,7 +334,7 @@ bash scripts/clickhouse-config-guard.sh
 | `TELERITHM_AUTH_TOKEN` | (required)                     | Bearer token from login       |
 | `TELERITHM_TEAM_ID`    | (required)                     | Team ID to create sources for |
 
-In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options.
+In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options. `collect-docker-logs.sh` also switches shell tracing off as its first command, so running it with `bash -x` or `SHELLOPTS=xtrace` never prints the API key.
 
 ## Dependencies
 

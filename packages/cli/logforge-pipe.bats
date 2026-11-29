@@ -307,3 +307,79 @@ teardown() {
   [ "$(grep -o '"b"' "$CAPTURE_FILE" | wc -l | tr -d ' ')" -eq 1 ]
   [ "$(grep -o '"TAIL"' "$CAPTURE_FILE" | wc -l | tr -d ' ')" -eq 1 ]
 }
+
+# --- tracing must never print the API key -------------------------------------
+
+xtrace_env() {
+  export TELERITHM_SOURCE_ID="src123"
+  export TELERITHM_URL="http://fake-host:4000"
+  export BATCH_SIZE=1
+  export FLUSH_INTERVAL=1
+  export PATH="$FAKE_BIN_DIR:$PATH"
+}
+
+@test "bash -x never prints an accepted API key and the post still happens" {
+  xtrace_env
+  export TELERITHM_API_KEY='lf_xtrace_sentinel_ok'
+
+  run bash -c "printf 'hello world\n' | bash -x \"$SCRIPT\" 2>&1"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"lf_xtrace_sentinel_ok"* ]]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  grep -qF -- "X-API-Key: lf_xtrace_sentinel_ok" "$CONFIG_FILE"
+}
+
+@test "bash -x never prints a refused API key" {
+  xtrace_env
+  export TELERITHM_API_KEY='lf_xtrace_sentinel"bad'
+
+  run bash -c "printf 'hello world\n' | bash -x \"$SCRIPT\" 2>&1"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"may only contain letters, digits"* ]]
+  [[ "$output" != *"lf_xtrace_sentinel"* ]]
+  [ ! -s "$CAPTURE_FILE" ]
+}
+
+@test "SHELLOPTS=xtrace never prints an accepted API key and the post still happens" {
+  xtrace_env
+  export TELERITHM_API_KEY='lf_xtrace_sentinel_ok'
+
+  run bash -c "printf 'hello world\n' | SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"lf_xtrace_sentinel_ok"* ]]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+}
+
+@test "SHELLOPTS=xtrace never prints a refused API key" {
+  xtrace_env
+  export TELERITHM_API_KEY='lf_xtrace_sentinel"bad'
+
+  run bash -c "printf 'hello world\n' | SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"lf_xtrace_sentinel"* ]]
+  [ ! -s "$CAPTURE_FILE" ]
+}
+
+# --- the key check pins the C locale -------------------------------------------
+
+@test "a key with a non-ASCII letter is refused even under a UTF-8 caller locale" {
+  # Some platforms (glibc) widen [A-Za-z] to accented letters under a UTF-8
+  # locale; the script's local LC_ALL=C must keep the class ASCII-only. On
+  # platforms that do not widen it (macOS) the case cannot discriminate.
+  if ! LC_ALL=en_US.UTF-8 bash -c '[[ é =~ ^[A-Za-z]+$ ]]' 2>/dev/null; then
+    skip "this platform does not widen [A-Za-z] under en_US.UTF-8 (or the locale is missing), so the pin cannot be exercised"
+  fi
+  xtrace_env
+  export TELERITHM_API_KEY='lf_é_key'
+  export LC_ALL=en_US.UTF-8
+
+  run bash -c "printf 'hello world\n' | bash \"$SCRIPT\" 2>&1"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"may only contain letters, digits"* ]]
+  [ ! -s "$CAPTURE_FILE" ]
+}
