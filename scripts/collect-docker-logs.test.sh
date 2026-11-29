@@ -620,6 +620,165 @@ if [ "${RC}" -eq 0 ] && grep -qF -- '--curl-argv--' "${STUB_CURL_ARGV}" \
   ok "ordinary key with . - _ characters: accepted and still kept out of argv"
 else bad "ordinary key: rc=${RC} out=${OUT}"; fi
 
+# --- 18. a timestamp group longer than MAX_INGEST_BATCH is split ---------------
+# The ingest API answers 400 for a request with more than MAX_INGEST_BATCH
+# entries (backend/src/validation/schemas.ts), so the hold-back that keeps one
+# timestamp group inside one batch cannot be unbounded: a group longer than the
+# cap goes out in several requests of at most the cap, and the state must not
+# move to the group's timestamp before the request holding its last lines was
+# accepted. The fixture: 10 lines with distinct timestamps, then <n> lines at
+# one timestamp, then one trailing line; the messages are d0..d9, g0..g<n-1>,
+# tail.
+CAP_GROUP_TS="2026-06-01T00:01:00.000000000Z"
+CAP_TAIL_TS="2026-06-01T00:02:00.000000000Z"
+
+# cap_fixture <file> <group_lines>: write the fixture described above
+cap_fixture() {
+  local f="$1" n="$2" i=0
+  : > "${f}"
+  while [ "${i}" -lt 10 ]; do
+    printf '2026-06-01T00:00:%02d.000000000Z d%d\n' "${i}" "${i}" >> "${f}"
+    i=$((i + 1))
+  done
+  i=0
+  while [ "${i}" -lt "${n}" ]; do
+    printf '%s g%d\n' "${CAP_GROUP_TS}" "${i}" >> "${f}"
+    i=$((i + 1))
+  done
+  printf '%s tail\n' "${CAP_TAIL_TS}" >> "${f}"
+}
+
+# cap_expect <group_lines>: the same fixture as the comma-joined message list
+cap_expect() {
+  local n="$1" i=0 e=""
+  while [ "${i}" -lt 10 ]; do e="${e:+${e},}d${i}"; i=$((i + 1)); done
+  i=0
+  while [ "${i}" -lt "${n}" ]; do e="${e:+${e},}g${i}"; i=$((i + 1)); done
+  printf '%s' "${e},tail"
+}
+
+# largest and smallest entry count over the POSTs received since the last reset
+cap_max_len() { jq -s -r '[.[].logs | length] | max' "${STUB_CURL_LOG}" 2>/dev/null; }
+cap_last_len() { jq -s -r '.[-1].logs | length' "${STUB_CURL_LOG}" 2>/dev/null; }
+cap_entries() { jq -s '[.[].logs[]] | length' "${STUB_CURL_LOG}" 2>/dev/null; }
+# ACCEPTED lines only (the stub keeps every payload it answered 202 to), so a
+# scenario can prove acceptance rather than sending, across runs
+cap_accepted() { jq -s -r '[.[].logs[].message] | join(",")' "${STUB_CURL_OK}" 2>/dev/null; }
+cap_accepted_unique() {
+  jq -s -r '[.[].logs[].message] | unique | length' "${STUB_CURL_OK}" 2>/dev/null
+}
+
+STATE18="${SCRATCH}/state18"
+LOGS18="${SCRATCH}/logs18.txt"
+cap_fixture "${LOGS18}" 1050
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS18}" run_collector TELERITHM_STATE_DIR="${STATE18}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "3" ]; then
+  ok "1050-line group: one run, exit 0, three batches (1000 + 60 + 1)"
+else bad "1050-line group: rc=${RC} batches=$(batches) out=${OUT}"; fi
+if [ "$(cap_max_len)" -le 1000 ] && [ "$(first_batch_len)" = "1000" ]; then
+  ok "1050-line group: no POST carries more entries than the cap, the split batch is full"
+else bad "1050-line group sizes: max=$(cap_max_len) first=$(first_batch_len)"; fi
+if [ "$(cap_entries)" = "1061" ] && [ "$(cap_accepted_unique)" = "1061" ] \
+  && [ "$(cap_accepted)" = "$(cap_expect 1050)" ]; then
+  ok "1050-line group: every line accepted exactly once, in order, nothing lost or duplicated"
+else bad "1050-line group content: entries=$(cap_entries) unique=$(cap_accepted_unique) first3=$(cap_accepted | cut -d, -f1-3) out=${OUT}"; fi
+if [ "$(cat "${STATE18}/src_test__c1" 2>/dev/null)" = "${CAP_TAIL_TS}" ]; then
+  ok "1050-line group: the state holds the trailing line's timestamp (the group's timestamp only became savable once its last part was accepted)"
+else bad "1050-line group state: $(cat "${STATE18}/src_test__c1" 2>/dev/null)"; fi
+
+# --- 19. the forced send fails: no state past the group, next run resends ------
+# POST 1 is the forced send (the group's first 990 lines with the 10 older
+# lines). A batch that was not accepted must leave the state where it was, so
+# the state stays absent and the next run re-reads the whole window: the lines
+# of the accepted batches that come after the failure say nothing about the
+# failed one, and saving any timestamp past them would skip them for good.
+STATE19="${SCRATCH}/state19"
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS18}" run_collector TELERITHM_STATE_DIR="${STATE19}" STUB_FAIL_CALL=1
+if [ "${RC}" -ne 0 ] && [ ! -f "${STATE19}/src_test__c1" ]; then
+  ok "failed forced send: the one-shot run exits non-zero and no state is written (the state stays at or below the last fully accepted timestamp)"
+else bad "failed forced send: rc=${RC} state=$(cat "${STATE19}/src_test__c1" 2>/dev/null) out=${OUT}"; fi
+STUB_LOG_FILE="${LOGS18}" run_collector TELERITHM_STATE_DIR="${STATE19}"
+if [ "${RC}" -eq 0 ] && [ "$(cap_accepted_unique)" = "1061" ] \
+  && [ "$(cat "${STATE19}/src_test__c1")" = "${CAP_TAIL_TS}" ]; then
+  ok "failed forced send: the next run has all 1061 lines accepted (duplicates, no loss) and records the state"
+else bad "failed forced send recovery: rc=${RC} unique=$(cap_accepted_unique) state=$(cat "${STATE19}/src_test__c1" 2>/dev/null)"; fi
+
+# --- 20. the forced send is accepted but the next send fails -------------------
+# POST 2 holds the group's last 60 lines: with it refused, the group is not
+# complete, so the state must never hold the group's timestamp (if the forced
+# send had saved it, the next run's --since would skip those 60 lines for
+# good). Nothing before the group was ever saved either, so the state stays
+# absent.
+STATE20="${SCRATCH}/state20"
+: > "${STUB_CURL_OK}"
+STUB_LOG_FILE="${LOGS18}" run_collector TELERITHM_STATE_DIR="${STATE20}" STUB_FAIL_CALL=2
+if [ "${RC}" -ne 0 ] && [ ! -f "${STATE20}/src_test__c1" ]; then
+  ok "accepted forced send, next send failed: the state holds neither the group's timestamp nor any other (nothing is savable yet)"
+else bad "split group mid-failure: rc=${RC} state=$(cat "${STATE20}/src_test__c1" 2>/dev/null) out=${OUT}"; fi
+STUB_LOG_FILE="${LOGS18}" run_collector TELERITHM_STATE_DIR="${STATE20}"
+if [ "${RC}" -eq 0 ] && [ "$(cap_accepted_unique)" = "1061" ] \
+  && [ "$(cat "${STATE20}/src_test__c1")" = "${CAP_TAIL_TS}" ]; then
+  ok "split group with a failure between its parts: the recovery run gets every line accepted and records the state"
+else bad "split group recovery: rc=${RC} unique=$(cap_accepted_unique) state=$(cat "${STATE20}/src_test__c1" 2>/dev/null)"; fi
+
+# --- 21. lines without a docker timestamp obey the cap too ----------------------
+# Such lines join the held batch but never advance the state, so the forced send
+# is the only thing that can bound them: 1001 untimestamped lines must go out as
+# 1000 + 1 and leave no state behind (there is no docker timestamp to save).
+STATE21="${SCRATCH}/state21"
+LOGS21="${SCRATCH}/logs21.txt"
+: > "${LOGS21}"
+i=0
+while [ "$i" -lt 1001 ]; do
+  printf 'u%d\n' "${i}" >> "${LOGS21}"
+  i=$((i + 1))
+done
+STUB_LOG_FILE="${LOGS21}" run_collector TELERITHM_STATE_DIR="${STATE21}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(first_batch_len)" = "1000" ] \
+  && [ "$(cap_last_len)" = "1" ] && [ "$(cap_entries)" = "1001" ]; then
+  ok "1001 untimestamped lines: two POSTs (1000 + 1), every line sent once"
+else bad "untimestamped cap: rc=${RC} batches=$(batches) first=$(first_batch_len) last=$(cap_last_len) entries=$(cap_entries) out=${OUT}"; fi
+if [ ! -f "${STATE21}/src_test__c1" ]; then
+  ok "1001 untimestamped lines: no state file written"
+else bad "untimestamped cap: state=$(cat "${STATE21}/src_test__c1")"; fi
+
+# --- 22. a group that ends right after a forced send still advances the state ---
+# 1001 lines at one timestamp: the forced send takes the first 1000 and the
+# final send the last one, so the group's timestamp must be saved by that final
+# send (keeping batch_last_ts across the forced send is what makes this
+# possible: if the forced send cleared it, the state would never move and every
+# run would re-send the whole group).
+STATE22="${SCRATCH}/state22"
+LOGS22="${SCRATCH}/logs22.txt"
+: > "${LOGS22}"
+i=0
+while [ "$i" -lt 1001 ]; do
+  printf '%s x%d\n' "${CAP_GROUP_TS}" "${i}" >> "${LOGS22}"
+  i=$((i + 1))
+done
+STUB_LOG_FILE="${LOGS22}" run_collector TELERITHM_STATE_DIR="${STATE22}"
+if [ "${RC}" -eq 0 ] && [ "$(batches)" = "2" ] && [ "$(cap_max_len)" -le 1000 ] \
+  && [ "$(cap_entries)" = "1001" ]; then
+  ok "1001 lines at one timestamp: two POSTs of at most 1000, every line sent once"
+else bad "one-timestamp cap: rc=${RC} batches=$(batches) max=$(cap_max_len) entries=$(cap_entries) out=${OUT}"; fi
+if [ "$(cat "${STATE22}/src_test__c1" 2>/dev/null)" = "${CAP_GROUP_TS}" ]; then
+  ok "1001 lines at one timestamp: the final send advances the state to the group's timestamp"
+else bad "one-timestamp cap state: $(cat "${STATE22}/src_test__c1" 2>/dev/null)"; fi
+
+# --- 23. drift pin: the script cap equals the API cap --------------------------
+# The script sends at most MAX_INGEST_BATCH entries per request because the API
+# refuses more; if the two numbers ever drift apart the collector stalls (the
+# API's cap wins), so the test compares the two source values.
+S23_API="${SCRIPT_DIR}/../backend/src/validation/schemas.ts"
+S23_SCRIPT_CAP="$(grep -E '^MAX_INGEST_BATCH=[0-9]+$' "${COLLECT_SH}" | head -n 1 | cut -d= -f2)"
+S23_API_CAP="$(grep -E '^export const MAX_INGEST_BATCH = [0-9]+;$' "${S23_API}" | head -n 1 | tr -dc '0-9')"
+if [ -n "${S23_SCRIPT_CAP}" ] && [ -n "${S23_API_CAP}" ] \
+  && [ "${S23_SCRIPT_CAP}" = "${S23_API_CAP}" ]; then
+  ok "cap drift pin: the script's MAX_INGEST_BATCH (${S23_SCRIPT_CAP}) equals the API's MAX_INGEST_BATCH (${S23_API_CAP})"
+else bad "cap drift pin: script='${S23_SCRIPT_CAP}' api='${S23_API_CAP}' (api source: ${S23_API})"; fi
+
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"
 [ "${FAIL}" -eq 0 ]

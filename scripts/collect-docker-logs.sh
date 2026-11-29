@@ -32,6 +32,13 @@ FOLLOW="${TELERITHM_FOLLOW:-false}"
 # An empty TELERITHM_STATE_DIR or XDG_STATE_HOME counts as unset (same style as
 # the variables above); the state never goes anywhere near the API key.
 STATE_DIR="${TELERITHM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/telerithm-collector}"
+# Largest number of log entries one ingest request may carry. It must equal
+# MAX_INGEST_BATCH in backend/src/validation/schemas.ts: the ingest API answers
+# 400 to a request with more entries, and a batch the API keeps refusing
+# freezes that container's state and re-sends the same window on every later
+# run. scripts/collect-docker-logs.test.sh pins the two values against each
+# other, so a cap change on either side fails that test until both are moved.
+MAX_INGEST_BATCH=1000
 
 # SEND_FAILED freezes ONE container's state for the rest of its processing once
 # one of its sends has failed, because a later accepted batch for the same
@@ -269,7 +276,15 @@ process_container_logs() {
   # group is complete by definition. This holds while timestamps do not
   # decrease: docker merges stdout and stderr and can interleave them slightly
   # out of order, so a saved timestamp guarantees all its lines accepted only
-  # for non-decreasing timestamps.
+  # for non-decreasing timestamps. A group longer than MAX_INGEST_BATCH cannot
+  # be held back (the API refuses a request over the cap), so a batch that
+  # reaches the cap is sent without saving any state: the group is not complete
+  # yet, batch_last_ts is kept and the group's timestamp is saved by the next
+  # held send or the final send, once the batch holding the group's last lines
+  # was accepted. Such a group therefore goes out in several requests and the
+  # state moves to its timestamp only after its last part was accepted; a
+  # failure in between freezes the state like any other failed send, so the
+  # group is re-sent whole (duplicates, never loss).
   local batch_full=0
   
   log_info "Collecting logs from: $container"
@@ -340,6 +355,24 @@ process_container_logs() {
       # this timestamp is not one docker would show for the line again)
       timestamp=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")
       message="$line"
+    fi
+    # Cap reached: the held send above cannot fire for this line (same
+    # timestamp as the batch, or no docker timestamp at all), and a batch may
+    # never grow past what the API accepts. Send it here WITHOUT saving state:
+    # batch_last_ts is the group's timestamp and that group is not complete
+    # (its remaining lines join the fresh batch below), so saving it now would
+    # let a later --since skip them. The group's timestamp is saved by the next
+    # held send or the final send instead, once the batch holding the group's
+    # last lines was accepted. A failed forced send freezes this container's
+    # state like every other failed send, so the group is re-sent whole.
+    if [ "$count" -ge "$MAX_INGEST_BATCH" ]; then
+      payload=$(printf '%s' "$logs_array" | jq '{logs: .}')
+      if ! send_logs "$payload"; then
+        note_send_failure
+      fi
+      logs_array="[]"
+      count=0
+      batch_full=0
     fi
     
     # Parse log level
