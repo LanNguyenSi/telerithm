@@ -12,6 +12,11 @@
 #   BATCH_SIZE         - Max lines per batch (default: 50)
 #   FLUSH_INTERVAL     - Seconds between flushes (default: 5)
 
+# This script handles an API key and a trace would print it, so tracing is
+# switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
+# trace of this command itself out of stderr.
+{ set +x; } 2>/dev/null
+
 set -euo pipefail
 
 : "${TELERITHM_URL:=http://localhost:4000}"

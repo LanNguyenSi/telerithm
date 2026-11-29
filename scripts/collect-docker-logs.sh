@@ -16,6 +16,11 @@
 # so cron mail or monitoring notices; a follow run exits non-zero right after a
 # failed send, so a Restart=always unit restarts into the last good state.
 
+# This script handles an API key and a trace would print it, so tracing is
+# switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
+# trace of this command itself out of stderr.
+{ set +x; } 2>/dev/null
+
 set -euo pipefail
 
 # Timestamps are compared as plain strings (the fixed-width RFC3339Nano form
