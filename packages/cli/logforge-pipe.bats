@@ -346,7 +346,9 @@ xtrace_env() {
   xtrace_env
   export TELERITHM_API_KEY='lf_xtrace_sentinel_ok'
 
-  run bash -c "printf 'hello world\n' | SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+  run bash -c "printf 'hello world\n' | env SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+
+  [[ "$output" != *"readonly variable"* ]]
 
   [ "$status" -eq 0 ]
   [[ "$output" != *"lf_xtrace_sentinel_ok"* ]]
@@ -357,7 +359,9 @@ xtrace_env() {
   xtrace_env
   export TELERITHM_API_KEY='lf_xtrace_sentinel"bad'
 
-  run bash -c "printf 'hello world\n' | SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+  run bash -c "printf 'hello world\n' | env SHELLOPTS=xtrace bash \"$SCRIPT\" 2>&1"
+
+  [[ "$output" != *"readonly variable"* ]]
 
   [ "$status" -ne 0 ]
   [[ "$output" != *"lf_xtrace_sentinel"* ]]
