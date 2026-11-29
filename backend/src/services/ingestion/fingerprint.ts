@@ -5,7 +5,18 @@ const HEX_RE = /\b0x[0-9a-f]+\b/gi;
 const NUMBER_RE = /\b\d+\b/g;
 const IP_RE = /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g;
 const TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ+:-]*/g;
-const FILE_LINE_RE = /[/\\][\w./-]+:\d+/g;
+// Linear-time file:line matcher. The greedy run `[\w./-]+` stops at the first
+// character outside its class, and `(:\d+)?` then either matches there or
+// matches empty, so a match attempt never fails and never backtracks into the
+// run, and the global scan resumes after the run: each character is consumed
+// by at most one attempt. The earlier form `[/\\][\w./-]+:\d+` failed and
+// backtracked from every `/` inside a long run with no `:\d` after it, which
+// is quadratic. The output is identical: `:` is not in the run class, so
+// `:\d+` can only follow the end of the run, every start inside a run reaches
+// that same end, and the replacer returns the matched text unchanged when no
+// `:\d+` followed (those are exactly the starts the old form rejected).
+const FILE_LINE_RE = /[/\\][\w./-]+(:\d+)?/g;
+const replaceFileLine = (match: string, line: string | undefined): string => (line ? "<PATH>" : match);
 
 export function normalizeMessage(message: string): string {
   return message
@@ -13,7 +24,7 @@ export function normalizeMessage(message: string): string {
     .replace(TIMESTAMP_RE, "<TS>")
     .replace(IP_RE, "<IP>")
     .replace(HEX_RE, "<HEX>")
-    .replace(FILE_LINE_RE, "<PATH>")
+    .replace(FILE_LINE_RE, replaceFileLine)
     .replace(NUMBER_RE, "<N>")
     .trim();
 }
