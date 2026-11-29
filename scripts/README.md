@@ -117,10 +117,16 @@ where it stopped instead of replaying the container history:
   timestamp. A saved timestamp therefore has all of its lines accepted for
   non-decreasing timestamps (docker merges stdout and stderr and can interleave
   them slightly out of order, but it does not replay a line at an older
-  timestamp). Residual: the hold-back has no size cap, so one timestamp group
-  spanning more lines than the batch size grows one batch without bound until a
-  line with a different timestamp arrives (a container logging thousands of
-  lines at one docker timestamp sends them as one large payload).
+  timestamp). A timestamp group longer than the ingest cap (`MAX_INGEST_BATCH`,
+  1000 entries per request, the same number as `MAX_INGEST_BATCH` in
+  `backend/src/validation/schemas.ts`) cannot wait for that hold-back, because
+  the API answers 400 to a larger request: the batch is sent at the cap without
+  any state write, the rest of the group continues in the next batch, and the
+  state moves to the group's timestamp only once the request holding its last
+  lines was accepted. Such a group therefore goes out in several requests, and a
+  failure between its parts costs duplicates, never loss (the same rule as any
+  other failed send). Lines without a docker timestamp obey the cap too, and
+  never advance the state.
 - Follow mode (`TELERITHM_FOLLOW=true`, the systemd setup below) passes
   `--follow --since <state>` and writes the state after every accepted batch,
   so `systemctl restart` resumes; a first start with no state reads only the
