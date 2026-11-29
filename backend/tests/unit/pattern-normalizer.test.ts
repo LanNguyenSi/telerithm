@@ -9,10 +9,7 @@ const BASE_ID_RE = /\b[a-zA-Z_][a-zA-Z0-9_-]*\d+[a-zA-Z0-9_-]*\b/g;
 function normalizePatternMessageBase(message: string): string {
   return message
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
-    .replace(
-      /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?\b/g,
-      "<TS>",
-    )
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?\b/g, "<TS>")
     .replace(/"[^"]*"|'[^']*'/g, "<QUOTED>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<HEX>")
     .replace(BASE_ID_RE, "<ID>")
@@ -85,8 +82,27 @@ describe("normalizePatternMessage", () => {
 
   it("returns byte-identical output to the base regex on a wider seeded alphabet", () => {
     const alphabet = [
-      "a", "b", "Q", "Z", "e", "x", "0", "5", "9", "_", "-", " ", ".", "/", ":", "@",
-      '"', "'", "\\", "ä", "é",
+      "a",
+      "b",
+      "Q",
+      "Z",
+      "e",
+      "x",
+      "0",
+      "5",
+      "9",
+      "_",
+      "-",
+      " ",
+      ".",
+      "/",
+      ":",
+      "@",
+      '"',
+      "'",
+      "\\",
+      "ä",
+      "é",
     ];
     for (const input of generatedStrings(8000, 60, alphabet, 0xc0ffee)) {
       expect(normalizePatternMessage(input)).toBe(normalizePatternMessageBase(input));
