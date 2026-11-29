@@ -348,7 +348,12 @@ process_container_logs() {
   # Process logs line by line. The loop reads from a process substitution, not a
   # pipe: a piped loop runs in a subshell, so the batch left over after the loop
   # (fewer than $batch_size lines) would never be sent.
+  local boundary_ts=""
   while IFS= read -r line; do
+    # Set below only for a timestamped line that opens a new timestamp: then
+    # every line in the pending batch is older, so that batch's last timestamp
+    # is complete.
+    boundary_ts=""
     # Parse timestamp (Docker format: 2026-03-21T07:30:00.123456789Z)
     if [[ "$line" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+Z)\ (.*)$ ]]; then
       timestamp="${BASH_REMATCH[1]}"
@@ -357,6 +362,9 @@ process_container_logs() {
       # back on every run; skip everything at or before the stored timestamp.
       if [ -n "$since_ts" ] && [[ ! "$timestamp" > "$since_ts" ]]; then
         continue
+      fi
+      if [ "$timestamp" != "$batch_last_ts" ]; then
+        boundary_ts="$batch_last_ts"
       fi
       # A held-back full batch ends only here: this timestamped line has a
       # different timestamp, so the last timestamp of the batch is complete
@@ -422,8 +430,13 @@ process_container_logs() {
     message_escaped=$(printf '%s' "$message" | jq -Rs .)
     
     # Byte cap: when this entry would take the body past MAX_INGEST_BYTES, send
-    # the batch first, exactly like the count-cap send above (no state write,
-    # batch_last_ts kept, a failure freezes this container's state). The
+    # the batch first. If this line opens a new timestamp (boundary_ts, the
+    # batch's last timestamp, is complete) the send saves it like a held send:
+    # lines averaging over about 168 KB never fill a batch of 50, so without
+    # this the state would never advance. Otherwise the line continues the
+    # batch's last timestamp group (or has none) and the send is like the
+    # count-cap send above: no state write, batch_last_ts kept, logged as a
+    # split batch. A failure freezes this container's state either way. The
     # entry's own bytes are its escaped values (the quotes of message_escaped
     # are part of the 96) so batch_bytes + 96 + entry_bytes is the size the
     # body has with the entry in it. After a count-cap send the batch is empty
@@ -433,7 +446,12 @@ process_container_logs() {
     if [ "$count" -gt 0 ] && [ $((batch_bytes + 96 + entry_bytes)) -gt "$MAX_INGEST_BYTES" ]; then
       payload=$(printf '%s' "$logs_array" | jq '{logs: .}')
       if send_logs "$payload"; then
-        log_info "Sent $count logs from $container (split batch)"
+        if [ -n "$boundary_ts" ]; then
+          log_info "Sent $count logs from $container"
+          save_state "$state_file" "$boundary_ts"
+        else
+          log_info "Sent $count logs from $container (split batch)"
+        fi
       else
         note_send_failure
       fi
