@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { computeFingerprint, normalizeMessage } from "../../src/services/ingestion/fingerprint.js";
 
@@ -158,6 +160,15 @@ describe("normalizeMessage file:line matcher", () => {
     "\\",
     "/:",
     "/a:1:2:3",
+    // Long runs and long line numbers: a bound on either must change the output.
+    `failed at /app/${"deep/".repeat(40)}handler.js:1234 now`,
+    `${"/seg".repeat(60)}:7`,
+    `${"/seg".repeat(60)} no line number`,
+    `${"/seg".repeat(17)}:5 and ${"/seg".repeat(8)}:6`,
+    `${"x".repeat(150)}/${"y".repeat(33)}:1`,
+    "crash in /app/src/worker.js:123456 after 2 tries",
+    "at /a.js:1234567890 and /b.js:99999",
+    "at /a.js:12345:67890",
   ];
 
   it.each(realisticMessages)("matches the reference chain for %j", (message) => {
@@ -177,6 +188,38 @@ describe("normalizeMessage file:line matcher", () => {
     const random = seededRandom(0x5eed1234);
     for (let i = 0; i < 20_000; i++) {
       const length = Math.floor(random() * 21);
+      let message = "";
+      for (let j = 0; j < length; j++) {
+        message += alphabet[Math.floor(random() * alphabet.length)];
+      }
+      const actual = normalizeMessage(message);
+      const expected = referenceNormalize(message);
+      if (actual !== expected) {
+        throw new Error(
+          `normalizeMessage diverged for ${JSON.stringify(message)}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
+        );
+      }
+    }
+  });
+
+  it("matches the reference chain on 6,000 longer path-heavy generated strings", () => {
+    // Weighted towards path characters so that runs well over 64 characters
+    // occur, with rare colons and plenty of digits for multi-digit line numbers.
+    const alphabet = [
+      ..."/////",
+      ..."\\\\",
+      ..."aaaaaaaabbbbbbbb",
+      ..."........",
+      ..."----",
+      ..."____",
+      ..."1111222233334444",
+      ":::",
+      " ",
+      "x",
+    ];
+    const random = seededRandom(0x10c0ffee);
+    for (let i = 0; i < 6_000; i++) {
+      const length = Math.floor(random() * 201);
       let message = "";
       for (let j = 0; j < length; j++) {
         message += alphabet[Math.floor(random() * alphabet.length)];
@@ -212,6 +255,48 @@ describe("normalizeMessage file:line matcher", () => {
   });
 });
 
+describe("normalizeMessage with millions of path-like tokens", () => {
+  it.each([
+    ["/a ", "slash tokens"],
+    ["\\a", "backslash tokens"],
+  ])("normalizes 10 MB of %j without a line number quickly", (unit) => {
+    const hostile = unit.repeat(Math.ceil((10 * 1024 * 1024) / unit.length));
+    const start = performance.now();
+    const result = normalizeMessage(hostile);
+    const elapsed = performance.now() - start;
+    expect(result).toBe(hostile.trim());
+    expect(elapsed).toBeLessThan(5_000);
+  });
+
+  it("keeps working under a 256 MB heap on 10 MB of short path tokens", () => {
+    // A per-match allocation (a capture group read by a replacer callback)
+    // aborts the whole process with a heap OOM that no try/catch sees, so the
+    // check runs in a child process with a small heap and asserts a clean exit.
+    const moduleUrl = new URL("../../src/services/ingestion/fingerprint.ts", import.meta.url).href;
+    const units = ["/a ", "\\a", "/a:1"];
+    const code = `
+      const { normalizeMessage } = await import(${JSON.stringify(moduleUrl)});
+      for (const unit of ${JSON.stringify(units)}) {
+        const input = unit.repeat(Math.ceil((10 * 1024 * 1024) / unit.length));
+        const out = normalizeMessage(input);
+        console.log(JSON.stringify([unit, out.length]));
+      }
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      ["--max-old-space-size=256", "--import", "tsx", "--input-type=module", "-e", code],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8", timeout: 60_000 },
+    );
+    const lines = stdout.trim().split("\n").map((line) => JSON.parse(line) as [string, number]);
+    expect(lines.map(([unit]) => unit)).toEqual(units);
+    // Without a line number the text is untouched (a trailing blank is trimmed).
+    for (const [index, unit] of units.slice(0, 2).entries()) {
+      const input = unit.repeat(Math.ceil((10 * 1024 * 1024) / unit.length));
+      expect(lines[index]![1]).toBe(input.trim().length);
+    }
+  }, 90_000);
+});
+
 describe("computeFingerprint golden values", () => {
   // Pinned from the implementation before the file:line matcher was rewritten:
   // a change here splits or merges existing issues.
@@ -237,6 +322,10 @@ describe("computeFingerprint golden values", () => {
       "share \\\\server\\share\\dir\\f.txt:9 missing, see /var/log/app.log",
       "663d67c4ad6967ed",
     ],
+    // A 220 character path:line run and a 6 digit line number: bounding the
+    // run or the digits changes these.
+    ["error", "deep", `failed at /app/${"deep/".repeat(40)}handler.js:1234 now`, "92d189ffaf8cefff"],
+    ["error", "big", "crash in /app/src/worker.js:123456 after 2 tries", "b7e01856c786d5f6"],
   ];
 
   it.each(golden)("%s|%s|%j keeps its fingerprint", (level, service, message, expected) => {
