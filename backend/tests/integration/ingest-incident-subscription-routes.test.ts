@@ -10,7 +10,12 @@ import supertest from "supertest";
 //   - incident actions answering 409 for a transition the status does not allow
 //   - subscription create and update rejecting the EMAIL channel
 
-const { mockIngest } = vi.hoisted(() => ({ mockIngest: vi.fn() }));
+const { mockIngest, mockLookup } = vi.hoisted(() => ({ mockIngest: vi.fn(), mockLookup: vi.fn() }));
+
+// The URL guard resolves host names through this module; the subscription
+// tests assert on it to prove that no lookup happens before the membership or
+// ownership check.
+vi.mock("node:dns/promises", () => ({ lookup: mockLookup }));
 
 // The router translates IngestBatchTooLargeError (imported from the mocked
 // module) into 413, so the mock must export the class too; the message
@@ -71,7 +76,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
     logSource: { findUnique: vi.fn() },
     alertIncident: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     incidentEvent: { create: vi.fn() },
-    alertSubscription: { create: vi.fn(), update: vi.fn() },
+    alertSubscription: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn() },
     alertRule: { findFirst: vi.fn() },
   },
   connectDatabase: vi.fn(),
@@ -102,7 +107,7 @@ const db = prisma as unknown as {
   logSource: { findUnique: Mock };
   alertIncident: { findUnique: Mock; findFirst: Mock; update: Mock };
   incidentEvent: { create: Mock };
-  alertSubscription: { create: Mock; update: Mock };
+  alertSubscription: { create: Mock; update: Mock; findFirst: Mock };
   alertRule: { findFirst: Mock };
 };
 
@@ -142,6 +147,7 @@ beforeEach(() => {
   });
   db.logSource.findUnique.mockResolvedValue({ id: "src-1", teamId: "t1", name: "src", apiKey: "lf_key" });
   mockIngest.mockResolvedValue({ accepted: 2, rejected: 0, errors: [], batchId: "b1" });
+  mockLookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
 });
 
 const auth = { Authorization: "Bearer sess_member" };
@@ -429,5 +435,148 @@ describe("POST /subscriptions: ruleId must belong to the body's team", () => {
 
     expect(res.status).toBe(201);
     expect(db.alertRule.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /subscriptions: the webhook URL check runs after the membership check", () => {
+  const body = (config: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    teamId: "t1",
+    channel: "WEBHOOK",
+    config,
+    ...extra,
+  });
+
+  it("a non-member with a blocked IP literal gets 403, not the URL verdict", async () => {
+    db.teamMember.findUnique.mockResolvedValue(null);
+
+    const res = await app.post("/api/v1/subscriptions").set(auth).send(body({ url: "http://10.0.0.1/hook" }));
+
+    expect(res.status).toBe(403);
+    expect(db.teamMember.findUnique).toHaveBeenCalled();
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+  });
+
+  it("a non-member with a host name gets 403 and no DNS lookup happens", async () => {
+    db.teamMember.findUnique.mockResolvedValue(null);
+
+    const res = await app.post("/api/v1/subscriptions").set(auth).send(body({ url: "https://probe.example.invalid/hook" }));
+
+    expect(res.status).toBe(403);
+    expect(mockLookup).not.toHaveBeenCalled();
+  });
+
+  it("a member with a blocked URL still gets 400 with the guard message, nothing is created", async () => {
+    const res = await app.post("/api/v1/subscriptions").set(auth).send(body({ url: "http://10.0.0.1/hook" }));
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("Webhook host resolves to a blocked address range");
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+  });
+
+  it("a member with a host name is resolved once (the lookup runs after membership)", async () => {
+    db.alertSubscription.create.mockResolvedValue({ id: "sub-9", channel: "WEBHOOK" });
+
+    const res = await app.post("/api/v1/subscriptions").set(auth).send(body({ url: "https://hooks.example.com/x" }));
+
+    expect(res.status).toBe(201);
+    expect(mockLookup).toHaveBeenCalledOnce();
+  });
+});
+
+describe("PUT /subscriptions/:id: the webhook URL is checked against the channel and config that will be stored", () => {
+  const put = (body: Record<string, unknown>) => app.put("/api/v1/subscriptions/sub-1").set(auth).send(body);
+  const stored = (channel: string, config: Record<string, unknown>) => ({ channel, config });
+
+  it("a caller who does not own the row gets 404 before any URL check or DNS lookup", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(null);
+
+    const res = await put({ config: { url: "https://probe.example.invalid/hook" } });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe("Subscription not found");
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledWith({
+      where: { id: "sub-1", userId: "user-1" },
+      select: { channel: true, config: true },
+    });
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it("a config-only body with a blocked URL on an own WEBHOOK row is checked under the stored channel: 400", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+
+    const res = await put({ config: { url: "http://10.0.0.1/hook" } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("Webhook host resolves to a blocked address range");
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it("a config-only body with a public IP literal on an own WEBHOOK row is accepted", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "WEBHOOK" });
+
+    const res = await put({ config: { url: "http://93.184.216.34/hook" } });
+
+    expect(res.status).toBe(200);
+    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+  });
+
+  it("a channel-only switch to SLACK validates the stored config under webhook_url: absent key passes", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://10.0.0.1/hook" }));
+    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "SLACK" });
+
+    const res = await put({ channel: "SLACK" });
+
+    expect(res.status).toBe(200);
+    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+  });
+
+  it("a channel-only switch to SLACK with a blocked stored webhook_url answers 400", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { webhook_url: "http://10.0.0.1/hook" }));
+
+    const res = await put({ channel: "SLACK" });
+
+    expect(res.status).toBe(400);
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it("a body with both channel and config uses the body channel over the stored one (webhook_url key, not url)", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+
+    const res = await put({ channel: "SLACK", config: { webhook_url: "http://10.0.0.1/hook" } });
+
+    expect(res.status).toBe(400);
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it("a body with both channel and config uses the body config over the stored one", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("SLACK", { webhook_url: "http://10.0.0.1/hook" }));
+    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "SLACK" });
+
+    const res = await put({ channel: "SLACK", config: { webhook_url: "http://93.184.216.34/hook" } });
+
+    expect(res.status).toBe(200);
+  });
+
+  it("a body without channel or config does no row lookup and updates", async () => {
+    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", enabled: false });
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(200);
+    expect(db.alertSubscription.findFirst).not.toHaveBeenCalled();
+    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+  });
+
+  it("a config change on a stored EMAIL row without a channel has no URL key and is not checked", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("EMAIL", {}));
+    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "EMAIL" });
+
+    const res = await put({ config: { url: "http://10.0.0.1/hook" } });
+
+    expect(res.status).toBe(200);
+    expect(mockLookup).not.toHaveBeenCalled();
   });
 });
