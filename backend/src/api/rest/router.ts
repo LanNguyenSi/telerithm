@@ -30,6 +30,7 @@ import {
   createSavedViewSchema,
   createSubscriptionSchema,
   createTeamSchema,
+  duplicateSavedViewSchema,
   incidentActionSchema,
   ingestSchema,
   MAX_INGEST_BATCH,
@@ -1080,20 +1081,19 @@ apiRouter.post(
   asyncHandler(async (req, res) => {
     const userId = await requireAuth(req, res);
     if (userId === null) return;
-    const teamId = String(req.body?.teamId ?? "");
-    if (!teamId) {
-      res.status(400).json({ error: "teamId is required" });
+    const parsed = duplicateSavedViewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const name = typeof req.body?.name === "string" ? req.body.name : undefined;
-    const role = await requireTeamRole(userId, teamId, res);
+    const role = await requireTeamRole(userId, parsed.data.teamId, res);
     if (role === null) return;
     try {
       const view = await logViewService.duplicate(String(req.params.id), {
-        teamId,
+        teamId: parsed.data.teamId,
         userId,
         canManageShared: canManageShared(role),
-        name,
+        name: parsed.data.name,
       });
       res.status(201).json({ view });
     } catch (error) {

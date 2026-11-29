@@ -262,6 +262,15 @@ export const updateSavedViewSchema = z.object({
   definition: savedViewDefinitionSchema.optional(),
 });
 
+// POST /logs/views/:id/duplicate takes the team in the body, so the schema is
+// what bounds the optional copy name (createSavedViewSchema's cap). No min(1):
+// an empty or whitespace-only name falls back to "<name> (copy)" in
+// LogViewService.duplicate.
+export const duplicateSavedViewSchema = z.object({
+  teamId: z.string().min(1),
+  name: z.string().max(120).optional(),
+});
+
 export const contextSchema = z.object({
   teamId: z.string().min(1),
   sourceId: z.string().min(1),
@@ -331,7 +340,7 @@ export const muteRuleSchema = z.object({
 
 export const maintenanceWindowSchema = z.object({
   teamId: z.string().min(1),
-  name: z.string().min(2),
+  name: z.string().min(2).max(200),
   startsAt: dateTimeSchema,
   endsAt: dateTimeSchema,
 });

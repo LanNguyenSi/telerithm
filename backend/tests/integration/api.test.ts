@@ -6450,4 +6450,170 @@ describe("API Routes", () => {
       expect(explainSpy).not.toHaveBeenCalled();
     });
   });
+
+  describe("bounded duplicate saved-view and maintenance-window names", () => {
+    // Own app instance for the same rate-limiter reason as the saved-view
+    // blocks above.
+    let boundApp: supertest.Agent;
+    let boundServer: Server;
+
+    beforeAll(async () => {
+      const { createApp } = await import("../../src/app.js");
+      boundServer = await new Promise<Server>((resolve, reject) => {
+        const s = createApp().listen(0);
+        s.once("listening", () => resolve(s));
+        s.once("error", reject);
+      });
+      boundApp = supertest(boundServer);
+    });
+
+    afterAll(async () => {
+      if (!boundServer) return;
+      await new Promise<void>((resolve, reject) => {
+        boundServer.close((err) => (err ? reject(err) : resolve()));
+      });
+    });
+
+    const definition = { filters: [], columns: [], facets: [], exclusions: [], pageSize: 50 };
+    const stamp = new Date("2026-03-23T00:00:00.000Z");
+    const view = (over: Record<string, unknown> = {}) => ({
+      id: "view-7",
+      teamId: "t1",
+      ownerUserId: "user-1",
+      name: "Mine",
+      isShared: false,
+      isDefault: false,
+      definition,
+      createdAt: stamp,
+      updatedAt: stamp,
+      ...over,
+    });
+    const asMember = () => {
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+        id: "member-1",
+        teamId: "t1",
+        userId: "user-1",
+        role: "MEMBER",
+        joinedAt: stamp,
+      });
+    };
+    const duplicate = (body: Record<string, unknown>) =>
+      boundApp
+        .post("/api/v1/logs/views/view-7/duplicate")
+        .set("Authorization", "Bearer sess_admin")
+        .send(body);
+    const window = (over: Record<string, unknown> = {}) => ({
+      teamId: "t1",
+      name: "Deploy freeze",
+      startsAt: "2026-07-01T00:00:00.000Z",
+      endsAt: "2026-07-01T01:00:00.000Z",
+      ...over,
+    });
+
+    it("rejects a duplicate name of 121 characters and creates nothing", async () => {
+      asMember();
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view());
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy" }));
+
+      const res = await duplicate({ teamId: "t1", name: "n".repeat(121) });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.name).toBeDefined();
+      expect(mockedPrisma.logView.create).not.toHaveBeenCalled();
+    });
+
+    it("accepts a duplicate name of 120 characters", async () => {
+      asMember();
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view());
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy", name: "n".repeat(120) }));
+
+      const res = await duplicate({ teamId: "t1", name: "n".repeat(120) });
+
+      expect(res.status).toBe(201);
+      expect(mockedPrisma.logView.create.mock.calls[0][0].data.name).toBe("n".repeat(120));
+    });
+
+    it.each([
+      ["omitted", undefined],
+      ["empty", ""],
+      ["whitespace-only", "   "],
+    ])("still names the copy \"<name> (copy)\" for a %s name", async (_label, name) => {
+      asMember();
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view({ name: "Team view" }));
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy", name: "Team view (copy)" }));
+
+      const body = name === undefined ? { teamId: "t1" } : { teamId: "t1", name };
+      const res = await duplicate(body);
+
+      expect(res.status).toBe(201);
+      expect(mockedPrisma.logView.create.mock.calls[0][0].data.name).toBe("Team view (copy)");
+    });
+
+    it("rejects a non-string duplicate name instead of ignoring it", async () => {
+      asMember();
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view());
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy" }));
+
+      const res = await duplicate({ teamId: "t1", name: 42 });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.name).toBeDefined();
+      expect(mockedPrisma.logView.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects a duplicate body without teamId", async () => {
+      asMember();
+      mockedPrisma.logView.findUnique.mockResolvedValueOnce(view());
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy" }));
+
+      const res = await duplicate({ name: "Copy" });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.teamId).toBeDefined();
+      expect(mockedPrisma.logView.create).not.toHaveBeenCalled();
+    });
+
+    it("validates the duplicate body before the membership lookup", async () => {
+      // The caller is not a member of the team the body names: the schema
+      // refuses the over-long name first, so no teamMember lookup happens at
+      // all (the same order as POST /logs/views).
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
+      mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy" }));
+
+      const res = await duplicate({ teamId: "t1", name: "n".repeat(121) });
+
+      expect(res.status).toBe(400);
+      expect(mockedPrisma.teamMember.findUnique).not.toHaveBeenCalled();
+      expect(mockedPrisma.logView.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects a maintenance window name of 201 characters and creates nothing", async () => {
+      asMember();
+      mockedPrisma.maintenanceWindow.create.mockResolvedValueOnce({ id: "mw-1" });
+
+      const res = await boundApp
+        .post("/api/v1/maintenance-windows")
+        .set("Authorization", "Bearer sess_admin")
+        .send(window({ name: "n".repeat(201) }));
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.name).toBeDefined();
+      expect(mockedPrisma.maintenanceWindow.create).not.toHaveBeenCalled();
+    });
+
+    it("accepts a maintenance window name of 200 characters", async () => {
+      asMember();
+      mockedPrisma.maintenanceWindow.create.mockResolvedValueOnce({ id: "mw-1", name: "n".repeat(200) });
+
+      const res = await boundApp
+        .post("/api/v1/maintenance-windows")
+        .set("Authorization", "Bearer sess_admin")
+        .send(window({ name: "n".repeat(200) }));
+
+      expect(res.status).toBe(201);
+      expect(mockedPrisma.maintenanceWindow.create.mock.calls[0][0].data.name).toBe("n".repeat(200));
+    });
+  });
 });

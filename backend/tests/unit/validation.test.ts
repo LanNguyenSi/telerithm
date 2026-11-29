@@ -11,6 +11,8 @@ import {
   updateAlertRuleSchema,
   createSubscriptionSchema,
   updateSubscriptionSchema,
+  duplicateSavedViewSchema,
+  maintenanceWindowSchema,
   EMAIL_CHANNEL_UNSUPPORTED_MESSAGE,
   MAX_INGEST_BATCH,
 } from "../../src/validation/schemas.js";
@@ -325,6 +327,74 @@ describe("Validation Schemas", () => {
 
     it("updateSubscriptionSchema accepts the other channels", () => {
       expect(updateSubscriptionSchema.safeParse({ channel: "SLACK" }).success).toBe(true);
+    });
+  });
+
+  describe("duplicateSavedViewSchema", () => {
+    it("accepts a body with only a teamId (the copy name falls back server-side)", () => {
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "t1" }).success).toBe(true);
+    });
+
+    it('accepts an empty or whitespace-only name (both fall back to "<name> (copy)")', () => {
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "t1", name: "" }).success).toBe(true);
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "t1", name: "   " }).success).toBe(true);
+    });
+
+    it("accepts a name of exactly 120 characters", () => {
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "t1", name: "n".repeat(120) }).success).toBe(true);
+    });
+
+    it("rejects a name of 121 characters naming the name field", () => {
+      const result = duplicateSavedViewSchema.safeParse({ teamId: "t1", name: "n".repeat(121) });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.flatten().fieldErrors.name).toEqual([expect.stringContaining("120 characters")]);
+      }
+    });
+
+    it("rejects a non-string name", () => {
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "t1", name: 42 }).success).toBe(false);
+    });
+
+    it("rejects a missing or empty teamId", () => {
+      expect(duplicateSavedViewSchema.safeParse({}).success).toBe(false);
+      expect(duplicateSavedViewSchema.safeParse({ teamId: "" }).success).toBe(false);
+    });
+  });
+
+  describe("maintenanceWindowSchema name bounds", () => {
+    const valid = {
+      teamId: "t1",
+      name: "Deploy freeze",
+      startsAt: "2026-07-01T00:00:00.000Z",
+      endsAt: "2026-07-01T01:00:00.000Z",
+    };
+
+    it("accepts a name of exactly 200 characters", () => {
+      expect(maintenanceWindowSchema.safeParse({ ...valid, name: "n".repeat(200) }).success).toBe(true);
+    });
+
+    it("rejects a name of 201 characters naming the name field", () => {
+      const result = maintenanceWindowSchema.safeParse({ ...valid, name: "n".repeat(201) });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.flatten().fieldErrors.name).toEqual([expect.stringContaining("200 characters")]);
+      }
+    });
+
+    it("keeps the minimum of 2 characters and does not trim", () => {
+      expect(maintenanceWindowSchema.safeParse({ ...valid, name: "ab" }).success).toBe(true);
+      expect(maintenanceWindowSchema.safeParse({ ...valid, name: "a" }).success).toBe(false);
+      expect(maintenanceWindowSchema.safeParse({ ...valid, name: " a " }).success).toBe(true);
+    });
+
+    it("rejects a non-string name", () => {
+      expect(maintenanceWindowSchema.safeParse({ ...valid, name: 42 }).success).toBe(false);
+    });
+
+    it("rejects a missing teamId", () => {
+      const { teamId: _teamId, ...withoutTeam } = valid;
+      expect(maintenanceWindowSchema.safeParse(withoutTeam).success).toBe(false);
     });
   });
 });
