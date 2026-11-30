@@ -39,11 +39,12 @@ describe("Sidebar mobile drawer", () => {
 
   it("reports the closed and open state on the toggle and points it at the drawer", () => {
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
-    expect(toggle().getAttribute("aria-controls")).toBe("mobile-nav-drawer");
+    expect(toggle().hasAttribute("aria-controls")).toBe(false);
     expect(drawer()).toBeNull();
 
     const el = open();
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(toggle().getAttribute("aria-controls")).toBe("mobile-nav-drawer");
     expect(el.id).toBe("mobile-nav-drawer");
     expect(el.getAttribute("aria-modal")).toBe("true");
   });
