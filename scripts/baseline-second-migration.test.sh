@@ -45,8 +45,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BACKEND="${REPO_ROOT}/backend"
 BASELINE=20261027132152_baseline
-# The scratch migration sorts after every committed one (Prisma refuses a
-# migration that sorts before an applied one).
+# The scratch migration sorts after every committed one, so it is applied
+# last, as a real next migration would be.
 EXTRA=99991231000000_extra_note
 SCHEMA=prisma/schema.prisma
 BASELINE_SCHEMA=prisma/baseline.prisma
