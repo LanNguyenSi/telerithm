@@ -6,13 +6,16 @@
 #
 # A database from before migrations (tables, no _prisma_migrations) is compared
 # with the frozen backend/prisma/baseline.prisma, never with the current
-# schema.prisma. The repository holds only the baseline migration today, where
-# the two files agree, so the scenarios run the script from a scratch copy of
-# backend/ with one extra migration (a nullable column on "User") and a
-# schema.prisma extended by the same column. Nothing of it is committed.
+# schema.prisma. The repository's committed migrations after the baseline are
+# the ones that change schema.prisma, so the scenarios run the script from a
+# scratch copy of backend/ that holds every committed migration plus one extra
+# migration (a nullable column on "User", named so that it sorts after all of
+# them) and a schema.prisma extended by the same column. The expected counts of
+# finished migrations follow the number of committed migration directories.
+# Nothing of the scratch copy is committed.
 #
-#   (a) a db-push database at the baseline is baselined, then the extra
-#       migration is applied, and its rows are kept
+#   (a) a db-push database at the baseline is baselined, then the committed
+#       migrations and the extra migration are applied, and its rows are kept
 #   (b) a database equal to the EXTENDED schema is refused untouched (no
 #       _prisma_migrations table, rows and column kept)
 #
@@ -42,6 +45,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BACKEND="${REPO_ROOT}/backend"
 BASELINE=20261027132152_baseline
+# The scratch migration sorts after every committed one (Prisma refuses a
+# migration that sorts before an applied one).
+EXTRA=99991231000000_extra_note
 SCHEMA=prisma/schema.prisma
 BASELINE_SCHEMA=prisma/baseline.prisma
 PG="${MIGRATE_TEST_PG:-postgresql://postgres:postgres@127.0.0.1:5432}"
@@ -51,6 +57,11 @@ PG_USER="${MIGRATE_TEST_PG_USER:-postgres}"
 SH_BIN="${MIGRATE_TEST_SH:-sh}"
 RUN_ID="bs$$"
 PRISMA="${BACKEND}/node_modules/.bin/prisma"
+COMMITTED=0
+for d in "${BACKEND}/prisma/migrations"/*/; do
+  [ -f "${d}migration.sql" ] && COMMITTED=$((COMMITTED + 1))
+done
+ALL=$((COMMITTED + 1)) # the committed migrations plus the extra one
 
 if [ ! -x "${PRISMA}" ]; then
   echo "backend/node_modules/.bin/prisma not found: run npm ci in backend/ first" >&2
@@ -94,17 +105,19 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1"; [ -s "${OUT_FILE}" ] && sed 's/^/ 
 check() { local name="$1"; shift; if "$@"; then ok "${name}"; else bad "${name}"; fi; }
 has_text() { case "${OUT}" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
 
-# The scratch copy of backend/: the script, the frozen baseline schema, the
-# baseline migration, one extra migration and a schema.prisma that has its
+# The scratch copy of backend/: the script, the frozen baseline schema, every
+# committed migration, one extra migration and a schema.prisma that has its
 # column. node_modules is a link to the real one, so the real Prisma CLI runs.
 FX="${WORK_DIR}/fx/backend"
-mkdir -p "${FX}/scripts" "${FX}/prisma/migrations/20261030000000_extra_note"
+mkdir -p "${FX}/scripts" "${FX}/prisma/migrations/${EXTRA}"
 cp "${BACKEND}/scripts/migrate.sh" "${FX}/scripts/migrate.sh"
 cp "${BACKEND}/${BASELINE_SCHEMA}" "${FX}/${BASELINE_SCHEMA}"
-cp -R "${BACKEND}/prisma/migrations/${BASELINE}" "${FX}/prisma/migrations/"
+for d in "${BACKEND}/prisma/migrations"/*/; do
+  cp -R "${d%/}" "${FX}/prisma/migrations/"
+done
 cp "${BACKEND}/prisma/migrations/migration_lock.toml" "${FX}/prisma/migrations/"
 awk '/^model User \{/ { inuser = 1 } inuser && /^\}/ { print "  extraNote       String?"; inuser = 0 } { print }' "${BACKEND}/${SCHEMA}" > "${FX}/${SCHEMA}"
-echo 'ALTER TABLE "User" ADD COLUMN "extraNote" TEXT;' > "${FX}/prisma/migrations/20261030000000_extra_note/migration.sql"
+echo 'ALTER TABLE "User" ADD COLUMN "extraNote" TEXT;' > "${FX}/prisma/migrations/${EXTRA}/migration.sql"
 ln -s "${BACKEND}/node_modules" "${FX}/node_modules"
 
 # run_migrate [backend dir]: runs migrate.sh against $URL from the backend
@@ -142,14 +155,14 @@ run_migrate "${FX}"
 check "(a) database at the baseline, a second migration exists: exit 0" test "${RC}" -eq 0
 check "(a) compares with the baseline schema" has_text "comparing it with the baseline schema ${BASELINE_SCHEMA}"
 check "(a) baseline recorded as applied, not run" has_text "recording the baseline migration ${BASELINE} as applied"
-check "(a) both migrations finished" test "$(finished_rows)" = 2
+check "(a) every committed migration and the extra one finished" test "$(finished_rows)" = "${ALL}"
 check "(a) the baseline row is one of them" test "$(baseline_rows)" = 1
 check "(a) the extra column exists" has_extra_column
 check "(a) the existing row survived (the baseline SQL was not run)" test "$(user_rows)" = 1
 check "(a) the database now equals the extended schema.prisma" schema_matches "${FX}" "${SCHEMA}"
 run_migrate "${FX}"
 check "(a) second run is the idempotent path" has_text "migration history found"
-check "(a) second run keeps two finished rows" test "$(finished_rows)" = 2
+check "(a) second run keeps all finished rows" test "$(finished_rows)" = "${ALL}"
 
 # --- (b) a database equal to the EXTENDED schema is refused untouched ----------
 legacy_db extended "${FX}" "${SCHEMA}"
@@ -164,18 +177,18 @@ check "(b) row and column untouched" test "$(user_rows)$(has_extra_column && ech
 # --- fresh database and an upgrade ---------------------------------------------
 new_db fresh
 run_migrate "${FX}"
-check "fresh database, two migrations: exit 0" test "${RC}" -eq 0
-check "fresh database: both migrations finished" test "$(finished_rows)" = 2
+check "fresh database, every migration plus the extra one: exit 0" test "${RC}" -eq 0
+check "fresh database: every migration finished" test "$(finished_rows)" = "${ALL}"
 check "fresh database: equals the extended schema.prisma" schema_matches "${FX}" "${SCHEMA}"
 
-# A deployed database whose history holds only the baseline picks up the new migration.
+# A deployed database whose history holds only the committed migrations picks up the new migration.
 new_db upgrade
 run_migrate
-check "upgrade: the repository's own migrations apply the baseline alone" test "$(finished_rows)" = 1
+check "upgrade: the repository's own migrations apply the committed ones alone" test "$(finished_rows)" = "${COMMITTED}"
 run_migrate "${FX}"
 check "upgrade: exit 0" test "${RC}" -eq 0
 check "upgrade: takes the migration-history path" has_text "migration history found"
-check "upgrade: the extra migration is applied" test "$(finished_rows)$(has_extra_column && echo c)" = 2c
+check "upgrade: the extra migration is applied" test "$(finished_rows)$(has_extra_column && echo c)" = "${ALL}c"
 
 # --- baseline.prisma missing ---------------------------------------------------
 legacy_db no_baseline_file "${FX}" "${BASELINE_SCHEMA}"
@@ -191,7 +204,7 @@ legacy_db repo_baseline "${BACKEND}" "${BASELINE_SCHEMA}"
 run_migrate
 check "repository, database at the baseline: exit 0" test "${RC}" -eq 0
 check "repository, database at the baseline: baseline recorded as applied" has_text "recording the baseline migration ${BASELINE} as applied"
-check "repository, database at the baseline: one finished row, data kept" test "$(finished_rows)$(user_rows)" = 11
+check "repository, database at the baseline: the committed migrations finished, data kept" test "$(finished_rows)$(user_rows)" = "${COMMITTED}1"
 check "repository, database at the baseline: equals schema.prisma" schema_matches "${BACKEND}" "${SCHEMA}"
 
 # --- the baseline schema file matches the baseline migration -------------------

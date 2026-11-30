@@ -194,6 +194,7 @@ model IncidentEvent {
   createdAt  DateTime       @default(now())
 
   @@index([incidentId])
+  @@index([incidentId, createdAt, id])
 }
 
 // --- Alert Subscriptions ---
