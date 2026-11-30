@@ -107,7 +107,7 @@ deploy: require-clean-tree deploy-preflight
 	git pull --rebase origin master
 	@$(MAKE) --no-print-directory deploy-preflight
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) build --pull --no-cache
-	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) up -d --force-recreate
+	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) up -d
 	@echo "✅ Deployed. Check https://demo.telerithm.cloud"
 
 deploy-backend: require-clean-tree deploy-preflight

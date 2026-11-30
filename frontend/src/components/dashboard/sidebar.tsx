@@ -126,7 +126,7 @@ function UserMenu({ user, onNavigate }: { user: SessionUser; onNavigate?: () => 
         type="button"
         aria-expanded={open}
         aria-haspopup="true"
-        aria-controls={menuId}
+        aria-controls={open ? menuId : undefined}
         onClick={() => setOpen((v) => !v)}
         className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-2 transition ${
           open ? "bg-white/10" : "hover:bg-white/6"
@@ -290,7 +290,7 @@ export function Sidebar({ user }: SidebarProps) {
           onClick={() => setMobileOpen((v) => !v)}
           aria-label="Toggle navigation"
           aria-expanded={mobileOpen}
-          aria-controls={drawerId}
+          aria-controls={mobileOpen ? drawerId : undefined}
           className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition hover:text-white"
         >
           {mobileOpen ? (

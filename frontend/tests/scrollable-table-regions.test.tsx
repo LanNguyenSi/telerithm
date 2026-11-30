@@ -15,6 +15,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { LogTable } from "@/components/logs/log-table";
+import { PatternTable } from "@/components/logs/pattern-table";
 import { IssueExplorer } from "@/app/(dashboard)/issues/screen";
 
 const log: LogEntry = {
@@ -316,5 +317,57 @@ describe("ResizeObserver fallback and cleanup", () => {
 
     unmount();
     expect(observer.disconnected).toBe(true);
+  });
+});
+
+describe("pattern table scroll region", () => {
+  const patterns = [
+    {
+      key: "p1",
+      signature: "sig",
+      sampleMessage: "Payment failed",
+      count: 2,
+      latestTimestamp: "2026-04-02T10:30:00.000Z",
+    },
+  ];
+
+  it("is a labelled focusable region while the table overflows", async () => {
+    stubLayout(600, 400);
+    render(<PatternTable patterns={patterns} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "Patterns table" });
+    await waitFor(() => expect(region).toHaveAttribute("tabindex", "0"));
+    assertFocusableRegion("Patterns table");
+  });
+
+  it("adds the tab stop when a different list of patterns makes a fitting table overflow", async () => {
+    // Without ResizeObserver only the initial measure and the review key re-measure.
+    vi.stubGlobal("ResizeObserver", undefined);
+    stubLayout(800, 800);
+    const { rerender } = render(
+      <PatternTable patterns={patterns} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />,
+    );
+    const region = await screen.findByRole("region", { name: "Patterns table" });
+    expect(region).not.toHaveAttribute("tabindex");
+
+    stubElementLayout(region, 1200, 800);
+    rerender(
+      <PatternTable
+        patterns={[
+          { ...patterns[0], key: "p2" },
+          { ...patterns[0], key: "p3" },
+        ]}
+        onOpenPattern={vi.fn()}
+        onConvertToFilter={vi.fn()}
+      />,
+    );
+    expect(region).toHaveAttribute("tabindex", "0");
+  });
+
+  it("has no tab stop when the table fits", async () => {
+    stubLayout(400, 400);
+    render(<PatternTable patterns={patterns} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "Patterns table" });
+    await waitFor(() => expect(() => observerFor(region)).not.toThrow());
+    assertFittingRegion("Patterns table");
   });
 });

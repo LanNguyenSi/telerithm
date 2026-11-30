@@ -28,11 +28,12 @@ describe("UserMenu trigger and popover", () => {
     const trigger = desktopTrigger();
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(trigger.getAttribute("aria-haspopup")).toBe("true");
-    expect(trigger.getAttribute("aria-controls")).toBeTruthy();
+    expect(trigger.hasAttribute("aria-controls")).toBe(false);
     expect(popover(trigger)).toBeNull();
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.getAttribute("aria-controls")).toBeTruthy();
     const pop = popover(trigger);
     expect(pop).not.toBeNull();
     expect(pop?.textContent).toContain("Sign out");
@@ -132,11 +133,35 @@ describe("UserMenu trigger and popover", () => {
     fireEvent.click(screen.getByRole("button", { name: "Toggle navigation" }));
     const [desktop, drawer] = triggers();
     expect(triggers().length).toBe(2);
+    fireEvent.click(desktop);
     const a = desktop.getAttribute("aria-controls");
-    const b = drawer.getAttribute("aria-controls");
     expect(a).toBeTruthy();
+    expect(document.getElementById(a!)).not.toBeNull();
+    fireEvent.click(drawer);
+    const b = drawer.getAttribute("aria-controls");
     expect(b).toBeTruthy();
+    expect(document.getElementById(b!)).not.toBeNull();
     expect(a).not.toBe(b);
+  });
+
+  it("never references an id that is not in the DOM", () => {
+    render(<Sidebar user={admin} />);
+    const check = () => {
+      for (const el of Array.from(document.querySelectorAll("[aria-controls]"))) {
+        expect(document.getElementById(el.getAttribute("aria-controls")!)).not.toBeNull();
+      }
+    };
+    check();
+    fireEvent.click(desktopTrigger());
+    expect(document.querySelectorAll("[aria-controls]").length).toBe(1);
+    check();
+    fireEvent.click(desktopTrigger());
+    fireEvent.click(screen.getByRole("button", { name: "Toggle navigation" }));
+    expect(document.querySelectorAll("[aria-controls]").length).toBe(1);
+    check();
+    fireEvent.click(triggers()[1]);
+    expect(document.querySelectorAll("[aria-controls]").length).toBe(2);
+    check();
   });
 });
 
