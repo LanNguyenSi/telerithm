@@ -103,7 +103,7 @@ export function LogDetailScreen({
           <span className="text-muted">source {decodeHtml(log.sourceId)}</span>
         </div>
         <p className="font-mono text-xs text-muted">{formatDate(log.timestamp)}</p>
-        <p className="whitespace-pre-wrap break-all text-sm text-ink">{decodeHtml(log.message)}</p>
+        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-ink">{decodeHtml(log.message)}</p>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -150,7 +150,7 @@ export function LogDetailScreen({
                       </Link>
                     </div>
                   </div>
-                  <p className="mt-1 break-all font-mono text-xs text-ink">{text}</p>
+                  <p className="mt-1 break-words [overflow-wrap:anywhere] font-mono text-xs text-ink">{text}</p>
                 </div>
               );
             })
@@ -193,7 +193,7 @@ export function LogDetailScreen({
                   <span>{decodeHtml(entry.service)}</span>
                   <span>{decodeHtml(entry.host)}</span>
                 </div>
-                <p className="mt-1 break-all text-xs text-ink">{decodeHtml(entry.message)}</p>
+                <p className="mt-1 break-words [overflow-wrap:anywhere] text-xs text-ink">{decodeHtml(entry.message)}</p>
               </Link>
             ))
           )}
