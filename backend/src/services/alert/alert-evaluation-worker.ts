@@ -21,11 +21,11 @@ function toClickHouseTimestamp(date: Date): string {
 
 // Enabled rules are loaded in constant-size pages (keyset on id, ascending)
 // instead of one findMany, so one tick cannot pull an unbounded rule list into
-// memory. A page never asks for more rows than the tick budget
-// (ALERT_EVAL_MAX_RULES_PER_TICK) still allows, so a tick also cannot evaluate
-// more rules than the budget: the pages of a tick stop at the budget, and a
-// keyset cursor kept on the worker continues the walk on the next tick. Every
-// enabled rule still gets evaluated exactly once per pass of
+// memory. A page evaluates at most what the tick budget
+// (ALERT_EVAL_MAX_RULES_PER_TICK) still allows but fetches one extra row as
+// the sign of whether the rule list continues, so a tick never evaluates more
+// than the budget and a page cut exactly by the budget ends the walk in the
+// same tick. Every enabled rule gets evaluated exactly once per pass of
 // ceil(rules / budget) ticks; see evaluate().
 export const ALERT_RULE_EVAL_BATCH_SIZE = 500;
 
@@ -83,21 +83,30 @@ export class AlertEvaluationWorker {
 
       for (;;) {
         const remaining = budget - evaluated;
-        // The budget cannot go below zero (pages take at most what is left),
-        // so this is the tick's stop condition, not a rule-list end.
+        // The budget cannot go below zero (a page evaluates at most what is
+        // left), so this is the tick's stop condition, not a rule-list end.
         if (remaining <= 0) break;
-        // Keyset paging over id, ascending, pages of at most the batch size
-        // and never more than the remaining budget. The where clause is
+        // Keyset paging over id, ascending: a page evaluates at most the batch
+        // size and never more than the remaining budget, and fetches exactly
+        // one row more than it may evaluate. That extra row is the only
+        // reliable sign of whether the rule list continues: a page cut exactly
+        // by the budget or the batch size ends the pass in this tick instead
+        // of costing an empty probe tick on the next. The where clause is
         // annotated: built as a bare ternary its inference runs through this
         // loop's cursor assignment below and TS refuses to resolve the cycle.
         const take = Math.min(ALERT_RULE_EVAL_BATCH_SIZE, remaining);
         const where: Prisma.AlertRuleWhereInput = { enabled: true };
         if (afterId !== null) where.id = { gt: afterId };
-        const rules = await prisma.alertRule.findMany({
+        const fetched = await prisma.alertRule.findMany({
           where,
           orderBy: { id: "asc" },
-          take,
+          take: take + 1,
         });
+        // A page that did not return the extra row reached the end of the rule
+        // list; the extra row itself is never evaluated here, it is the first
+        // row of the next page.
+        const listContinues = fetched.length > take;
+        const rules = listContinues ? fetched.slice(0, take) : fetched;
 
         for (const rule of rules) {
           try {
@@ -111,13 +120,14 @@ export class AlertEvaluationWorker {
 
         evaluated += rules.length;
         this.passRulesEvaluated += rules.length;
-        if (rules.length < take) {
-          // A short page is the end of the rule list (a page cut by the budget
-          // is full by construction); the next tick wraps to the start.
+        if (!listContinues) {
+          // The fetch came back short of the extra row, so the rule list
+          // ended inside this tick; the next tick wraps to the start.
           reachedListEnd = true;
           break;
         }
-        // Keyset cursor: the next page starts after this page's last id.
+        // Keyset cursor: the next page starts after the last evaluated id,
+        // never after the extra row, whose evaluation is still ahead of it.
         afterId = rules[rules.length - 1].id;
         this.cursorAfterId = afterId;
       }
