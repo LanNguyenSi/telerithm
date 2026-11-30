@@ -219,8 +219,8 @@ In follow mode the collector follows only the first container named in
 `TELERITHM_CONTAINERS` (containers are processed one after another and
 `docker logs --follow` on the first never returns), so run one unit per
 container: the unit below is instantiated per container name (the `%i` in the
-file name and `Environment`), e.g. `telerithm-collector@triologue-api.service`
-and `telerithm-collector@traefik.service` for two containers. Listing several
+file name and `Environment`), e.g. `telerithm-collector@telerithm-backend-1.service`
+and `telerithm-collector@telerithm-frontend-1.service` for two containers. Listing several
 containers in one follow unit is not supported (only the first would be
 followed); it is correct only for a one-shot (cron) run, which does process
 every container in the list:
@@ -251,14 +251,14 @@ EOF
 
 # Enable and start (one instance per container)
 systemctl daemon-reload
-systemctl enable telerithm-collector@triologue-api
-systemctl start telerithm-collector@triologue-api
+systemctl enable telerithm-collector@telerithm-backend-1
+systemctl start telerithm-collector@telerithm-backend-1
 
 # Check status
-systemctl status telerithm-collector@triologue-api
+systemctl status telerithm-collector@telerithm-backend-1
 
 # View logs
-journalctl -u telerithm-collector@triologue-api -f
+journalctl -u telerithm-collector@telerithm-backend-1 -f
 ```
 
 Keep the default `KillMode=control-group` (do not set `KillMode=process`). On a
@@ -403,7 +403,7 @@ Logs are sent to Telerithm in this format:
     {
       "timestamp": "2026-03-21T07:30:00.123Z",
       "level": "info",
-      "service": "triologue-api",
+      "service": "telerithm-backend",
       "message": "Message sent to room abc123"
     }
   ]

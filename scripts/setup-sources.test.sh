@@ -100,9 +100,27 @@ run_setup() {
     TELERITHM_AUTH_TOKEN="${TOKEN_USED}" \
     TELERITHM_TEAM_ID="team_test" \
     "$@" \
-    bash "${SETUP_SH}" 2>&1)" || RC=$?
+    "${BASH}" "${SETUP_SH}" 2>&1)" || RC=$?
   # The "|| RC=$?" keeps a non-zero script exit from tripping the CI step's
   # "bash -e"; RC holds it either way.
+  POSTS="$(grep -c -- '^--curl-argv--$' "${STUB_CURL_ARGV}" || true)"
+}
+
+# run_setup_in <dir> [VAR=val ...]: as run_setup, but the script runs with <dir>
+# as its working directory, so a glob in TELERITHM_SOURCES expands against the
+# files in <dir> (used to prove globbing stays off while the list splits).
+run_setup_in() {
+  local dir="$1"; shift
+  : > "${STUB_CURL_ARGV}"
+  : > "${STUB_CURL_CONFIG}"
+  : > "${STUB_CURL_LOG}"
+  RC=0
+  OUT="$( cd "${dir}" && env -u STUB_HTTP -u TELERITHM_SOURCES \
+    TELERITHM_API="http://stub.invalid/api/v1" \
+    TELERITHM_AUTH_TOKEN="${TOKEN_USED}" \
+    TELERITHM_TEAM_ID="team_test" \
+    "$@" \
+    "${BASH}" "${SETUP_SH}" 2>&1 )" || RC=$?
   POSTS="$(grep -c -- '^--curl-argv--$' "${STUB_CURL_ARGV}" || true)"
 }
 
@@ -236,6 +254,33 @@ for i in 0 1 2 3; do
   else bad "invalid sources ${shown}: rc=${RC} posts=${POSTS} out=${OUT}"; fi
 done
 
+# A glob metacharacter in the list must stay literal while the list splits (the
+# script turns globbing off around the split), so it is refused as an invalid
+# entry instead of expanded against the files in the working directory. The
+# scratch directory holds files with valid names (aa, bb), so a run whose
+# globbing is on would expand '*' to those two names and post them, while a
+# correct run refuses the literal pattern (and '?b', which would match bb)
+# before any curl call.
+GLOB_DIR="${SCRATCH}/globdir"
+mkdir -p "${GLOB_DIR}" && touch "${GLOB_DIR}/aa" "${GLOB_DIR}/bb"
+for pattern in '*' '?b'; do
+  run_setup_in "${GLOB_DIR}" TELERITHM_SOURCES="${pattern}"
+  if [ "${RC}" -ne 0 ] && [ "${POSTS}" -eq 0 ] && [ ! -s "${STUB_CURL_CONFIG}" ] \
+    && grep -qF -- "Invalid TELERITHM_SOURCES entry: ${pattern}" <<< "${OUT}" \
+    && ! grep -qF -- '"name": "aa"' "${STUB_CURL_LOG}" \
+    && ! grep -qF -- '"name": "bb"' "${STUB_CURL_LOG}"; then
+    ok "glob ${pattern}: not expanded against files in the working directory, refused as an invalid entry"
+  else bad "glob ${pattern}: rc=${RC} posts=${POSTS} out=${OUT} payloads=$(cat "${STUB_CURL_LOG}")"; fi
+done
+
+# The default list names no foreign container, checked from the script text and
+# not from a run: on a BSD head the run stops after the first source, so a
+# foreign name at the end of the list would never reach the payloads to be caught
+# by the runtime checks above. This assertion holds on every platform.
+if ! grep -qE -- 'triologue|event-booking|health-dashboard|traefik' "${SETUP_SH}"; then
+  ok "default list (static): setup-sources.sh names no foreign container, independent of head"
+else bad "default list (static): setup-sources.sh still names a foreign container"; fi
+
 run_setup TELERITHM_SOURCES="ab"
 if [ "${POSTS}" -ge 1 ] && grep -qF -- '"name": "ab"' "${STUB_CURL_LOG}"; then
   ok "sources boundary (2 characters): accepted and posted"
@@ -262,11 +307,11 @@ xtrace_run() {
     "$@" "${SETUP_SH}" 2>&1)" || RC=$?
   POSTS="$(grep -c -- '^--curl-argv--$' "${STUB_CURL_ARGV}" || true)"
 }
-xtrace_run bash -x
+xtrace_run "${BASH}" -x
 if ! grep -qF -- "${TOKEN_USED}" <<< "${OUT}" && [ "${POSTS}" -ge 1 ]; then
   ok "bash -x: the session token appears in neither stdout nor stderr and the run still posts"
 else bad "bash -x: rc=${RC} posts=${POSTS} token in output: $(grep -cF -- "${TOKEN_USED}" <<< "${OUT}")"; fi
-xtrace_run env SHELLOPTS=xtrace bash
+xtrace_run env SHELLOPTS=xtrace "${BASH}"
 if ! grep -qF -- "${TOKEN_USED}" <<< "${OUT}" && [ "${POSTS}" -ge 1 ]; then
   ok "SHELLOPTS=xtrace: the session token appears in neither stdout nor stderr and the run still posts"
 else bad "SHELLOPTS=xtrace: rc=${RC} posts=${POSTS} token in output: $(grep -cF -- "${TOKEN_USED}" <<< "${OUT}")"; fi
