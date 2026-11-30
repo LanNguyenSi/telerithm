@@ -31,6 +31,11 @@
 #      one drifts: the x-logging anchor, the per-service deploy blocks and the
 #      healthchecks are plain YAML that compose never compares). Services
 #      behind a compose profile are rendered and checked too (--profile '*').
+#   6. every deploy/*.yml overlay is rendered stacked on docker-compose.yml, and
+#      each service the overlay adds (rendered services of base plus overlay
+#      minus those of the base alone) gets the part-5 properties: a bounded
+#      json-file log, memory and cpu limits and a healthcheck. A new overlay
+#      under deploy/ is picked up by the glob.
 #
 # Usage: scripts/clickhouse-config-guard.sh [repo-root]
 # Needs docker compose and python3. No .env is read: the compose variables get
@@ -50,6 +55,14 @@ if [ -z "$tmp" ] || [ ! -d "$tmp" ]; then
 fi
 trap 'rm -rf "$tmp"' EXIT
 
+# The overlays are rendered stacked on the dev compose, which they extend; the
+# dev compose alone gives the services they do not add. The overlay variables
+# only need to exist (nothing is started).
+overlays=()
+for f in "$root"/deploy/*.yml; do
+  [ -e "$f" ] && overlays+=("deploy/$(basename "$f")")
+done
+
 rendered=()
 for f in "${composes[@]}"; do
   out="$tmp/${f%.yml}.json"
@@ -65,14 +78,37 @@ for f in "${composes[@]}"; do
   rendered+=("$f=$out")
 done
 
-python3 - "$root" "${rendered[@]}" <<'PY'
+overlay_args=()
+if [ "${#overlays[@]}" -gt 0 ]; then
+  base_out="$tmp/docker-compose.base.json"
+  if ! env -u COMPOSE_PROJECT_NAME TELERITHM_SOURCE_ID=ci-dummy TELERITHM_API_KEY=ci-dummy \
+    docker compose --env-file /dev/null --profile '*' -f "$root/docker-compose.yml" config --format json >"$base_out"; then
+    echo "clickhouse-config-guard: FAIL: docker compose config failed for docker-compose.yml" >&2
+    exit 1
+  fi
+  n=0
+  for o in "${overlays[@]}"; do
+    n=$((n + 1))
+    out="$tmp/overlay-$n.json"
+    if ! env -u COMPOSE_PROJECT_NAME TELERITHM_SOURCE_ID=ci-dummy TELERITHM_API_KEY=ci-dummy \
+      docker compose --env-file /dev/null --profile '*' -f "$root/docker-compose.yml" -f "$root/$o" config --format json >"$out"; then
+      echo "clickhouse-config-guard: FAIL: docker compose config failed for docker-compose.yml stacked with $o" >&2
+      exit 1
+    fi
+    overlay_args+=("$o=$out=$base_out")
+  done
+fi
+
+python3 - "$root" "${#rendered[@]}" "${rendered[@]}" "${overlay_args[@]}" <<'PY'
 import json
 import os
 import sys
 import xml.etree.ElementTree as ET
 
 root = sys.argv[1]
-rendered = [arg.split("=", 1) for arg in sys.argv[2:]]
+n_rendered = int(sys.argv[2])
+rendered = [arg.split("=", 1) for arg in sys.argv[3 : 3 + n_rendered]]
+overlays = [arg.split("=", 2) for arg in sys.argv[3 + n_rendered :]]
 
 failures = []
 
@@ -195,17 +231,30 @@ def probe_text(service):
     return " ".join(test) if isinstance(test, list) else str(test or "")
 
 
+def check_service(name, svc, service):
+    if not log_bound(service):
+        fail(f"{name}: service {svc} has no bounded log: logging is {service.get('logging')!r}, must be driver json-file with max-size and max-file (use logging: *default-logging)")
+    for key in ("memory", "cpus"):
+        if limit(service, key) is None:
+            fail(f"{name}: service {svc} has no deploy.resources.limits.{key}")
+    if not has_healthcheck(service):
+        fail(f"{name}: service {svc} has no healthcheck (Compose never restarts an unhealthy container, but docker compose ps and Traefik's docker provider read it)")
+    elif svc == "backend" and backend_probe_url not in probe_text(service):
+        fail(f"{name}: service backend healthcheck must probe {backend_probe_url}, not localhost (localhost resolves to ::1 first and the backend listens on 0.0.0.0 only): {probe_text(service)!r}")
+
+
 for name, services in all_services.items():
     for svc, service in sorted(services.items()):
-        if not log_bound(service):
-            fail(f"{name}: service {svc} has no bounded log: logging is {service.get('logging')!r}, must be driver json-file with max-size and max-file (use logging: *default-logging)")
-        for key in ("memory", "cpus"):
-            if limit(service, key) is None:
-                fail(f"{name}: service {svc} has no deploy.resources.limits.{key}")
-        if not has_healthcheck(service):
-            fail(f"{name}: service {svc} has no healthcheck (Compose never restarts an unhealthy container, but docker compose ps and Traefik's docker provider read it)")
-        elif svc == "backend" and backend_probe_url not in probe_text(service):
-            fail(f"{name}: service backend healthcheck must probe {backend_probe_url}, not localhost (localhost resolves to ::1 first and the backend listens on 0.0.0.0 only): {probe_text(service)!r}")
+        check_service(name, svc, service)
+
+# 6. overlays: only the services the overlay adds to the dev compose.
+for overlay, stacked_path, base_path in overlays:
+    with open(stacked_path) as fh:
+        stacked = json.load(fh).get("services") or {}
+    with open(base_path) as fh:
+        base = json.load(fh).get("services") or {}
+    for svc in sorted(set(stacked) - set(base)):
+        check_service(overlay, svc, stacked[svc])
 
 if len(all_services) == 2:
     (name_a, services_a), (name_b, services_b) = all_services.items()
@@ -248,5 +297,5 @@ if failures:
     for msg in failures:
         print(f"clickhouse-config-guard: FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
-print("clickhouse-config-guard: OK (mounts, XML roots, entrypoint variables, project names, logging, limits, healthchecks)")
+print("clickhouse-config-guard: OK (mounts, XML roots, entrypoint variables, project names, logging, limits, healthchecks, overlays)")
 PY
