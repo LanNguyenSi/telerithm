@@ -48,7 +48,7 @@ export function PatternTable({
                 <td className="px-3 py-2 font-mono text-xs text-ink">{pattern.level ?? "-"}</td>
                 <td className="px-3 py-2 font-mono text-xs text-ink">{pattern.service ? decodeHtml(pattern.service) : "-"}</td>
                 <td className="min-w-64 max-w-2xl px-3 py-2 text-xs text-ink">
-                  <p className="line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                  <p className="line-clamp-2 whitespace-pre-wrap wrap-anywhere">
                     {decodeHtml(pattern.sampleMessage)}
                   </p>
                   <p className="mt-1 font-mono text-[11px] text-muted">signature: {decodeHtml(pattern.signature)}</p>
