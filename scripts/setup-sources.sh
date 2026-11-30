@@ -1,6 +1,12 @@
 #!/bin/bash
 # Setup Log Sources in Telerithm
-# Creates a log source for each Docker container to monitor
+# Creates a log source for each name in TELERITHM_SOURCES (space-separated);
+# unset or empty uses this stack's own application containers.
+
+# This script handles a session token and a trace would print it, so tracing is
+# switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
+# trace of this command itself out of stderr.
+{ set +x; } 2>/dev/null
 
 set -euo pipefail
 
@@ -8,6 +14,14 @@ set -euo pipefail
 TELERITHM_API="${TELERITHM_API:-http://localhost:4000/api/v1}"
 AUTH_TOKEN="${TELERITHM_AUTH_TOKEN:-}"
 TEAM_ID="${TELERITHM_TEAM_ID:-}"
+SOURCES="${TELERITHM_SOURCES:-}"
+
+# The stack's own application containers (the compose file of this stack has
+# project name telerithm; the containers there are telerithm-backend-1 and
+# telerithm-frontend-1, which the collector matches by name). The datastores
+# (postgres, clickhouse, redis) are not collected by default and the reverse
+# proxy runs outside this stack; both are opt-in through TELERITHM_SOURCES.
+DEFAULT_SOURCES="telerithm-backend telerithm-frontend"
 
 # Colors
 RED='\033[0;31m'
@@ -71,6 +85,42 @@ if ! is_plain_secret "$AUTH_TOKEN"; then
   log_error "TELERITHM_AUTH_TOKEN may only contain letters, digits and . _ ~ + / = - (refused, value not shown)."
   exit 1
 fi
+
+# True only for a non-empty string of 2 to 100 characters from A-Z a-z 0-9 _ -.
+# A source name reaches the API twice from here: unescaped inside the JSON
+# heredoc in create_source (so a quote or a brace would corrupt the payload)
+# and inside the name of an exported variable (with - turned to _, so any other
+# character would not be a valid variable name). The API's
+# createSourceSchema.name accepts a trimmed 2 to 100 character string, so this
+# check restricts names only where the shell needs it, not below the API.
+is_source_name() {
+  local LC_ALL=C re='^[A-Za-z0-9_-]{2,100}$'
+  [[ $1 =~ $re ]]
+}
+
+# Source list: TELERITHM_SOURCES (space-separated names) overrides the default;
+# unset or empty means the default. A value that is set but holds no name
+# (whitespace only) is refused, not silently replaced by the default. Every
+# entry is checked before any curl call, and a refusal names the bad entry.
+if [ -z "$SOURCES" ]; then
+  SOURCES="$DEFAULT_SOURCES"
+fi
+# Globbing is off while the list splits, so a * or ? in the value stays a
+# literal character and reaches the check below instead of matching files.
+set -f
+# shellcheck disable=SC2206  # word splitting is intended: the list splits here
+SOURCE_NAMES=($SOURCES)
+set +f
+if [ "${#SOURCE_NAMES[@]}" -eq 0 ]; then
+  log_error "TELERITHM_SOURCES is set but holds no source name (each name must be 2 to 100 characters from A-Z a-z 0-9 _ -)."
+  exit 1
+fi
+for source_name in "${SOURCE_NAMES[@]}"; do
+  if ! is_source_name "$source_name"; then
+    log_error "Invalid TELERITHM_SOURCES entry: $source_name (each name must be 2 to 100 characters from A-Z a-z 0-9 _ -)."
+    exit 1
+  fi
+done
 
 # Create a log source
 create_source() {
@@ -145,17 +195,13 @@ main() {
     exit 1
   fi
   
-  # Create sources for common containers
-  log_info "Creating log sources for Docker containers..."
+  # Create the configured sources (TELERITHM_SOURCES or the default list)
+  log_info "Creating log sources: ${SOURCE_NAMES[*]}"
   echo ""
   
-  create_source "triologue-api" "HTTP"
-  create_source "triologue-frontend" "HTTP"
-  create_source "event-booking-app" "HTTP"
-  create_source "traefik" "HTTP"
-  create_source "health-dashboard" "HTTP"
-  create_source "telerithm-backend" "HTTP"
-  create_source "telerithm-frontend" "HTTP"
+  for source_name in "${SOURCE_NAMES[@]}"; do
+    create_source "$source_name" "HTTP"
+  done
   
   echo ""
   log_success "All sources created!"
@@ -166,7 +212,9 @@ main() {
   echo ""
   echo "     export TELERITHM_SOURCE_ID='<source-id-for-main-collection>'"
   echo "     export TELERITHM_API_KEY='<api-key>'"
-  echo "     export TELERITHM_CONTAINERS='triologue-api triologue-frontend traefik'"
+  echo "     export TELERITHM_CONTAINERS='telerithm-backend-1 telerithm-frontend-1'"
+  echo "     (the collector matches docker container names, list them with:"
+  echo "     docker ps --format '{{.Names}}')"
   echo ""
   echo "  3. Run the log collector:"
   echo "     ./scripts/collect-docker-logs.sh"

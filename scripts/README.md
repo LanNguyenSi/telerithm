@@ -49,15 +49,20 @@ export TELERITHM_TEAM_ID='team_abc123'  # Get from GET /api/v1/teams (Bearer tok
 ./scripts/setup-sources.sh
 ```
 
-This creates log sources for:
+By default this creates log sources for telerithm's own application
+containers:
 
-- triologue-api
-- triologue-frontend
-- event-booking-app
-- traefik
-- health-dashboard
 - telerithm-backend
 - telerithm-frontend
+
+Set `TELERITHM_SOURCES` (space-separated names, each 2 to 100 characters of
+`A-Z a-z 0-9 _ -`, refused with an error otherwise) to create sources for a
+different set instead; unset or empty keeps this default. The datastores
+(`telerithm-postgres`, `telerithm-clickhouse`, `telerithm-redis`) are not in
+the default and their logs are opt-in, for example
+`export TELERITHM_SOURCES="telerithm-backend telerithm-frontend telerithm-postgres"`.
+The compose stack has no traefik service (its proxy runs outside the stack, on
+an external network), so no default source is created for a proxy.
 
 Copy the API keys from the output for the next step.
 
@@ -70,7 +75,7 @@ Send Docker container logs to Telerithm:
 export TELERITHM_API="http://localhost:4000/api/v1"
 export TELERITHM_SOURCE_ID="src_abc123"  # From setup-sources.sh output
 export TELERITHM_API_KEY="lf_xyz789..."  # From setup-sources.sh output
-export TELERITHM_CONTAINERS="triologue-api triologue-frontend traefik"
+export TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1"  # names from: docker ps --format '{{.Names}}'
 
 # One-time collection (last 100 lines)
 ./scripts/collect-docker-logs.sh
@@ -186,7 +191,7 @@ cat > /etc/cron.d/telerithm-collector <<EOF
 # Collect Docker logs every minute. The state file (see "State and Duplicates")
 # makes each line go once even though the run repeats; flock -n skips a run
 # that would overlap the previous one (an overlapping run would double-send).
-* * * * * root TELERITHM_API="http://localhost:4000/api/v1" TELERITHM_SOURCE_ID="src_abc123" TELERITHM_API_KEY="lf_xyz..." TELERITHM_CONTAINERS="triologue-api traefik" flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
+* * * * * root TELERITHM_API="http://localhost:4000/api/v1" TELERITHM_SOURCE_ID="src_abc123" TELERITHM_API_KEY="lf_xyz..." TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1" flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
 EOF
 
 # Restart cron
@@ -357,8 +362,9 @@ bash scripts/clickhouse-config-guard.sh
 | `TELERITHM_API`        | `http://localhost:4000/api/v1` | Telerithm API base URL        |
 | `TELERITHM_AUTH_TOKEN` | (required)                     | Bearer token from login       |
 | `TELERITHM_TEAM_ID`    | (required)                     | Team ID to create sources for |
+| `TELERITHM_SOURCES`    | `telerithm-backend telerithm-frontend` | Space-separated source names to create; unset or empty uses the default, each name must be 2 to 100 characters of `A-Z a-z 0-9 _ -` (an invalid entry is refused before any request) |
 
-In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options. `collect-docker-logs.sh` also switches shell tracing off as its first command, so running it with `bash -x` or `SHELLOPTS=xtrace` never prints the API key.
+In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options. `packages/cli/logforge-pipe.sh`, `collect-docker-logs.sh` and `setup-sources.sh` all switch shell tracing off as their first command, so running them with `bash -x` or `SHELLOPTS=xtrace` never prints the API key or the session token.
 
 ## Dependencies
 
@@ -465,13 +471,13 @@ For better organization, create one source per container:
 ./scripts/setup-sources.sh
 
 # Collect from each source separately
-export TELERITHM_CONTAINERS="triologue-api"
-export TELERITHM_SOURCE_ID="src_triologue_api_123"
+export TELERITHM_CONTAINERS="telerithm-backend-1"
+export TELERITHM_SOURCE_ID="src_telerithm_backend_123"
 export TELERITHM_API_KEY="lf_api_key_1"
 ./scripts/collect-docker-logs.sh &
 
-export TELERITHM_CONTAINERS="traefik"
-export TELERITHM_SOURCE_ID="src_traefik_456"
+export TELERITHM_CONTAINERS="telerithm-frontend-1"
+export TELERITHM_SOURCE_ID="src_telerithm_frontend_456"
 export TELERITHM_API_KEY="lf_api_key_2"
 ./scripts/collect-docker-logs.sh &
 ```

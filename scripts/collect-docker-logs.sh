@@ -146,7 +146,7 @@ fi
 
 if [ -z "$CONTAINERS" ]; then
   log_error "TELERITHM_CONTAINERS not set. Please specify containers to monitor."
-  log_info "Example: export TELERITHM_CONTAINERS='triologue-api triologue-frontend traefik'"
+  log_info "Example: export TELERITHM_CONTAINERS='telerithm-backend-1 telerithm-frontend-1' (names from: docker ps --format '{{.Names}}')"
   exit 1
 fi
 
