@@ -11,6 +11,23 @@
 #   TELERITHM_API_KEY   - API key for the source (required)
 #   BATCH_SIZE         - Max lines per batch (default: 50)
 #   FLUSH_INTERVAL     - Seconds between flushes (default: 5)
+#   FAILURE_REPORT_INTERVAL
+#                      - Seconds between repeated reports of the same failure
+#                        (default: 60, at most 9 digits; 0 reports every
+#                        failed batch)
+#
+# Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
+# never reaches it, is dropped. The pipe never retries and never blocks the
+# app, so it says so on stderr instead: the first failure of a kind (a status
+# code, or a curl exit code) prints one line naming the kind, the endpoint and
+# how much was lost; while that same kind keeps failing another line comes at
+# most once per FAILURE_REPORT_INTERVAL seconds with what was lost since the
+# last line, a new kind always prints at once, and the exit adds one summary
+# line for anything dropped after the last one. No line carries the API key,
+# any credentials embedded in TELERITHM_URL or any log content; if the
+# process reading stderr has gone away a report is silently dropped instead
+# of killing the pipe (it keeps posting every batch); and the exit status
+# stays 0.
 
 # This script handles an API key and a trace would print it, so tracing is
 # switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
@@ -24,6 +41,20 @@ set -euo pipefail
 : "${TELERITHM_API_KEY:?TELERITHM_API_KEY is required}"
 : "${BATCH_SIZE:=50}"
 : "${FLUSH_INTERVAL:=5}"
+
+# How long a failure kind must stay silent before it may report again (see
+# report_drop). Unset or empty takes the default. Anything that is not a whole
+# number of seconds is refused here, before a single line of stdin is read, so
+# a typo in the variable fails the start instead of quietly changing how often
+# the pipe talks. At most 9 digits: a longer value is out of range for the
+# integer comparisons in report_drop, where it would fail as "integer
+# expression expected" and silently skip the rate limit, so it is refused here
+# like a non-number instead.
+: "${FAILURE_REPORT_INTERVAL:=60}"
+if ! [[ $FAILURE_REPORT_INTERVAL =~ ^[0-9]{1,9}$ ]]; then
+  echo "FAILURE_REPORT_INTERVAL must be a whole number of seconds, 0 or more." >&2
+  exit 1
+fi
 
 # True only for a non-empty string made of A-Z a-z 0-9 . _ ~ + / = -
 # (the ^ and $ in the pattern anchor it to the whole string; bash does not
@@ -47,6 +78,14 @@ if ! is_plain_secret "$TELERITHM_API_KEY"; then
 fi
 
 ENDPOINT="${TELERITHM_URL}/api/v1/ingest/${TELERITHM_SOURCE_ID}"
+# ENDPOINT as the report lines print it: TELERITHM_URL may carry credentials
+# as userinfo (http://user:pass@host) and those must never reach stderr, so
+# the userinfo part between :// and the host is stripped for display. The
+# pattern cannot cross a /, ? or #, so only a real userinfo@ is removed and
+# an @ later in the URL is left alone; inside the userinfo it runs to the last
+# @ before the host, as curl does, so a password holding an @ is removed whole. The request itself still uses the
+# untouched ENDPOINT.
+REPORT_ENDPOINT=$(printf '%s' "$ENDPOINT" | sed -E 's#^([^:/?#]+://)[^/?#]*@#\1#')
 BUFFER=()
 
 # Sub-second-safe elapsed-time tracking for the periodic (idle) flush below.
@@ -113,10 +152,24 @@ flush() {
     # builtin, so the key never enters any process's argv. Only keys made
     # of the allow-listed characters get here (see the validation above),
     # so the config line needs no escaping.
-    curl -s -X POST "$ENDPOINT" \
+    #
+    # -w '%{http_code}' is what separates a delivered batch from a refused
+    # one (the ingest answers 202; 403 after a key rotation, 413 or 400 over
+    # the entry cap), and curl's own exit status separates a request that
+    # never left (6 DNS, 7 connection, 28 timeout) from both: on such a
+    # failure curl writes 000 and exits non-zero. Any 2xx counts as
+    # delivered; anything else is one dropped batch, reported by its kind.
+    local code="" rc=0
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ENDPOINT" \
       --config <(printf 'header = "X-API-Key: %s"\n' "$TELERITHM_API_KEY") \
       -H "Content-Type: application/json" \
-      -d "$payload" > /dev/null 2>&1 || true
+      -d "$payload" 2>/dev/null) || rc=$?
+
+    if [ "$rc" -ne 0 ] || [ "${code:-000}" = "000" ]; then
+      report_drop "curl exit $rc" "${#BUFFER[@]}"
+    elif [[ ! $code =~ ^2[0-9][0-9]$ ]]; then
+      report_drop "HTTP $code" "${#BUFFER[@]}"
+    fi
 
     BUFFER=()
   fi
@@ -127,7 +180,88 @@ flush() {
   LAST_FLUSH=$(now_us)
 }
 
-trap flush EXIT
+# Drop accounting and the rate-limited failure report (called from flush).
+#
+# A batch that the endpoint refuses or that never gets there is gone: the pipe
+# buffers nothing past the current batch, does not retry and must never block
+# the app whose output it ships, so the only thing left is to tell the operator
+# about it here, on stderr. To stay readable under a persistent failure the
+# reports are grouped by failure kind: the first one of a kind goes out at
+# once, further ones of that same kind at most once per
+# FAILURE_REPORT_INTERVAL seconds (0 means every one), a change of kind goes
+# out at once, and each line says how many lines and batches were lost since
+# the previous line, so the silent ones are counted, not hidden. The totals
+# since the start let the exit summary state the whole run. Neither the key,
+# any credentials in TELERITHM_URL nor any part of the payload reaches these
+# lines (report_drop and report_summary print REPORT_ENDPOINT, not ENDPOINT).
+
+# emit_stderr <line>: one line to stderr, never at the price of the pipe.
+# The process reading our stderr may have gone away; a write to that dead
+# pipe raises SIGPIPE, and a shell killed by it would stop shipping every
+# later batch (the whole point of the pipe is to keep posting). So the write
+# happens in a subshell: only the subshell can die from the signal, ||
+# absorbs its status under errexit, and the line is silently dropped. A
+# `trap '' PIPE` in the main shell is not enough on its own: measured under
+# /bin/bash 3.2 the pipe still ended after the first failed report that way.
+# A wrapper group `{ ...; } 2>/dev/null` is wrong too, because the inner
+# >&2 resolves to /dev/null and no report would ever be seen. Subshell-only
+# holds on bash 3.2 and bash 5 alike: with the default disposition the
+# subshell dies quietly on the signal and nothing else notices.
+emit_stderr() {
+  ( printf '%s\n' "$1" >&2 ) || :
+}
+
+TOTAL_LINES=0
+TOTAL_BATCHES=0
+PENDING_LINES=0
+PENDING_BATCHES=0
+LAST_KIND=""
+LAST_REPORT_US=0
+
+# report_drop <kind> <lines>: count one dropped batch and report it if due.
+report_drop() {
+  local kind="$1" lines="$2" now
+  PENDING_LINES=$(( PENDING_LINES + lines ))
+  PENDING_BATCHES=$(( PENDING_BATCHES + 1 ))
+  TOTAL_LINES=$(( TOTAL_LINES + lines ))
+  TOTAL_BATCHES=$(( TOTAL_BATCHES + 1 ))
+  now=$(now_us)
+  if [ "$FAILURE_REPORT_INTERVAL" -gt 0 ] && [ "$kind" = "$LAST_KIND" ] &&
+     [ $(( (now - LAST_REPORT_US) / 1000000 )) -lt "$FAILURE_REPORT_INTERVAL" ]; then
+    return 0
+  fi
+  local hint="the batch is dropped, not retried"
+  case "$kind" in
+    "HTTP 401" | "HTTP 403")
+      hint="check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped"
+      ;;
+  esac
+  emit_stderr "$(printf 'logforge-pipe: dropped %d lines in %d batches (%s) sending to %s; %s\n' \
+    "$PENDING_LINES" "$PENDING_BATCHES" "$kind" "$REPORT_ENDPOINT" "$hint")"
+  LAST_KIND="$kind"
+  LAST_REPORT_US="$now"
+  PENDING_LINES=0
+  PENDING_BATCHES=0
+}
+
+# The one line the exit adds when something was dropped after the last report.
+report_summary() {
+  if [ "$PENDING_BATCHES" -gt 0 ]; then
+    emit_stderr "$(printf 'logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report; %d lines in %d batches dropped in total, not retried\n' \
+      "$PENDING_LINES" "$PENDING_BATCHES" "$LAST_KIND" "$REPORT_ENDPOINT" \
+      "$TOTAL_LINES" "$TOTAL_BATCHES")"
+  fi
+}
+
+# On the way out: send whatever is still buffered, then state anything that
+# was dropped after the last rate-limited report. The exit status stays the
+# script's own (0 on a normal run): a failed send is reported, never returned.
+on_exit() {
+  flush
+  report_summary
+}
+
+trap on_exit EXIT
 
 # Main read loop, restructured to avoid a busy-loop/flush-storm under a slow
 # trickle of input that ends near a read timeout (agent-tasks 73da842f).
