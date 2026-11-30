@@ -343,6 +343,25 @@ for target in deploy deploy-backend deploy-frontend; do
   else bad "${target}: failing git status rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
 done
 
+# a routine deploy recreates only what changed: the full deploy runs a plain
+# `up -d` (no --force-recreate, no service list, so unchanged datastores keep
+# running), while the one-service targets still force-recreate their service
+reset_repo
+run_make deploy
+UP_LINE="$(grep -E '^docker compose .* up ' "${CALL_LOG}")"
+if [ "${RC}" -eq 0 ] && [ "$(grep -cE '^docker compose .* up ' "${CALL_LOG}")" -eq 1 ] \
+  && [[ "${UP_LINE}" == *" up -d" ]] && [[ "${UP_LINE}" != *--force-recreate* ]]; then
+  ok "deploy: up -d without --force-recreate and without a service list"
+else bad "deploy: up line rc=${RC} line=${UP_LINE}"; fi
+for target_service in deploy-backend:backend deploy-frontend:frontend; do
+  reset_repo
+  run_make "${target_service%%:*}"
+  UP_LINE="$(grep -E '^docker compose .* up ' "${CALL_LOG}")"
+  if [ "${RC}" -eq 0 ] && [[ "${UP_LINE}" == *" up -d --no-deps --force-recreate ${target_service##*:}" ]]; then
+    ok "${target_service%%:*}: up -d --no-deps --force-recreate ${target_service##*:}"
+  else bad "${target_service%%:*}: up line rc=${RC} line=${UP_LINE}"; fi
+done
+
 # the Makefile must not stash at all
 if ! grep -n "git stash" "${MAKEFILE}" | grep -v '^[0-9]*:#' | grep -q .; then
   ok "Makefile: no git stash command remains"
