@@ -39,8 +39,9 @@ describe("PatternTable", () => {
   it("wraps at word boundaries and keeps a minimum width for the pattern cell", () => {
     render(<PatternTable patterns={[pattern]} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />);
     const message = screen.getByText(/Token refresh for user/);
-    expect(message.className).toContain("break-words");
-    expect(message.className).toContain("[overflow-wrap:anywhere]");
+    expect(message.className).toContain("wrap-anywhere");
+    expect(message.className).not.toContain("break-words");
+    expect(message.className).not.toContain("[overflow-wrap:anywhere]");
     expect(message.className).not.toContain("break-all");
     expect(message.closest("td")?.className).toContain("min-w-64");
   });

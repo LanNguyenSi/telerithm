@@ -174,7 +174,7 @@ export function LiveTail({ teamId }: { teamId: string }) {
                 <span>{decodeHtml(log.service)}</span>
                 <span>{log.level}</span>
               </div>
-              <p className="mt-1.5 break-words [overflow-wrap:anywhere] text-sm text-ink">{decodeHtml(log.message)}</p>
+              <p className="mt-1.5 wrap-anywhere text-sm text-ink">{decodeHtml(log.message)}</p>
             </article>
           ))
         )}

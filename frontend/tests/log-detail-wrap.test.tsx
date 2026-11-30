@@ -46,8 +46,10 @@ const contextEntry: LogEntry = {
 
 function expectWordWrap(element: HTMLElement) {
   const classes = element.className.split(/\s+/);
-  expect(classes).toContain("break-words");
-  expect(classes).toContain("[overflow-wrap:anywhere]");
+  // The computed overflow-wrap is verified in the browser; jsdom only sees class names.
+  expect(classes).toContain("wrap-anywhere");
+  expect(classes).not.toContain("break-words");
+  expect(classes).not.toContain("[overflow-wrap:anywhere]");
   expect(classes).not.toContain("break-all");
 }
 
