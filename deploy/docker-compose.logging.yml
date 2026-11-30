@@ -27,6 +27,14 @@
 #   TELERITHM_SOURCE_ID - The source ID to ingest logs into
 #   TELERITHM_API_KEY   - API key for the source (lf_xxx)
 
+# Bounded container logs, the same cap as the prod composes (anchors do not
+# cross files, so the block is defined here again).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   vector:
     # Opt-in only: the socket mount below is a host root lever (see the header).
@@ -49,6 +57,20 @@ services:
     networks:
       - default
     restart: unless-stopped
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    # Vector's API listens on the container loopback only (see the [api] block
+    # in deploy/vector/vector.toml); no port is published.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8686/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   vector-data:

@@ -30,8 +30,9 @@ failed=0
 fresh_copy() {
   rm -rf "$work/tree"
   mkdir -p "$work/tree/backend"
-  cp "$repo/docker-compose.prod.yml" "$repo/docker-compose.traefik.yml" "$work/tree/"
+  cp "$repo/docker-compose.prod.yml" "$repo/docker-compose.traefik.yml" "$repo/docker-compose.yml" "$work/tree/"
   cp -R "$repo/backend/clickhouse" "$work/tree/backend/clickhouse"
+  cp -R "$repo/deploy" "$work/tree/deploy"
 }
 
 # replace <file> <old> <new>: exact, single replacement; fails the test run if
@@ -299,6 +300,45 @@ volumes:
 volumes:
   pgdata:"
 expect_fail "unbounded service behind a profile (prod)" "docker-compose.prod.yml: service debugger has no bounded log"
+
+# Overlays under deploy/ are rendered stacked on docker-compose.yml, and the
+# services they add get the same log, limit and healthcheck requirements as the
+# prod services. One case per property, each naming the overlay file and the
+# service.
+overlay=deploy/docker-compose.logging.yml
+
+fresh_copy
+replace "$overlay" '    logging: *default-logging
+' ''
+expect_fail "overlay vector service has no bounded log" "$overlay: service vector has no bounded log"
+
+fresh_copy
+replace "$overlay" '          memory: 256M
+' ''
+expect_fail "overlay vector service has no memory limit" "$overlay: service vector has no deploy.resources.limits.memory"
+
+fresh_copy
+replace "$overlay" '          cpus: "0.5"
+' ''
+expect_fail "overlay vector service has no cpus limit" "$overlay: service vector has no deploy.resources.limits.cpus"
+
+fresh_copy
+replace "$overlay" '    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8686/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+' ''
+expect_fail "overlay vector service has no healthcheck" "$overlay: service vector has no healthcheck"
+
+# A second overlay is picked up by the glob: an unbounded copy of the overlay
+# under another name must fail with that file's name.
+fresh_copy
+cp "$work/tree/$overlay" "$work/tree/deploy/second.yml"
+replace deploy/second.yml '    logging: *default-logging
+' ''
+expect_fail "second overlay is checked too" "deploy/second.yml: service vector has no bounded log"
 
 # The guard's own fail-closed mktemp: run the guard itself with TMPDIR set to a
 # directory that does not exist, started from a decoy directory holding a
