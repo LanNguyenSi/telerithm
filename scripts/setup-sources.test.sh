@@ -7,11 +7,10 @@
 # transport, the source list (default, TELERITHM_SOURCES override, precedence,
 # name check) and that `bash -x` or SHELLOPTS=xtrace never prints the token.
 #
-# setup-sources.sh parses the response with `head -n-1`, which is GNU-only:
-# on a BSD head (macOS) that assignment fails and `set -e` stops the script
-# after the first source. That behaviour is the script's and stays as it is,
-# so only the assertions that need a completed run are gated on a feature
-# probe (GNU_HEAD); the token/argv/config assertions run on every platform.
+# The response split (`tail -n1` for the status, `sed '$d'` for the body) is
+# portable, and a static case pins that neither setup-sources.sh nor
+# collect-docker-logs.sh ever goes back to the GNU-only negative `head` count,
+# so every assertion runs on a BSD head (macOS) and on GNU coreutils alike.
 #
 # Usage: bash scripts/setup-sources.test.sh
 # Must pass under bash 3.2 (/bin/bash on macOS) and bash 5.
@@ -20,6 +19,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_SH="${SCRIPT_DIR}/setup-sources.sh"
+COLLECT_SH="${SCRIPT_DIR}/collect-docker-logs.sh"
 
 # A failed mktemp must stop the run before the cleanup trap exists: an empty
 # SCRATCH would otherwise point the trap at the caller's directory.
@@ -35,11 +35,6 @@ remove_scratch() {
   rm -rf "$1"
 }
 trap 'remove_scratch "${SCRATCH}"' EXIT
-
-GNU_HEAD=y
-if ! printf 'a\nb\n' | head -n-1 >/dev/null 2>&1; then
-  GNU_HEAD=n
-fi
 
 # --- stub curl -----------------------------------------------------------------
 # Answers STUB_HTTP (default 201, the status createSource accepts) to every
@@ -126,15 +121,13 @@ run_setup_in() {
 
 # --- 1. accepted run: token via --config only, behaviour otherwise intact ------
 run_setup
-if [ "${GNU_HEAD}" = y ]; then
-  if [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] && grep -q "All sources created!" <<< "${OUT}"; then
-    ok "accepted run: exit 0, the two default sources created"
-  else bad "accepted run: rc=${RC} posts=${POSTS} out=${OUT}"; fi
-else
-  if [ "${POSTS}" -ge 1 ]; then
-    ok "accepted run: sources created until the script's GNU-only 'head -n-1' stops it (BSD platform, exit ${RC})"
-  else bad "accepted run: no curl call at all: rc=${RC} out=${OUT}"; fi
-fi
+# (the color codes sit between the label and the value, so label and value are
+# checked as separate patterns)
+if [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] && grep -q "All sources created!" <<< "${OUT}" \
+  && grep -q "Source ID" <<< "${OUT}" && grep -q "src_stub_id" <<< "${OUT}" \
+  && grep -q "API Key" <<< "${OUT}" && grep -q "lf_stub_answer_key" <<< "${OUT}"; then
+  ok "accepted run: exit 0, the two default sources created, the id and key parsed from the body are shown"
+else bad "accepted run: rc=${RC} posts=${POSTS} out=${OUT}"; fi
 if ! grep -qF -- "${TOKEN_USED}" "${STUB_CURL_ARGV}" && ! grep -qF -- "${TOKEN_USED}" <<< "${OUT}"; then
   ok "token never in argv: the token value appears in no recorded curl argument and not in the output"
 else bad "token never in argv: the token appeared in curl argv or output"; fi
@@ -168,7 +161,7 @@ for hostile in "${HOSTILE_TOKENS[@]}"; do
 done
 run_setup TELERITHM_AUTH_TOKEN='eyJ-alg.9f3c-_payload'
 if [ "${POSTS}" -ge 1 ] && ! grep -qF -- 'eyJ-alg.9f3c-_payload' "${STUB_CURL_ARGV}" \
-  && { [ "${GNU_HEAD}" = n ] || [ "${RC}" -eq 0 ]; }; then
+  && [ "${RC}" -eq 0 ]; then
   ok "token with . - _ characters: accepted and still kept out of argv"
 else bad "ordinary token: rc=${RC} posts=${POSTS} out=${OUT}"; fi
 
@@ -180,12 +173,11 @@ if [ "${RC}" -ne 0 ] && [ "${POSTS}" -eq 0 ] && grep -q "TELERITHM_AUTH_TOKEN no
   ok "empty token: still refused before curl starts"
 else bad "empty token: rc=${RC} posts=${POSTS} out=${OUT}"; fi
 
-# --- 4. refused create: the failure path still reports the status ---------------
+# --- 4. refused create: the failure path still reports the status and body -----
 run_setup STUB_HTTP=500
-if [ "${RC}" -ne 0 ] && [ "${GNU_HEAD}" = y ] && grep -q "Failed to create source (HTTP 500)" <<< "${OUT}"; then
-  ok "refused create (HTTP 500): error logged with the status, run exits non-zero"
-elif [ "${RC}" -ne 0 ] && [ "${GNU_HEAD}" = n ]; then
-  ok "refused create (HTTP 500): run exits non-zero (the logged status needs GNU head, BSD platform)"
+if [ "${RC}" -ne 0 ] && grep -q "Failed to create source (HTTP 500)" <<< "${OUT}" \
+  && grep -q "Failed to create source (HTTP 500): {\"source\"" <<< "${OUT}"; then
+  ok "refused create (HTTP 500): error logged with the status and the response body, run exits non-zero"
 else bad "refused create: rc=${RC} out=${OUT}"; fi
 
 # --- 5. source list: default, override, precedence, name check ------------------
@@ -193,10 +185,8 @@ else bad "refused create: rc=${RC} out=${OUT}"; fi
 # list wins), empty (same input as unset, the default list wins), set (only the
 # names given are posted, the default ones not), and an invalid entry (refused
 # before any curl call, the message names the entry). Each accepted case posts
-# the listed names; the second payload is only visible on a GNU head (on BSD
-# the script's own `head -n-1` stops it after the first source, as in case 1),
-# so the full two-source posting is asserted under GNU_HEAD=y and every
-# platform shares the first-payload and not-posted checks. A 2-character and a
+# every listed name and completes with exit 0, on a BSD head and on GNU
+# coreutils alike. A 2-character and a
 # 100-character name are accepted (the bounds), so a refusal pins the check to
 # 2 to 100 characters of A-Z a-z 0-9 _ -.
 no_foreign_names() {
@@ -207,24 +197,22 @@ run_setup
 if [ "${POSTS}" -ge 1 ] && grep -qF -- '"name": "telerithm-backend"' "${STUB_CURL_LOG}" && no_foreign_names; then
   ok "sources unset (first source): telerithm-backend is posted, no foreign name anywhere in the payloads"
 else bad "sources unset: rc=${RC} posts=${POSTS} payloads=$(cat "${STUB_CURL_LOG}")"; fi
-if [ "${GNU_HEAD}" = n ]; then
-  ok "sources unset (second source): skipped on a BSD head (posts=${POSTS}, the run stops after the first source)"
-elif [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] && grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}" && no_foreign_names; then
+if [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] && grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}" && no_foreign_names; then
   ok "sources unset: exactly two sources posted, telerithm-backend and telerithm-frontend, no foreign name"
 else bad "sources unset: rc=${RC} posts=${POSTS} payloads=$(cat "${STUB_CURL_LOG}")"; fi
 
 run_setup TELERITHM_SOURCES=""
-if [ "${POSTS}" -ge 1 ] && grep -qF -- '"name": "telerithm-backend"' "${STUB_CURL_LOG}" && no_foreign_names \
-  && { [ "${GNU_HEAD}" = n ] || { [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] \
-       && grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}"; }; }; then
+if [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] \
+  && grep -qF -- '"name": "telerithm-backend"' "${STUB_CURL_LOG}" \
+  && grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}" && no_foreign_names; then
   ok "sources empty: treated as unset, the default list is posted (empty does not mean no sources)"
 else bad "sources empty: rc=${RC} posts=${POSTS} payloads=$(cat "${STUB_CURL_LOG}")"; fi
 
 run_setup TELERITHM_SOURCES="telerithm-postgres telerithm-backend"
-if [ "${POSTS}" -ge 1 ] && grep -qF -- '"name": "telerithm-postgres"' "${STUB_CURL_LOG}" \
-  && ! grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}" \
-  && { [ "${GNU_HEAD}" = n ] || { [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] \
-       && grep -qF -- '"name": "telerithm-backend"' "${STUB_CURL_LOG}"; }; }; then
+if [ "${RC}" -eq 0 ] && [ "${POSTS}" -eq 2 ] \
+  && grep -qF -- '"name": "telerithm-postgres"' "${STUB_CURL_LOG}" \
+  && grep -qF -- '"name": "telerithm-backend"' "${STUB_CURL_LOG}" \
+  && ! grep -qF -- '"name": "telerithm-frontend"' "${STUB_CURL_LOG}"; then
   ok "sources set: only the given names are posted in the given order, the default telerithm-frontend is not"
 else bad "sources set: rc=${RC} posts=${POSTS} payloads=$(cat "${STUB_CURL_LOG}")"; fi
 
@@ -274,12 +262,20 @@ for pattern in '*' '?b'; do
 done
 
 # The default list names no foreign container, checked from the script text and
-# not from a run: on a BSD head the run stops after the first source, so a
-# foreign name at the end of the list would never reach the payloads to be caught
-# by the runtime checks above. This assertion holds on every platform.
+# not from a run: a static check cannot miss an entry the run order would hide,
+# and it holds on every platform.
 if ! grep -qE -- 'triologue|event-booking|health-dashboard|traefik' "${SETUP_SH}"; then
   ok "default list (static): setup-sources.sh names no foreign container, independent of head"
 else bad "default list (static): setup-sources.sh still names a foreign container"; fi
+
+# Both scripts split curl's `-w "\n%{http_code}"` output with `tail -n1` and
+# `sed '$d'`: a negative `head` count is GNU-only (BSD head refuses it and
+# `set -e` then stops the script), so neither script may contain one. This
+# guard holds on every platform and fails the moment a negative count returns
+# to either script.
+if ! grep -qE 'head -n ?-[0-9]' "${SETUP_SH}" "${COLLECT_SH}"; then
+  ok "static (head): setup-sources.sh and collect-docker-logs.sh contain no negative head count"
+else bad "static (head): a negative head count is back in setup-sources.sh or collect-docker-logs.sh"; fi
 
 run_setup TELERITHM_SOURCES="ab"
 if [ "${POSTS}" -ge 1 ] && grep -qF -- '"name": "ab"' "${STUB_CURL_LOG}"; then
@@ -293,8 +289,7 @@ else bad "sources boundary (100 characters): rc=${RC} posts=${POSTS}"; fi
 # --- 6. tracing never prints the session token ----------------------------------
 # The token is read at the top of the script, so tracing must be off before
 # that: neither `bash -x` nor `SHELLOPTS=xtrace` may put it into stdout or
-# stderr, and the run must still post (at least one call; on a BSD head the
-# completed run stops after the first source, as in the cases above).
+# stderr, and the run must still post (at least one call).
 xtrace_run() {
   : > "${STUB_CURL_ARGV}"
   : > "${STUB_CURL_CONFIG}"

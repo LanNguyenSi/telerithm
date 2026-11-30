@@ -274,6 +274,13 @@ else bad "failed send: rc=${RC} out=${OUT} files=$(find "${STATE4}" -type f 2>/d
 if grep -q "Failed to send logs (HTTP 500)" <<< "${OUT}"; then
   ok "failed send: error is logged"
 else bad "failed send: out=${OUT}"; fi
+# The error line must also carry the response body of the refused send (the
+# last line of curl's `-w "\n%{http_code}"` output is the status, the rest is
+# the body; the stub's body is "accepted"), so the split works on a BSD head
+# and on GNU coreutils alike.
+if grep -qF -- "Failed to send logs (HTTP 500): accepted" <<< "${OUT}"; then
+  ok "failed send: the logged error carries the response body of the refused send"
+else bad "failed send body: out=${OUT}"; fi
 run_collector TELERITHM_STATE_DIR="${STATE4}"
 if [ "$(messages)" = "first,second,third" ] && [ "$(cat "${STATE4}/src_test__c1")" = "${TS3}" ]; then
   ok "failed send: next run resends everything and records the state"
