@@ -9,6 +9,14 @@
 #
 # Usage: TELERITHM_URL=http://localhost:4000 TELERITHM_SOURCE_ID=xxx TELERITHM_API_KEY=lf_xxx vector --config vector.toml
 
+# --- API: health endpoint for the compose healthcheck ---
+# Loopback only inside the container; deploy/docker-compose.logging.yml probes
+# http://127.0.0.1:8686/health and publishes no port.
+[api]
+enabled = true
+address = "127.0.0.1:8686"
+playground = false
+
 # --- Source: Collect Docker container logs ---
 [sources.docker]
 type = "docker_logs"

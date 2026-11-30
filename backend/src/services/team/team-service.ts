@@ -8,6 +8,7 @@ import type {
   User,
 } from "../../types/domain.js";
 import { config } from "../../config/index.js";
+import { InviteRejectedError } from "../../errors.js";
 import { prisma } from "../../repositories/prisma.js";
 import { generateId } from "../../utils/id.js";
 import { hashPassword, verifyPassword } from "../../utils/password.js";
@@ -361,19 +362,19 @@ export class TeamService {
 
   async acceptInvite(inviteToken: string, userId: string): Promise<Team> {
     const invite = await prisma.teamInvite.findUnique({ where: { token: inviteToken } });
-    if (!invite) throw new Error("Invalid invite token");
-    if (invite.usedAt) throw new Error("Invite already used");
-    if (invite.expiresAt < new Date()) throw new Error("Invite expired");
+    if (!invite) throw new InviteRejectedError("Invalid invite token");
+    if (invite.usedAt) throw new InviteRejectedError("Invite already used");
+    if (invite.expiresAt < new Date()) throw new InviteRejectedError("Invite expired");
     if (invite.email) {
       const user = await prisma.user.findUnique({ where: { id: userId } });
-      if (user?.email !== invite.email) throw new Error("Invite is for a different email");
+      if (user?.email !== invite.email) throw new InviteRejectedError("Invite is for a different email");
     }
 
     // Check if user is already a member
     const existing = await prisma.teamMember.findUnique({
       where: { teamId_userId: { teamId: invite.teamId, userId } },
     });
-    if (existing) throw new Error("Already a member of this team");
+    if (existing) throw new InviteRejectedError("Already a member of this team");
 
     // Consume the invite atomically: only the request whose updateMany flips
     // usedAt from null to now (count 1) may create the membership, so two
@@ -387,7 +388,7 @@ export class TeamService {
         data: { usedAt: now },
       });
       if (consumed.count !== 1) {
-        throw new Error(invite.expiresAt > now ? "Invite already used" : "Invite expired");
+        throw new InviteRejectedError(invite.expiresAt > now ? "Invite already used" : "Invite expired");
       }
       await tx.teamMember.create({
         data: { teamId: invite.teamId, userId, role: invite.role },

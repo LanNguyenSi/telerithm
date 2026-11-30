@@ -115,15 +115,15 @@ export function LogTable({
                           {String(log.fields[column] ?? "-")}
                         </td>
                       ))}
-                      <td className="max-w-xl px-3 py-1.5 text-xs text-ink align-top">
+                      <td className="min-w-64 max-w-xl px-3 py-1.5 text-xs text-ink align-top">
                         {isLong && !isOpen ? (
-                          <span>
+                          <span className="wrap-anywhere">
                             {msg.slice(0, MAX_MSG_LENGTH)}
                             <span className="text-muted">... </span>
                             <span className="text-[11px] text-sky-700 dark:text-signal">click to expand</span>
                           </span>
                         ) : (
-                          <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg}</span>
+                          <span className="whitespace-pre-wrap wrap-anywhere">{msg}</span>
                         )}
                         <div className="mt-1.5">
                           <button
@@ -171,12 +171,12 @@ export function LogTable({
               </div>
               <p className="mt-1.5 text-sm text-ink">
                 {isLong && !isOpen ? (
-                  <span>
+                  <span className="wrap-anywhere">
                     {msg.slice(0, MAX_MSG_LENGTH)}
                     <span className="text-muted">...</span>
                   </span>
                 ) : (
-                  <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg}</span>
+                  <span className="whitespace-pre-wrap wrap-anywhere">{msg}</span>
                 )}
               </p>
               <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-muted">

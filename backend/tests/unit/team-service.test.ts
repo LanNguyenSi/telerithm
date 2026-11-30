@@ -122,6 +122,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
 }));
 
 import { TeamService, sourceKeyHint } from "../../src/services/team/team-service.js";
+import { InviteRejectedError } from "../../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -280,6 +281,7 @@ describe("TeamService.acceptInvite", () => {
     await expect(service.acceptInvite("bogus-token", USER_ID)).rejects.toThrow(
       "Invalid invite token",
     );
+    await expect(service.acceptInvite("bogus-token", USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamMemberFindUnique).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
   });
@@ -293,6 +295,7 @@ describe("TeamService.acceptInvite", () => {
     await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
       "Invite already used",
     );
+    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamMemberFindUnique).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
   });
@@ -302,6 +305,7 @@ describe("TeamService.acceptInvite", () => {
     mockTeamInviteFindUnique.mockResolvedValue(invite);
 
     await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow("Invite expired");
+    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTransaction).not.toHaveBeenCalled();
   });
 
@@ -313,6 +317,7 @@ describe("TeamService.acceptInvite", () => {
     await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
       "Invite is for a different email",
     );
+    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockUserFindUnique).toHaveBeenCalledWith({ where: { id: USER_ID } });
     expect(mockTransaction).not.toHaveBeenCalled();
   });
@@ -325,6 +330,7 @@ describe("TeamService.acceptInvite", () => {
     await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
       "Already a member of this team",
     );
+    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamMemberFindUnique).toHaveBeenCalledWith({
       where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
     });
@@ -349,6 +355,7 @@ describe("TeamService.acceptInvite", () => {
     await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
       "Invite already used",
     );
+    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamInviteUpdateMany).toHaveBeenCalledWith({
       where: { id: invite.id, usedAt: null, expiresAt: { gt: expect.any(Date) } },
       data: { usedAt: expect.any(Date) },
@@ -458,6 +465,10 @@ describe("TeamService.acceptInvite", () => {
       mockTeamInviteUpdateMany.mockResolvedValue({ count: 0 });
 
       await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow("Invite expired");
+      // Same rejection through the race branch is typed as well: reset the
+      // clock so the repeat call runs the same path as the first one.
+      vi.setSystemTime(base);
+      await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
       expect(mockTeamMemberCreate).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
