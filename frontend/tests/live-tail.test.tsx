@@ -75,8 +75,9 @@ describe("LiveTail: message wrapping", () => {
     });
 
     const paragraph = screen.getByText(message);
-    expect(paragraph.className).toContain("break-words");
-    expect(paragraph.className).toContain("[overflow-wrap:anywhere]");
+    expect(paragraph.className).toContain("wrap-anywhere");
+    expect(paragraph.className).not.toContain("break-words");
+    expect(paragraph.className).not.toContain("[overflow-wrap:anywhere]");
     expect(paragraph.className).not.toContain("break-all");
   });
 });
