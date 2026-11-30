@@ -22,3 +22,10 @@ export class ConflictError extends Error {
     this.name = "ConflictError";
   }
 }
+
+export class InviteRejectedError extends Error {
+  constructor(message = "Invite rejected") {
+    super(message);
+    this.name = "InviteRejectedError";
+  }
+}

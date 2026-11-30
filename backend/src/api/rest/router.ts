@@ -20,7 +20,7 @@ import {
   isSessionIdAuthorizedForTeam,
 } from "../../services/team/active-session.js";
 import { consumeStreamTicket, issueStreamTicket } from "../../services/streaming/stream-ticket.js";
-import { ConflictError, ForbiddenError, NotFoundError } from "../../errors.js";
+import { ConflictError, ForbiddenError, InviteRejectedError, NotFoundError } from "../../errors.js";
 import { createWriteRoute, teamFromBody, teamFromResource, type TeamRoleName } from "./write-route.js";
 import {
   addUserToTeamSchema,
@@ -2139,21 +2139,14 @@ apiRouter.get(
 );
 
 // The deliberate rejections of TeamService.acceptInvite (invalid/expired/used
-// or wrong-email invite, already a member): their message is the client-facing
-// verdict, so the accept route answers 400 with it. Anything outside this list
-// is unexpected and its message may carry internals (a Prisma error quotes the
+// or wrong-email invite, already a member, and both outcomes of a lost
+// consume race) are InviteRejectedErrors, whose message is the client-facing
+// verdict, so the accept route answers 400 with it. Anything else is
+// unexpected and its message may carry internals (a Prisma error quotes the
 // server's source path and a code excerpt), so it gets a generic 500 and the
-// raw error goes to the log only. The list lives in the route, not the
-// service: mapping failures onto HTTP is the router's job everywhere else
-// (handlePrismaError, handleServiceError), and this keeps all three answers in
-// one place.
-const ACCEPT_INVITE_EXPECTED_ERRORS = new Set([
-  "Invalid invite token",
-  "Invite already used",
-  "Invite expired",
-  "Invite is for a different email",
-  "Already a member of this team",
-]);
+// raw error goes to the log only. The type decides, not the message: an
+// unexpected error that shares a rejection's wording stays a 500, and a new
+// rejection in the service answers 400 without touching this route.
 
 apiRouter.post(
   "/invites/:token/accept",
@@ -2181,7 +2174,7 @@ apiRouter.post(
         res.status(400).json({ error: "Already a member of this team" });
         return;
       }
-      if (error instanceof Error && ACCEPT_INVITE_EXPECTED_ERRORS.has(error.message)) {
+      if (error instanceof InviteRejectedError) {
         res.status(400).json({ error: error.message });
         return;
       }

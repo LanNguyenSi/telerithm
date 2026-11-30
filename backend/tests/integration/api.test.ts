@@ -3842,6 +3842,56 @@ describe("API Routes", () => {
       expect(childLog.error).not.toHaveBeenCalled();
     });
 
+    it("answers 400 with Invite already used when a concurrent accept won the consume race, creating no membership", async () => {
+      authAsAccepter();
+      mockedPrisma.teamInvite.findUnique.mockResolvedValueOnce(makeAcceptInvite());
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
+      openTransaction();
+      // The guarded consume matches zero rows: another request flipped usedAt
+      // first. The invite is unexpired, so the race branch reports the loss
+      // as already-used, and the typed error keeps it a 400.
+      mockedPrisma.teamInvite.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      const res = await postAccept();
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: "Invite already used" });
+      expect(mockedPrisma.teamMember.create).not.toHaveBeenCalled();
+      expect(childLog.error).not.toHaveBeenCalled();
+    });
+
+    it("answers 400 with Invite expired when the invite crosses its expiry between the pre-check and the consume", async () => {
+      // Only Date is faked: the HTTP request itself still runs on real timers.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const base = new Date("2026-01-01T00:00:00.000Z").getTime();
+        vi.setSystemTime(base);
+        authAsAccepter();
+        mockedPrisma.teamInvite.findUnique.mockResolvedValueOnce(
+          makeAcceptInvite({ expiresAt: new Date(base + 50) }),
+        );
+        // The clock crosses expiresAt while the membership lookup is in
+        // flight, so the consume's now is already past it; the guarded
+        // updateMany matches nothing (count 0) and the race branch reports
+        // expiry as a 400.
+        mockedPrisma.teamMember.findUnique.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(100);
+          return null;
+        });
+        openTransaction();
+        mockedPrisma.teamInvite.updateMany.mockResolvedValueOnce({ count: 0 });
+
+        const res = await postAccept();
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ error: "Invite expired" });
+        expect(mockedPrisma.teamMember.create).not.toHaveBeenCalled();
+        expect(childLog.error).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("answers an unexpected failure with a generic 500, without its text, and logs the error", async () => {
       const unexpected = new Error(
         [
@@ -3869,6 +3919,31 @@ describe("API Routes", () => {
       for (const call of childLog.error.mock.calls) {
         expect(JSON.stringify(call)).not.toContain(TOKEN);
       }
+    });
+
+    it("answers 500 (not 400) when a plain Error happens to carry an expected rejection message: the type decides, not the text", async () => {
+      // team.findUniqueOrThrow runs after the transaction, never as an invite
+      // rejection. A plain Error carrying a rejection's wording here is a
+      // coincidental collision (or a leaked internal), so it must stay a
+      // generic 500 with the message suppressed, exactly like any other
+      // unexpected failure. Only an InviteRejectedError gets its message out.
+      authAsAccepter();
+      mockedPrisma.teamInvite.findUnique.mockResolvedValueOnce(makeAcceptInvite());
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
+      openTransaction();
+      mockedPrisma.teamMember.create.mockResolvedValueOnce({ id: "member-1" });
+      mockedPrisma.team.findUniqueOrThrow.mockRejectedValueOnce(new Error("Invite already used"));
+
+      const res = await postAccept();
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: "Could not accept the invite" });
+      expect(res.text).not.toContain("Invite already used");
+      expect(res.text).not.toContain(TOKEN);
+      expect(childLog.error).toHaveBeenCalledWith(
+        expect.objectContaining({ err: expect.objectContaining({ message: "Invite already used" }) }),
+        expect.any(String),
+      );
     });
 
     // Every deliberate rejection acceptInvite throws keeps its existing
