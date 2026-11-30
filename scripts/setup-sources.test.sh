@@ -186,9 +186,9 @@ else bad "refused create: rc=${RC} out=${OUT}"; fi
 # names given are posted, the default ones not), and an invalid entry (refused
 # before any curl call, the message names the entry). Each accepted case posts
 # every listed name and completes with exit 0, on a BSD head and on GNU
-# coreutils alike. A 2-character and a
-# 100-character name are accepted (the bounds), so a refusal pins the check to
-# 2 to 100 characters of A-Z a-z 0-9 _ -.
+# coreutils alike. A 2-character and a 100-character name are accepted (the
+# bounds), so a refusal pins the check to 2 to 100 characters of
+# A-Z a-z 0-9 _ -.
 no_foreign_names() {
   ! grep -qE -- 'triologue|event-booking|health-dashboard|traefik' "${STUB_CURL_LOG}"
 }
@@ -273,7 +273,7 @@ else bad "default list (static): setup-sources.sh still names a foreign containe
 # `set -e` then stops the script), so neither script may contain one. This
 # guard holds on every platform and fails the moment a negative count returns
 # to either script.
-if ! grep -qE 'head -n ?-[0-9]' "${SETUP_SH}" "${COLLECT_SH}"; then
+if ! grep -qE 'head (-n ?|--lines=)-[0-9]' "${SETUP_SH}" "${COLLECT_SH}"; then
   ok "static (head): setup-sources.sh and collect-docker-logs.sh contain no negative head count"
 else bad "static (head): a negative head count is back in setup-sources.sh or collect-docker-logs.sh"; fi
 
