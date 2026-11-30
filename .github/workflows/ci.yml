@@ -115,8 +115,10 @@ jobs:
           out=$(sh scripts/migrate.sh 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           grep -qF "recording the baseline migration" <<< "$out" || { echo "the baseline was not recorded"; exit 1; }
+          # One row per committed migration: the baseline recorded, every later one applied.
+          expected=$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
           rows=$(psql "$DATABASE_URL" -At -c 'SELECT count(*) FROM _prisma_migrations')
-          [ "$rows" = 1 ] || { echo "expected one _prisma_migrations row, got $rows"; exit 1; }
+          [ "$rows" = "$expected" ] || { echo "expected $expected _prisma_migrations rows (one per committed migration), got $rows"; exit 1; }
 
       # The same database with one column the baseline schema does not have: the
       # script must stop with exit 1 and leave the database without a migration
