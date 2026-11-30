@@ -18,12 +18,17 @@ setup() {
   # never through argv.
   #
   # It also plays the role of the ingest endpoint for the failure-reporting
-  # cases: when the caller asked for a write-out (-w, which is how the script
-  # asks for the status code) it prints $FAKE_CURL_HTTP_CODE (default 202) on
-  # stdout and exits $FAKE_CURL_EXIT (default 0). A non-zero exit prints 000
-  # like the real curl does. $FAKE_CURL_CODES (space separated) overrides the
-  # code per call, so call N answers with the Nth code; that is how a case
-  # changes the failure kind in the middle of one run.
+  # cases. Like the real curl it answers with a response body ($FAKE_CURL_BODY,
+  # default non-empty) and, when the caller asked for a write-out (-w, which is
+  # how the script asks for the status code), prints $FAKE_CURL_HTTP_CODE
+  # (default 202) after the body; it exits $FAKE_CURL_EXIT (default 0). The
+  # body goes to the -o/--output file when one is given (that is what -o is
+  # for) and to stdout otherwise, so a script that forgot -o would see the
+  # body in front of the status. Exit code and status are independent (real
+  # curl can exit non-zero after receiving a status, e.g. 403 with exit 18,
+  # a truncated body): no forced 000. $FAKE_CURL_CODES (space separated)
+  # overrides the code per call, so call N answers with the Nth code; that is
+  # how a case changes the failure kind in the middle of one run.
   cat > "$FAKE_BIN_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
 {
@@ -35,6 +40,7 @@ setup() {
 } >> "$FAKE_CURL_CAPTURE"
 prev=""
 has_write_out=0
+output_file=""
 for arg in "$@"; do
   if [ "$prev" = "--config" ] || [ "$prev" = "-K" ]; then
     cat -- "$arg" >> "$FAKE_CURL_CONFIG"
@@ -48,6 +54,14 @@ for arg in "$@"; do
   case "$arg" in
     -w=%*|--write-out=%*) has_write_out=1 ;;
   esac
+  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then
+    output_file="$arg"
+  else
+    case "$arg" in
+      -o?*) output_file="${arg#-o}" ;;
+      --output=*) output_file="${arg#--output=}" ;;
+    esac
+  fi
   prev="$arg"
 done
 http_code="${FAKE_CURL_HTTP_CODE:-202}"
@@ -59,8 +73,13 @@ if [ -n "${FAKE_CURL_CODES:-}" ]; then
     http_code="${codes[$((call_index - 1))]}"
   fi
 fi
-if [ "$exit_code" -ne 0 ]; then
-  http_code=000
+if [ "${FAKE_CURL_BODY-unset}" = unset ]; then
+  FAKE_CURL_BODY='{"ok":true}'
+fi
+if [ -n "$output_file" ]; then
+  printf '%s\n' "$FAKE_CURL_BODY" > "$output_file"
+else
+  printf '%s\n' "$FAKE_CURL_BODY"
 fi
 if [ "$has_write_out" -eq 1 ]; then
   printf '%s\n' "$http_code"
@@ -644,4 +663,124 @@ assert_key_not_reported() {
   [ "$status" -eq 1 ]
   grep -qF -- "FAILURE_REPORT_INTERVAL must be a whole number of seconds" "$ERR_FILE"
   [ ! -s "$CAPTURE_FILE" ]
+}
+
+@test "FAILURE_REPORT_INTERVAL beyond 9 digits is refused before stdin is read" {
+  # 20 digits is out of range for the integer comparisons in report_drop (they
+  # would fail as "integer expression expected" and skip the rate limit), so
+  # the bound refuses it at start; a 9-digit value is inside the bound and
+  # behaves like any explicit one (nothing re-reports inside the window).
+  fail_env
+  export FAILURE_REPORT_INTERVAL=99999999999999999999
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 1 ]
+  grep -qF -- "FAILURE_REPORT_INTERVAL must be a whole number of seconds" "$ERR_FILE"
+  [ ! -s "$CAPTURE_FILE" ]
+
+  fail_env
+  export BATCH_SIZE=2
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=999999999
+
+  run bash -c "printf 'a\nb\nc\nd\ne\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 3 ]
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  ! grep -qF -- "integer expression" "$ERR_FILE"
+}
+
+@test "a stderr reader that has gone away never kills the pipe, on either bash" {
+  # The pipe's own reports go to stderr; if the process reading stderr has
+  # exited, a write raises SIGPIPE and a pipe that dies from it stops shipping
+  # every later batch. The reports must then be silently dropped and every
+  # batch must still be posted, with the exit status unchanged.
+  #
+  # DEAD READER: the script's stderr is a pipe whose reader (true) exits at
+  # once; the first report only happens 1.5 s in, when the lines buffered
+  # past BATCH_SIZE arrive and trigger the first flush, so the pipe reader is
+  # long gone by the time anything is written. Runs on the default bash and
+  # on macOS's system /bin/bash 3.2, where the fix must hold too.
+  fail_env
+  export BATCH_SIZE=3
+  export FLUSH_INTERVAL=3
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=0
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    : > "$CAPTURE_FILE"
+    # "ab" and "c" are buffered (under BATCH_SIZE). Each later line arrives
+    # on its own write (writes spaced out with a sleep so they cannot share
+    # one read): d completes the first batch (the first report lands ~1.6 s
+    # in, when the reader has long exited), g completes the second, and the
+    # exit flush posts the last line. Three failing batches: a pipe killed
+    # at the first report reaches only 1 call.
+    run "$shell" -c '{ printf "ab\nc\n"; command sleep 1.5; printf "d\ne\n"; command sleep 0.05; printf "f\ng\n"; command sleep 0.05; printf "h\n"; } | "$2" "$1" 2>&1 1>/dev/null | true
+      exit "${PIPESTATUS[1]}"' _ "$SCRIPT" "$shell"
+    [ "$status" -eq 0 ] || {
+      printf 'shell %s exited %s, output: %s\n' "$shell" "$status" "$output" >&2
+      false
+    }
+    [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 3 ] || {
+      printf 'shell %s posted %s of 3 batches\n' "$shell" "$(grep -c '^CALL$' "$CAPTURE_FILE")" >&2
+      false
+    }
+  done
+}
+
+@test "a 202 batch stays silent on stdout and stderr even though the endpoint sends a body" {
+  # The script must swallow the response body (-o /dev/null): without it the
+  # fake curl's body would land in front of the status, every 202 would look
+  # like a refused batch, and the body would reach the report line on stderr.
+  fail_env
+  export FAKE_CURL_HTTP_CODE=202
+  export FAKE_CURL_BODY='{"logs_ingested":1}'
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  # the body reaches neither stream of the pipe
+  [ -z "$output" ]
+  [ ! -s "$ERR_FILE" ]
+  ! grep -qF -- "logs_ingested" "$ERR_FILE"
+}
+
+@test "a curl exit wins: exit 18 after a received 403 reports the curl exit, not the HTTP code" {
+  # Real curl can exit non-zero after it has already received a status (403
+  # with exit 18, a truncated body). The curl exit is the trustworthy signal
+  # then, so it names the failure kind.
+  fail_env
+  export FAKE_CURL_HTTP_CODE=403
+  export FAKE_CURL_EXIT=18
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  grep -qF -- "(curl exit 18)" "$ERR_FILE"
+  ! grep -qF -- "(HTTP 403)" "$ERR_FILE"
+  assert_key_not_reported
+}
+
+@test "credentials in TELERITHM_URL never reach the report lines" {
+  # TELERITHM_URL may carry credentials as userinfo. The POST still goes to
+  # the full URL, but a report line prints the endpoint with the userinfo
+  # part removed, so the password never appears on stderr.
+  fail_env
+  export TELERITHM_URL="http://user:pass@fake-host:4000"
+  export FAKE_CURL_HTTP_CODE=403
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  # the request itself keeps the credentials
+  grep -qF -- "http://user:pass@fake-host:4000/api/v1/ingest/src123" "$CAPTURE_FILE"
+  # the report lines print the endpoint without them
+  grep -qF -- "sending to http://fake-host:4000/api/v1/ingest/src123" "$ERR_FILE"
+  ! grep -qF -- "pass" "$ERR_FILE"
+  [[ "$output" != *"pass"* ]]
 }

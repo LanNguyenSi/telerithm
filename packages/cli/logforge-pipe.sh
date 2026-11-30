@@ -13,7 +13,8 @@
 #   FLUSH_INTERVAL     - Seconds between flushes (default: 5)
 #   FAILURE_REPORT_INTERVAL
 #                      - Seconds between repeated reports of the same failure
-#                        (default: 60; 0 reports every failed batch)
+#                        (default: 60, at most 9 digits; 0 reports every
+#                        failed batch)
 #
 # Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
 # never reaches it, is dropped. The pipe never retries and never blocks the
@@ -22,8 +23,11 @@
 # how much was lost; while that same kind keeps failing another line comes at
 # most once per FAILURE_REPORT_INTERVAL seconds with what was lost since the
 # last line, a new kind always prints at once, and the exit adds one summary
-# line for anything dropped after the last one. No line carries the API key or
-# any log content, and the exit status stays 0.
+# line for anything dropped after the last one. No line carries the API key,
+# any credentials embedded in TELERITHM_URL or any log content; if the
+# process reading stderr has gone away a report is silently dropped instead
+# of killing the pipe (it keeps posting every batch); and the exit status
+# stays 0.
 
 # This script handles an API key and a trace would print it, so tracing is
 # switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
@@ -42,9 +46,12 @@ set -euo pipefail
 # report_drop). Unset or empty takes the default. Anything that is not a whole
 # number of seconds is refused here, before a single line of stdin is read, so
 # a typo in the variable fails the start instead of quietly changing how often
-# the pipe talks.
+# the pipe talks. At most 9 digits: a longer value is out of range for the
+# integer comparisons in report_drop, where it would fail as "integer
+# expression expected" and silently skip the rate limit, so it is refused here
+# like a non-number instead.
 : "${FAILURE_REPORT_INTERVAL:=60}"
-if ! [[ $FAILURE_REPORT_INTERVAL =~ ^[0-9]+$ ]]; then
+if ! [[ $FAILURE_REPORT_INTERVAL =~ ^[0-9]{1,9}$ ]]; then
   echo "FAILURE_REPORT_INTERVAL must be a whole number of seconds, 0 or more." >&2
   exit 1
 fi
@@ -71,6 +78,13 @@ if ! is_plain_secret "$TELERITHM_API_KEY"; then
 fi
 
 ENDPOINT="${TELERITHM_URL}/api/v1/ingest/${TELERITHM_SOURCE_ID}"
+# ENDPOINT as the report lines print it: TELERITHM_URL may carry credentials
+# as userinfo (http://user:pass@host) and those must never reach stderr, so
+# the userinfo part between :// and the host is stripped for display. The
+# pattern cannot cross a /, ? or #, so only a real userinfo@ is removed and
+# an @ later in the URL is left alone. The request itself still uses the
+# untouched ENDPOINT.
+REPORT_ENDPOINT=$(printf '%s' "$ENDPOINT" | sed -E 's#^([^:/?#]+://)[^/?#@]*@#\1#')
 BUFFER=()
 
 # Sub-second-safe elapsed-time tracking for the periodic (idle) flush below.
@@ -176,8 +190,26 @@ flush() {
 # FAILURE_REPORT_INTERVAL seconds (0 means every one), a change of kind goes
 # out at once, and each line says how many lines and batches were lost since
 # the previous line, so the silent ones are counted, not hidden. The totals
-# since the start let the exit summary state the whole run. Neither the key nor
-# any part of the payload reaches these lines.
+# since the start let the exit summary state the whole run. Neither the key,
+# any credentials in TELERITHM_URL nor any part of the payload reaches these
+# lines (report_drop and report_summary print REPORT_ENDPOINT, not ENDPOINT).
+
+# emit_stderr <line>: one line to stderr, never at the price of the pipe.
+# The process reading our stderr may have gone away; a write to that dead
+# pipe raises SIGPIPE, and a shell killed by it would stop shipping every
+# later batch (the whole point of the pipe is to keep posting). So the write
+# happens in a subshell: only the subshell can die from the signal, ||
+# absorbs its status under errexit, and the line is silently dropped. A
+# `trap '' PIPE` in the main shell is not enough on its own: measured under
+# /bin/bash 3.2 the pipe still ended after the first failed report that way.
+# A wrapper group `{ ...; } 2>/dev/null` is wrong too, because the inner
+# >&2 resolves to /dev/null and no report would ever be seen. Subshell-only
+# holds on bash 3.2 and bash 5 alike: with the default disposition the
+# subshell dies quietly on the signal and nothing else notices.
+emit_stderr() {
+  ( printf '%s\n' "$1" >&2 ) || :
+}
+
 TOTAL_LINES=0
 TOTAL_BATCHES=0
 PENDING_LINES=0
@@ -203,8 +235,8 @@ report_drop() {
       hint="check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped"
       ;;
   esac
-  printf 'logforge-pipe: dropped %d lines in %d batches (%s) sending to %s; %s\n' \
-    "$PENDING_LINES" "$PENDING_BATCHES" "$kind" "$ENDPOINT" "$hint" >&2 || :
+  emit_stderr "$(printf 'logforge-pipe: dropped %d lines in %d batches (%s) sending to %s; %s\n' \
+    "$PENDING_LINES" "$PENDING_BATCHES" "$kind" "$REPORT_ENDPOINT" "$hint")"
   LAST_KIND="$kind"
   LAST_REPORT_US="$now"
   PENDING_LINES=0
@@ -214,9 +246,9 @@ report_drop() {
 # The one line the exit adds when something was dropped after the last report.
 report_summary() {
   if [ "$PENDING_BATCHES" -gt 0 ]; then
-    printf 'logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report; %d lines in %d batches dropped in total, not retried\n' \
-      "$PENDING_LINES" "$PENDING_BATCHES" "$LAST_KIND" "$ENDPOINT" \
-      "$TOTAL_LINES" "$TOTAL_BATCHES" >&2 || :
+    emit_stderr "$(printf 'logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report; %d lines in %d batches dropped in total, not retried\n' \
+      "$PENDING_LINES" "$PENDING_BATCHES" "$LAST_KIND" "$REPORT_ENDPOINT" \
+      "$TOTAL_LINES" "$TOTAL_BATCHES")"
   fi
 }
 
