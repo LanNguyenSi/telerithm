@@ -694,7 +694,7 @@ export function SearchScreen() {
 
       {loading && <SkeletonTable rows={Math.min(pageSize, 8)} />}
 
-      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)_280px]">
+      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[260px_minmax(0,1fr)_280px]">
         <FacetSidebar
           facets={facets}
           active={currentFacetSelections}
@@ -799,20 +799,22 @@ export function SearchScreen() {
           ) : null}
         </div>
 
-        <FieldExplorer
-          fields={discoveredFields}
-          selectedColumns={currentColumns}
-          onAddColumn={(field) => updateSearch({ columns: [...currentColumns, field] })}
-          onAddFilter={(field, value) => {
-            const next = [...currentFacetSelections, { field, value }].filter(
-              (item, index, allItems) =>
-                allItems.findIndex(
-                  (candidate) => candidate.field === item.field && candidate.value === item.value,
-                ) === index,
-            );
-            updateSearch({ page: 1, facets: next });
-          }}
-        />
+        <div className="lg:col-span-2 2xl:col-span-1">
+          <FieldExplorer
+            fields={discoveredFields}
+            selectedColumns={currentColumns}
+            onAddColumn={(field) => updateSearch({ columns: [...currentColumns, field] })}
+            onAddFilter={(field, value) => {
+              const next = [...currentFacetSelections, { field, value }].filter(
+                (item, index, allItems) =>
+                  allItems.findIndex(
+                    (candidate) => candidate.field === item.field && candidate.value === item.value,
+                  ) === index,
+              );
+              updateSearch({ page: 1, facets: next });
+            }}
+          />
+        </div>
       </div>
 
       <Dialog {...dialog.dialogProps} />
