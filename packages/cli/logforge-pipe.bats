@@ -16,6 +16,14 @@ setup() {
   # copies the content of every --config/-K file it is given: the script
   # passes the API key header through such a config on a file descriptor,
   # never through argv.
+  #
+  # It also plays the role of the ingest endpoint for the failure-reporting
+  # cases: when the caller asked for a write-out (-w, which is how the script
+  # asks for the status code) it prints $FAKE_CURL_HTTP_CODE (default 202) on
+  # stdout and exits $FAKE_CURL_EXIT (default 0). A non-zero exit prints 000
+  # like the real curl does. $FAKE_CURL_CODES (space separated) overrides the
+  # code per call, so call N answers with the Nth code; that is how a case
+  # changes the failure kind in the middle of one run.
   cat > "$FAKE_BIN_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
 {
@@ -26,6 +34,7 @@ setup() {
   printf 'END\n'
 } >> "$FAKE_CURL_CAPTURE"
 prev=""
+has_write_out=0
 for arg in "$@"; do
   if [ "$prev" = "--config" ] || [ "$prev" = "-K" ]; then
     cat -- "$arg" >> "$FAKE_CURL_CONFIG"
@@ -33,16 +42,37 @@ for arg in "$@"; do
   case "$arg" in
     --config=*) cat -- "${arg#--config=}" >> "$FAKE_CURL_CONFIG" ;;
   esac
+  if [ "$prev" = "-w" ] || [ "$prev" = "--write-out" ]; then
+    has_write_out=1
+  fi
+  case "$arg" in
+    -w=%*|--write-out=%*) has_write_out=1 ;;
+  esac
   prev="$arg"
 done
-exit 0
+http_code="${FAKE_CURL_HTTP_CODE:-202}"
+exit_code="${FAKE_CURL_EXIT:-0}"
+if [ -n "${FAKE_CURL_CODES:-}" ]; then
+  call_index=$(grep -c '^CALL$' "$FAKE_CURL_CAPTURE" 2>/dev/null || echo 1)
+  codes=( $FAKE_CURL_CODES )
+  if [ "$call_index" -ge 1 ] && [ "$call_index" -le "${#codes[@]}" ]; then
+    http_code="${codes[$((call_index - 1))]}"
+  fi
+fi
+if [ "$exit_code" -ne 0 ]; then
+  http_code=000
+fi
+if [ "$has_write_out" -eq 1 ]; then
+  printf '%s\n' "$http_code"
+fi
+exit "$exit_code"
 EOF
   chmod +x "$FAKE_BIN_DIR/curl"
 }
 
 teardown() {
   rm -rf "$FAKE_BIN_DIR"
-  rm -f "$CAPTURE_FILE" "$CONFIG_FILE"
+  rm -f "$CAPTURE_FILE" "$CONFIG_FILE" "${ERR_FILE:-}"
 }
 
 @test "exits non-zero when TELERITHM_SOURCE_ID is missing" {
@@ -385,5 +415,233 @@ xtrace_env() {
 
   [ "$status" -ne 0 ]
   [[ "$output" == *"may only contain letters, digits"* ]]
+  [ ! -s "$CAPTURE_FILE" ]
+}
+
+# --- failed sends are reported on stderr ---------------------------------------
+#
+# A refused or undelivered batch is dropped (at-most-once delivery), so the
+# pipe has to say so on stderr instead. These cases drive it over a plain pipe
+# (printf | script) rather than a FIFO: the drop path needs no timing, and a
+# pipe answers every read with EOF once its writer is gone, so each run ends as
+# soon as stdin is drained. $ERR_FILE holds only the pipe's stderr, so a quiet
+# run means that file is empty.
+
+fail_env() {
+  export TELERITHM_SOURCE_ID="src123"
+  export TELERITHM_API_KEY="lf_report_sentinel"
+  export TELERITHM_URL="http://fake-host:4000"
+  export BATCH_SIZE=1
+  export FLUSH_INTERVAL=1
+  export PATH="$FAKE_BIN_DIR:$PATH"
+  ERR_FILE="$(mktemp)"
+}
+
+# The key must reach curl's config (that is what the run is for) and nothing else.
+assert_key_not_reported() {
+  grep -qF -- "X-API-Key: lf_report_sentinel" "$CONFIG_FILE"
+  ! grep -qF -- "lf_report_sentinel" "$ERR_FILE"
+  ! grep -qF -- "lf_report_sentinel" "$CAPTURE_FILE"
+  [[ "$output" != *"lf_report_sentinel"* ]]
+}
+
+@test "a run that only gets 202 says nothing on stderr" {
+  fail_env
+  export FAKE_CURL_HTTP_CODE=202
+
+  run bash -c "printf 'a\nb\nc\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 3 ]
+  [ ! -s "$ERR_FILE" ]
+}
+
+@test "a 200 answer counts as delivered" {
+  fail_env
+  export FAKE_CURL_HTTP_CODE=200
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  [ ! -s "$ERR_FILE" ]
+}
+
+@test "a 201 answer counts as delivered" {
+  fail_env
+  export FAKE_CURL_HTTP_CODE=201
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  [ ! -s "$ERR_FILE" ]
+}
+
+@test "a 403 batch is reported on stderr once, with its counts and the endpoint" {
+  fail_env
+  export FAKE_CURL_HTTP_CODE=403
+
+  run bash -c "printf 'first one\nsecond one\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  # the pipe keeps sending: one POST per batch, dropped or not
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 2 ]
+  # the first failure of a kind goes out at once, naming kind, counts, endpoint
+  # and a hint at what to check; the same kind stays quiet inside the interval.
+  [ "$(sed -n 1p "$ERR_FILE")" = "logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped" ]
+  # one line for the dropped batch, one summary line for what followed it.
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  grep -qF -- "dropped 1 more lines in 1 more batches (HTTP 403)" "$ERR_FILE"
+  grep -qF -- "2 lines in 2 batches dropped in total" "$ERR_FILE"
+  # neither the key nor the log content reaches any output of the pipe
+  assert_key_not_reported
+  ! grep -qF -- "first one" "$ERR_FILE"
+  ! grep -qF -- "second one" "$ERR_FILE"
+}
+
+@test "a 413 refusal names its own kind" {
+  fail_env
+  export FAKE_CURL_HTTP_CODE=413
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  grep -qF -- "(HTTP 413)" "$ERR_FILE"
+  ! grep -qF -- "curl exit" "$ERR_FILE"
+}
+
+@test "a request that never reached the endpoint is named by the curl exit code" {
+  fail_env
+  export FAKE_CURL_EXIT=7
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  grep -qF -- "(curl exit 7)" "$ERR_FILE"
+  ! grep -qF -- "(HTTP " "$ERR_FILE"
+  assert_key_not_reported
+}
+
+@test "an unset FAILURE_REPORT_INTERVAL gives one report per batch run and one at the exit" {
+  # An unset variable takes the default interval (60 s), which no run of these
+  # cases can cross, so the four later batches are quiet.
+  fail_env
+  export BATCH_SIZE=2
+  export FAKE_CURL_HTTP_CODE=403
+  unset FAILURE_REPORT_INTERVAL
+
+  run bash -c "printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 5 ]
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  grep -qF -- "dropped 2 lines in 1 batches (HTTP 403)" "$ERR_FILE"
+  # the exit summary carries what the quiet batches lost and the run's total
+  grep -qF -- "dropped 8 more lines in 4 more batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123 since the last report; 10 lines in 5 batches dropped in total" "$ERR_FILE"
+}
+
+@test "an empty FAILURE_REPORT_INTERVAL is treated as unset" {
+  # Empty is not a value here: ":=" replaces it, so the interval is the default
+  # 60 again and the behaviour is the unset case's, not the 0 case's.
+  fail_env
+  export BATCH_SIZE=2
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=
+
+  run bash -c "printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  [ "$(grep -c 'since the last report' "$ERR_FILE")" -eq 1 ]
+}
+
+@test "FAILURE_REPORT_INTERVAL=0 reports every failing batch and needs no summary" {
+  # 0 is a value, not the default: every failure of every kind is reported, so
+  # nothing is left for the exit to summarize.
+  fail_env
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=0
+
+  run bash -c "printf 'a\nb\nc\nd\ne\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 5 ]
+  [ "$(grep -c '(HTTP 403)' "$ERR_FILE")" -eq 5 ]
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 5 ]
+  [ "$(grep -c 'since the last report' "$ERR_FILE")" -eq 0 ]
+}
+
+@test "FAILURE_REPORT_INTERVAL accepts an explicit value" {
+  # A set value wins over the default and behaves like it below that window:
+  # the batches all fail inside the interval, so only the first reports.
+  fail_env
+  export BATCH_SIZE=2
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=3600
+
+  run bash -c "printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  grep -qF -- "10 lines in 5 batches dropped in total" "$ERR_FILE"
+}
+
+@test "the same kind reports again only once the interval has passed" {
+  # The one case that measures the window itself. 4.5 s is over a 3 s interval
+  # even on the whole-second fallback clock (which can shave a second off a
+  # measured gap), and the third line comes 0.3 s later, which stays under it
+  # even when that clock adds a second, so it is reported only by the summary.
+  fail_env
+  export FLUSH_INTERVAL=2
+  export FAKE_CURL_HTTP_CODE=403
+  export FAILURE_REPORT_INTERVAL=3
+
+  run bash -c "{ printf 'a\n'; sleep 4.5; printf 'b\n'; sleep 0.3; printf 'c\n'; } | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 3 ]
+  # first batch: at once. second batch: after the interval. third: quiet.
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 3 ]
+  [ "$(sed -n 2p "$ERR_FILE")" = "logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped" ]
+  grep -qF -- "dropped 1 more lines in 1 more batches (HTTP 403)" "$ERR_FILE"
+}
+
+@test "a new failure kind is reported at once, not held back by the interval" {
+  fail_env
+  export FAKE_CURL_CODES="403 413"
+
+  run bash -c "printf 'a\nb\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 2 ]
+  # both failures report, in their own kind, and nothing is left for a summary
+  [ "$(grep -c '^logforge-pipe: dropped' "$ERR_FILE")" -eq 2 ]
+  sed -n 1p "$ERR_FILE" | grep -qF -- "(HTTP 403)"
+  sed -n 2p "$ERR_FILE" | grep -qF -- "(HTTP 413)"
+  [ "$(grep -c 'since the last report' "$ERR_FILE")" -eq 0 ]
+}
+
+@test "FAILURE_REPORT_INTERVAL=-1 is refused before stdin is read" {
+  fail_env
+  export FAILURE_REPORT_INTERVAL=-1
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 1 ]
+  grep -qF -- "FAILURE_REPORT_INTERVAL must be a whole number of seconds" "$ERR_FILE"
+  # the run never started: no batch was ever posted
+  [ ! -s "$CAPTURE_FILE" ]
+}
+
+@test "FAILURE_REPORT_INTERVAL=abc is refused before stdin is read" {
+  fail_env
+  export FAILURE_REPORT_INTERVAL=abc
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 1 ]
+  grep -qF -- "FAILURE_REPORT_INTERVAL must be a whole number of seconds" "$ERR_FILE"
   [ ! -s "$CAPTURE_FILE" ]
 }
