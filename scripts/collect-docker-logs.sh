@@ -193,7 +193,10 @@ send_logs() {
     --data-binary @-)
   
   http_code=$(echo "$response" | tail -n1)
-  body=$(echo "$response" | head -n-1)
+  # The body is everything but the last line: `sed '$d'` deletes that line on
+  # both GNU and BSD sed, where a GNU-only negative-count `head` would fail
+  # (the error body of a refused send would be lost on macOS).
+  body=$(printf '%s\n' "$response" | sed '$d')
   
   # POST /ingest/:sourceId answers 202 Accepted
   if [ "$http_code" -eq 202 ]; then

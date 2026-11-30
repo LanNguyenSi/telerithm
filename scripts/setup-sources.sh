@@ -154,7 +154,10 @@ EOF
     -d "$payload")
   
   http_code=$(echo "$response" | tail -n1)
-  body=$(echo "$response" | head -n-1)
+  # The body is everything but the last line. `sed '$d'` deletes that last line
+  # on both GNU and BSD sed; a negative-count `head` would be GNU-only (BSD
+  # head refuses it, which would stop this script under `set -e` on macOS).
+  body=$(printf '%s\n' "$response" | sed '$d')
   
   if [ "$http_code" -eq 201 ] || [ "$http_code" -eq 200 ]; then
     # POST /sources answers { "source": { "id": ..., "apiKey": ... } }
