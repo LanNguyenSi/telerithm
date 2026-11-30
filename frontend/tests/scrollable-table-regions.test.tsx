@@ -339,6 +339,30 @@ describe("pattern table scroll region", () => {
     assertFocusableRegion("Patterns table");
   });
 
+  it("adds the tab stop when a different list of patterns makes a fitting table overflow", async () => {
+    // Without ResizeObserver only the initial measure and the review key re-measure.
+    vi.stubGlobal("ResizeObserver", undefined);
+    stubLayout(800, 800);
+    const { rerender } = render(
+      <PatternTable patterns={patterns} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />,
+    );
+    const region = await screen.findByRole("region", { name: "Patterns table" });
+    expect(region).not.toHaveAttribute("tabindex");
+
+    stubElementLayout(region, 1200, 800);
+    rerender(
+      <PatternTable
+        patterns={[
+          { ...patterns[0], key: "p2" },
+          { ...patterns[0], key: "p3" },
+        ]}
+        onOpenPattern={vi.fn()}
+        onConvertToFilter={vi.fn()}
+      />,
+    );
+    expect(region).toHaveAttribute("tabindex", "0");
+  });
+
   it("has no tab stop when the table fits", async () => {
     stubLayout(400, 400);
     render(<PatternTable patterns={patterns} onOpenPattern={vi.fn()} onConvertToFilter={vi.fn()} />);
