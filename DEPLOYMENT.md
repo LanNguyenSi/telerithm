@@ -160,7 +160,7 @@ Expected memory usage (8GB VPS):
 
 ## Updating
 
-`make deploy` does the whole update below in one command (pull, rebuild without cache and with fresh base images, recreate), `make deploy-backend` and `make deploy-frontend` do it for one service. All three stop before doing anything if a tracked file has local changes, and none of them stashes or discards a change.
+`make deploy` does the whole update below in one command (pull, rebuild without cache and with fresh base images, recreate the services whose image or compose definition changed), `make deploy-backend` and `make deploy-frontend` do it for one service. All three stop before doing anything if a tracked file has local changes, and none of them stashes or discards a change.
 
 A deploy through deploy-panel / agent-relay builds the pulled commit once, from the build cache (the old pre-pull `--no-cache` rebuild in `.relay.yml`'s `pre_update` built the previous commit and is gone). The cache therefore decides what a deploy contains: after a security update in the base image, or when you suspect a stale layer, run on the server after the deploy `docker compose -f docker-compose.traefik.yml --env-file .env.production build --pull --no-cache` then `docker compose -f docker-compose.traefik.yml --env-file .env.production up -d` (`--pull` fetches the newer base image; `make deploy` runs the same build, so it already does both). That is a manual step, not part of the relay flow.
 
@@ -170,7 +170,7 @@ Both files feed the same containers, so they must hold the same values. On a rel
 
 On a rebuilt host, and after an env change, validate from the checkout with `docker compose -f docker-compose.traefik.yml config --quiet` and `cmp .env .env.production`: the first must exit 0 and print no `variable is not set` warning (it now stops outright when `POSTGRES_PASSWORD` is missing, because both of its uses require it with the `:?` form, and a checkout with only `.env.production` still warns on every other variable the compose file references, because this command and the relay deploys read only the `.env` next to the checkout), the second must report no difference. `make deploy` runs the same check itself, before the `git pull --rebase` and again right after it, and in any case before building or recreating anything (the `deploy-preflight` target, with `--env-file .env.production`): it refuses when that command fails, when its output holds a `variable is not set` warning, or when `.env.production` is missing. A relay deploy has no such preflight; there a missing `POSTGRES_PASSWORD` is caught by the required interpolation, which makes the relay's `docker compose build` and `up` stop with that message too.
 
-By hand (the same steps; `make deploy` additionally builds with `--pull --no-cache` and recreates the containers with `--force-recreate`, so it always picks up a changed dependency and a newer base image):
+By hand (the same steps; `make deploy` additionally builds with `--pull --no-cache`, so it always picks up a changed dependency and a newer base image; its `up -d` is the plain one used here and by relay deploys, so Compose recreates the services whose image or compose definition changed, which after that rebuild means the app images, and leaves unchanged Postgres, ClickHouse and Redis running):
 
 ```bash
 cd /root/git/telerithm
@@ -180,6 +180,8 @@ git pull --rebase origin master
 docker compose -f docker-compose.traefik.yml --env-file .env.production build
 docker compose -f docker-compose.traefik.yml --env-file .env.production up -d
 ```
+
+Applying a datastore change: a deploy leaves Postgres, ClickHouse and Redis running unless their own compose definition changed. A changed image tag, environment or mount of one of them recreates just that container on the next `make deploy` (or relay deploy), once. A changed file under `backend/clickhouse/config.d` or `users.d` is not a compose change, so the deploy does not restart ClickHouse for it; it is applied as described under [ClickHouse configuration changes](#clickhouse-configuration-changes) (live, or `restart clickhouse` for `system-logs.xml`). To restart a datastore on purpose, run `docker compose -f docker-compose.traefik.yml --env-file .env.production restart <service>`. Relay deploys already worked this way; only `make deploy` used to recreate every container.
 
 There is no separate schema step: the new backend container applies the pending migrations before it starts the server (see [Database migrations](#database-migrations)). Back up the database before a deploy that brings a migration (`./scripts/backup.sh /backups/telerithm`, see [Backup](#backup)).
 
