@@ -82,9 +82,10 @@ ENDPOINT="${TELERITHM_URL}/api/v1/ingest/${TELERITHM_SOURCE_ID}"
 # as userinfo (http://user:pass@host) and those must never reach stderr, so
 # the userinfo part between :// and the host is stripped for display. The
 # pattern cannot cross a /, ? or #, so only a real userinfo@ is removed and
-# an @ later in the URL is left alone. The request itself still uses the
+# an @ later in the URL is left alone; inside the userinfo it runs to the last
+# @ before the host, as curl does, so a password holding an @ is removed whole. The request itself still uses the
 # untouched ENDPOINT.
-REPORT_ENDPOINT=$(printf '%s' "$ENDPOINT" | sed -E 's#^([^:/?#]+://)[^/?#@]*@#\1#')
+REPORT_ENDPOINT=$(printf '%s' "$ENDPOINT" | sed -E 's#^([^:/?#]+://)[^/?#]*@#\1#')
 BUFFER=()
 
 # Sub-second-safe elapsed-time tracking for the periodic (idle) flush below.

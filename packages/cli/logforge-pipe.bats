@@ -784,3 +784,18 @@ assert_key_not_reported() {
   ! grep -qF -- "pass" "$ERR_FILE"
   [[ "$output" != *"pass"* ]]
 }
+
+@test "a password holding an @ never reaches the report lines" {
+  # curl ends the userinfo at the last @ before the host, so the strip must
+  # remove everything up to that @, not stop at the first one.
+  fail_env
+  export TELERITHM_URL="http://user:p@ss@fake-host:4000"
+  export FAKE_CURL_HTTP_CODE=403
+
+  run bash -c "printf 'a\n' | \"$SCRIPT\" 2>\"$ERR_FILE\""
+
+  [ "$status" -eq 0 ]
+  grep -qF -- "sending to http://fake-host:4000/api/v1/ingest/src123" "$ERR_FILE"
+  ! grep -qF -- "ss@" "$ERR_FILE"
+  ! grep -qF -- "p@" "$ERR_FILE"
+}
