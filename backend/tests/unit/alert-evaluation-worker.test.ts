@@ -875,31 +875,37 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
     const second = batchOf("r", ALERT_RULE_EVAL_BATCH_SIZE, 3);
     const all = [...first, ...second];
     let calls = 0;
-    mockAlertRuleFindMany.mockImplementation(async (args: { where: { id?: { gt?: string } } }) => {
-      // Call bound: a page cursor that never advances would spin forever.
-      calls += 1;
-      if (calls > 10) throw new Error("findMany called too often: the page cursor is not advancing");
-      const after = args.where.id?.gt;
-      if (after === undefined) return first;
-      if (after === first[first.length - 1].id) return second;
-      return [];
-    });
+    mockAlertRuleFindMany.mockImplementation(
+      async (args: { where: { id?: { gt?: string } }; take: number }) => {
+        // Call bound: a page cursor that never advances would spin forever.
+        calls += 1;
+        if (calls > 10)
+          throw new Error("findMany called too often: the page cursor is not advancing");
+        const after = args.where.id?.gt;
+        // take-aware: every page answers the requested take exactly, so the
+        // extra probe row is available whenever the list still continues.
+        if (after === undefined) return all.slice(0, args.take);
+        if (after === first[first.length - 1].id) return second.slice(0, args.take);
+        return [];
+      },
+    );
 
     await privateWorker(new AlertEvaluationWorker()).evaluate();
 
-    // Two pages: full, then short.
+    // Two pages: the first fills the batch and shows the list continues, the
+    // second stays below the take, which ends the list in the same tick.
     expect(mockAlertRuleFindMany).toHaveBeenCalledTimes(2);
     // Every rule of every batch evaluated exactly once, each counted as ok.
     expect(mockMetricsEvaluationsInc).toHaveBeenCalledTimes(all.length);
     expect(mockMetricsEvaluationsInc).toHaveBeenCalledWith({ status: "ok" });
-    // The second page starts after the first page's last id, ordered, and
-    // both pages carry a constant take.
+    // The second page starts after the first page's last evaluated id,
+    // ordered, and both pages carry a constant take of batch size + 1.
     expect(mockAlertRuleFindMany).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({
         where: { enabled: true },
         orderBy: { id: "asc" },
-        take: ALERT_RULE_EVAL_BATCH_SIZE,
+        take: ALERT_RULE_EVAL_BATCH_SIZE + 1,
       }),
     );
     expect(mockAlertRuleFindMany).toHaveBeenNthCalledWith(
@@ -907,7 +913,7 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
       expect.objectContaining({
         where: { enabled: true, id: { gt: first[first.length - 1].id } },
         orderBy: { id: "asc" },
-        take: ALERT_RULE_EVAL_BATCH_SIZE,
+        take: ALERT_RULE_EVAL_BATCH_SIZE + 1,
       }),
     );
   });
@@ -927,9 +933,9 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
     expect(mockMetricsEvaluationsInc).toHaveBeenCalledTimes(ALERT_RULE_EVAL_BATCH_SIZE - 1);
   });
 
-  it("never asks findMany for more rows than the batch size", async () => {
+  it("never asks findMany for more rows than the batch size plus the probe row", async () => {
     // Default budget (1000) above the page: every findMany take is the batch
-    // size itself; the budget must not raise it.
+    // size plus the single probe row; the budget must not raise it.
     const first = batchOf("r", 0, ALERT_RULE_EVAL_BATCH_SIZE);
     let calls = 0;
     mockAlertRuleFindMany.mockImplementation(async () => {
@@ -941,22 +947,28 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
     await privateWorker(new AlertEvaluationWorker()).evaluate();
 
     for (const call of mockAlertRuleFindMany.mock.calls) {
-      expect((call[0] as { take: number }).take).toBe(ALERT_RULE_EVAL_BATCH_SIZE);
+      expect((call[0] as { take: number }).take).toBe(ALERT_RULE_EVAL_BATCH_SIZE + 1);
     }
   });
 
   it("keeps the per-rule error handling while paging: a failing rule does not stop the batch or the pages", async () => {
     const first = batchOf("r", 0, ALERT_RULE_EVAL_BATCH_SIZE);
     const second = batchOf("r", ALERT_RULE_EVAL_BATCH_SIZE, 1);
+    const all = [...first, ...second];
     let calls = 0;
-    mockAlertRuleFindMany.mockImplementation(async (args: { where: { id?: { gt?: string } } }) => {
-      calls += 1;
-      if (calls > 10) throw new Error("findMany called too often: the page cursor is not advancing");
-      const after = args.where.id?.gt;
-      if (after === undefined) return first;
-      if (after === first[first.length - 1].id) return second;
-      return [];
-    });
+    mockAlertRuleFindMany.mockImplementation(
+      async (args: { where: { id?: { gt?: string } }; take: number }) => {
+        calls += 1;
+        if (calls > 10)
+          throw new Error("findMany called too often: the page cursor is not advancing");
+        const after = args.where.id?.gt;
+        // take-aware: the first page must include the extra probe row for the
+        // loop to page on to the second rule.
+        if (after === undefined) return all.slice(0, args.take);
+        if (after === first[first.length - 1].id) return second.slice(0, args.take);
+        return [];
+      },
+    );
     // The 7th rule hits a failing lookup; the loop must keep going.
     let reached = 0;
     mockMaintenanceWindowFindFirst.mockImplementation(async () => {
@@ -1044,9 +1056,13 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
 
     await pw.evaluate();
     expect(evaluatedIds()).toEqual(["01", "02", "03", "04"]);
-    // The second tick's only page starts after the first tick's last rule.
+    // The second tick's only page starts after the first tick's last rule and
+    // fetches the budget plus the probe row.
     expect(mockAlertRuleFindMany).toHaveBeenLastCalledWith(
-      expect.objectContaining({ where: { enabled: true, id: { gt: "02" } }, take: 2 }),
+      expect.objectContaining({
+        where: { enabled: true, id: { gt: "02" } },
+        take: mockConfig.alertEvalMaxRulesPerTick + 1,
+      }),
     );
     expect(pw.cursorAfterId).toBe("04");
   });
@@ -1074,7 +1090,7 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     expect(pw.passTicks).toBe(0);
   });
 
-  it("budget equal to the rule count: the first tick evaluates every rule exactly once", async () => {
+  it("budget equal to the rule count: one tick evaluates every rule and ends the pass", async () => {
     mockConfig.alertEvalMaxRulesPerTick = 3;
     stubRuleList(idRules(["01", "02", "03"]));
     const worker = new AlertEvaluationWorker();
@@ -1082,16 +1098,34 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
 
     await pw.evaluate();
 
-    // A page cut exactly by the budget is full, so the list end is not known
-    // yet: all three rules were evaluated in this one tick and the cursor
-    // waits at the last id; the next tick probes, finds nothing, and ends the
-    // pass without re-evaluating anything.
+    // The page fetched one row beyond the budget and got only the three rules,
+    // so the list ended inside this tick: no empty probe tick on the next, the
+    // cursor is already reset and the pass is a one-tick pass with no warn.
     expect(evaluatedIds()).toEqual(["01", "02", "03"]);
-    expect(pw.cursorAfterId).toBe("03");
-
-    await pw.evaluate();
-    expect(evaluatedIds()).toEqual(["01", "02", "03"]);
+    expect(mockAlertRuleFindMany).toHaveBeenCalledTimes(1);
     expect(pw.cursorAfterId).toBeNull();
+    expect(pw.passTicks).toBe(0);
+    expect(mockLogWarn).not.toHaveBeenCalled();
+    expect(mockMetricsPassTicksSet).toHaveBeenCalledWith(1);
+  });
+
+  it("rule count an exact multiple of the budget: the pass ends on the last evaluating tick", async () => {
+    mockConfig.alertEvalMaxRulesPerTick = 2;
+    stubRuleList(idRules(["01", "02", "03", "04"]));
+    const worker = new AlertEvaluationWorker();
+    const pw = privateWorker(worker);
+
+    await pw.evaluate(); // 01, 02
+    expect(pw.cursorAfterId).toBe("02");
+    await pw.evaluate(); // 03, 04: short of the probe row, the pass ends here
+
+    expect(evaluatedIds()).toEqual(["01", "02", "03", "04"]);
+    expect(mockAlertRuleFindMany).toHaveBeenCalledTimes(2);
+    expect(pw.cursorAfterId).toBeNull();
+    expect(pw.passTicks).toBe(0);
+    // ceil(4 / 2) = 2 ticks, reported once with the multi-tick warn.
+    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(2);
+    expect(mockLogWarn).toHaveBeenCalledTimes(1);
   });
 
   it("wrap-around: after a pass ends, the next tick starts again from the beginning of the list", async () => {
@@ -1101,10 +1135,12 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     const pw = privateWorker(worker);
 
     await pw.evaluate(); // 01
-    await pw.evaluate(); // 02
-    await pw.evaluate(); // probe: list end, pass over
+    await pw.evaluate(); // 02: short of the probe row, the pass ends in the second tick
     expect(evaluatedIds()).toEqual(["01", "02"]);
     expect(pw.cursorAfterId).toBeNull();
+    // ceil(2 / 1) = 2 ticks: no probe tick, one warn for the two-tick pass.
+    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(2);
+    expect(mockLogWarn).toHaveBeenCalledTimes(1);
 
     await pw.evaluate(); // wraps to 01
     expect(mockAlertRuleFindMany).toHaveBeenLastCalledWith(
@@ -1124,7 +1160,11 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     await pw.evaluate();
 
     // First page: the batch size. Second page: only the 200 rules left.
-    expect(mockAlertRuleFindMany.mock.calls.map((c) => (c[0] as { take: number }).take)).toEqual([500, 200]);
+    // Each fetch asks for one more row than it may evaluate: the probe row.
+    expect(mockAlertRuleFindMany.mock.calls.map((c) => (c[0] as { take: number }).take)).toEqual([
+      ALERT_RULE_EVAL_BATCH_SIZE + 1,
+      700 - ALERT_RULE_EVAL_BATCH_SIZE + 1,
+    ]);
     expect(mockMetricsEvaluationsInc).toHaveBeenCalledTimes(700);
     expect(pw.cursorAfterId).toBe("r-0699");
   });
@@ -1141,12 +1181,13 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     // shift and skip "04"; the keyset cursor sees every rule after "02".
     rules.splice(2, 1);
 
-    await pw.evaluate();
-    await pw.evaluate();
+    await pw.evaluate(); // 04, 05: short of the probe row, the pass ends here
+    await pw.evaluate(); // wraps to the next pass: 01, 02 (a fresh pass, not a repeat)
 
-    expect(evaluatedIds()).toEqual(["01", "02", "04", "05"]);
+    expect(evaluatedIds()).toEqual(["01", "02", "04", "05", "01", "02"]);
     expect(new Set(evaluatedIds()).size).toBe(4);
-    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(3);
+    // ceil(4 surviving / 2) = 2 ticks: the deletion does not cost a probe tick.
+    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(2);
   });
 
   it("rules added between ticks get their turn exactly once, before and after the cursor", async () => {
@@ -1159,10 +1200,9 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     await pw.evaluate(); // b
     rules.push(makeRule({ id: "c" })); // added after the cursor: joins the running pass
     await pw.evaluate(); // c
-    await pw.evaluate(); // d
-    await pw.evaluate(); // probe: pass over
+    await pw.evaluate(); // d: short of the probe row, the pass ends here
     expect(evaluatedIds()).toEqual(["b", "c", "d"]);
-    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(4);
+    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(3);
 
     rules.unshift(makeRule({ id: "a" })); // added before the start: next pass
     await pw.evaluate(); // wraps from the beginning: a
@@ -1181,18 +1221,24 @@ describe("AlertEvaluationWorker: per-tick rule budget and rotation", () => {
     mockConfig.alertEvalMaxRulesPerTick = 1;
     await pw.evaluate();
     expect(evaluatedIds()).toEqual(["01", "02", "03"]);
-    expect(mockAlertRuleFindMany).toHaveBeenLastCalledWith(expect.objectContaining({ take: 1 }));
+    expect(mockAlertRuleFindMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({ take: mockConfig.alertEvalMaxRulesPerTick + 1 }),
+    );
   });
 
-  it("a tick that only probes the list end evaluates no rule", async () => {
+  it("an empty rule list evaluates no rule and ends the pass as a one-tick pass", async () => {
     mockConfig.alertEvalMaxRulesPerTick = 1;
-    stubRuleList(idRules(["01"]));
+    stubRuleList([]);
     const pw = privateWorker(new AlertEvaluationWorker());
 
-    await pw.evaluate(); // 01
-    mockAlertIncidentFindFirst.mockClear();
-    await pw.evaluate(); // probe, pass over
+    // No probe tick exists any more: with zero rules the first fetch comes
+    // back short of the probe row, so the pass is over inside this tick.
+    await pw.evaluate(); // pass over, no rule evaluated
     expect(mockAlertIncidentFindFirst).not.toHaveBeenCalled();
-    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(2);
+    expect(mockAlertRuleFindMany).toHaveBeenCalledTimes(1);
+    expect(pw.cursorAfterId).toBeNull();
+    expect(pw.passTicks).toBe(0);
+    expect(mockMetricsPassTicksSet).toHaveBeenLastCalledWith(1);
+    expect(mockLogWarn).not.toHaveBeenCalled();
   });
 });
