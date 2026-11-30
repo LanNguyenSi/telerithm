@@ -879,8 +879,7 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
       async (args: { where: { id?: { gt?: string } }; take: number }) => {
         // Call bound: a page cursor that never advances would spin forever.
         calls += 1;
-        if (calls > 10)
-          throw new Error("findMany called too often: the page cursor is not advancing");
+        if (calls > 10) throw new Error("findMany called too often: the page cursor is not advancing");
         const after = args.where.id?.gt;
         // take-aware: every page answers the requested take exactly, so the
         // extra probe row is available whenever the list still continues.
@@ -959,8 +958,7 @@ describe("AlertEvaluationWorker: batched rule loading", () => {
     mockAlertRuleFindMany.mockImplementation(
       async (args: { where: { id?: { gt?: string } }; take: number }) => {
         calls += 1;
-        if (calls > 10)
-          throw new Error("findMany called too often: the page cursor is not advancing");
+        if (calls > 10) throw new Error("findMany called too often: the page cursor is not advancing");
         const after = args.where.id?.gt;
         // take-aware: the first page must include the extra probe row for the
         // loop to page on to the second rule.
