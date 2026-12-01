@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-01T09:19:51Z, Re-stamped clickhouse-retention-and-memory-limits and compose-file-topology-and-drift after a docs-only CHANGELOG entry; claims unchanged.
 - 2026-12-01T07:19:01Z, re-stamped clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md after the cross-spawn 7.1.2 lockfile bump (GHSA-ghv9-86vm-4v8m): `CHANGELOG.md` gained one `[Unreleased]` Security bullet, nothing else changed. The docs cite `CHANGELOG.md` only by name for released entries, which are unchanged; no line citation moved. No claim or citation needed correcting. Checked with `npx okf-kit check docs/okf`.
 - 2026-11-30T13:28:29Z, re-stamp after source changes (claims re-verified in the task reviews)
 - 2026-11-30T10:43:48Z, re-stamp after the search grid, Vector overlay bounds, alert evaluation take+1 and typed invite rejections; claims re-verified in review
