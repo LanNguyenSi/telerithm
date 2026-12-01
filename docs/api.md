@@ -4,7 +4,7 @@ The OpenAPI 3 spec (`backend/src/api/openapi.ts`, served at `GET /openapi.json` 
 
 ## Endpoints
 
-All endpoints are under `/api/v1`. Bearer-token auth applies except `/health`, `/auth/register`, `/auth/login`, `/auth/settings` (no auth) and `/ingest/*` (API key); `/stream/logs` also accepts a one-time `?ticket=` from `POST /stream/ticket` in place of the header (see Live tail below); the session token itself is not accepted in the URL.
+All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET /docs` (Swagger UI) and `GET /openapi.json` at the root. Bearer-token auth applies except `/health`, `/auth/register`, `/auth/login`, `/auth/settings` (no auth) and `/ingest/*` (API key); `/stream/logs` also accepts a one-time `?ticket=` from `POST /stream/ticket` in place of the header (see Live tail below); the session token itself is not accepted in the URL.
 
 | Method | Path                              | Description                       |
 | ------ | --------------------------------- | --------------------------------- |

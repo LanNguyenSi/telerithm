@@ -105,7 +105,7 @@ The stack starts empty (no demo data), and sources are created through the API. 
 }
 ```
 
-The frontend renders this as editable filter chips plus a timeline view, so you can refine the AI's interpretation before running the search. If `OPENAI_API_KEY` is unset, Telerithm falls back to a deterministic heuristic translator (no LLM call, no cloud dependency). All endpoints live under `/api/v1`; see [docs/api.md](docs/api.md) for the route groups and the routes the OpenAPI spec does not cover yet, and `GET /openapi.json` for the machine-readable spec of the rest.
+The frontend renders this as editable filter chips plus a timeline view, so you can refine the AI's interpretation before running the search. If `OPENAI_API_KEY` is unset, Telerithm falls back to a deterministic heuristic translator (no LLM call, no cloud dependency). All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET /docs` (Swagger UI) and `GET /openapi.json` at the root. See [docs/api.md](docs/api.md) for the route groups and the routes the OpenAPI spec does not cover yet, and `GET /openapi.json` for the machine-readable spec of the rest.
 
 ## Documentation
 
