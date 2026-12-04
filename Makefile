@@ -86,13 +86,17 @@ require-clean-tree:
 # once before `git pull --rebase`, so a bad env file stops the deploy before
 # anything changes, and once right after it, because the pull can bring in a
 # compose file that references a new variable and only the pulled file is the
-# one that gets built. POSTGRES_PASSWORD is required inside $(PROD_COMPOSE)
-# (the `:?` form, so compose exits non-zero here), but every other referenced
-# variable would only warn, and some compose versions warn and still exit 0,
-# so the captured output (stdout and stderr) is checked for the warning text
-# too.
-deploy-preflight:
-	@test -f $(PROD_ENV) || { echo "make: refusing to deploy, $(PROD_ENV) does not exist. Create it (cp .env.production.example $(PROD_ENV), then fill it in), then run make again." >&2; exit 1; }; \
+# one that gets built. The check is one variable that the deploy-preflight
+# target and the three deploy recipes expand inline: the copy that runs after
+# the pull is the text this make parsed before it, so a pulled Makefile cannot
+# rename, empty or weaken it (a recursive $(MAKE) deploy-preflight after the
+# pull would run the pulled recipe instead of this one). POSTGRES_PASSWORD is
+# required inside $(PROD_COMPOSE) (the `:?` form, so compose exits non-zero
+# here), but every other referenced variable would only warn, and some compose
+# versions warn and still exit 0, so the captured output (stdout and stderr)
+# is checked for the warning text too.
+define DEPLOY_PREFLIGHT
+test -f $(PROD_ENV) || { echo "make: refusing to deploy, $(PROD_ENV) does not exist. Create it (cp .env.production.example $(PROD_ENV), then fill it in), then run make again." >&2; exit 1; }; \
 	out=$$(docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) config --quiet 2>&1) || { \
 		echo "make: refusing to deploy: docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) config --quiet failed, so $(PROD_COMPOSE) does not render with the variables in $(PROD_ENV). Nothing was built or recreated. Its message:" >&2; \
 		printf '%s\n' "$$out" >&2; \
@@ -102,24 +106,28 @@ deploy-preflight:
 		echo "make: refusing to deploy: a variable referenced by $(PROD_COMPOSE) is not set in $(PROD_ENV) (the lines above). Nothing was built or recreated." >&2; \
 		exit 1; \
 	fi
+endef
+
+deploy-preflight:
+	@$(DEPLOY_PREFLIGHT)
 
 deploy: require-clean-tree deploy-preflight
 	git pull --rebase origin master
-	@$(MAKE) --no-print-directory deploy-preflight
+	@$(DEPLOY_PREFLIGHT)
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) build --pull --no-cache
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) up -d
 	@echo "✅ Deployed. Check https://demo.telerithm.cloud"
 
 deploy-backend: require-clean-tree deploy-preflight
 	git pull --rebase origin master
-	@$(MAKE) --no-print-directory deploy-preflight
+	@$(DEPLOY_PREFLIGHT)
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) build --pull --no-cache backend
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) up -d --no-deps --force-recreate backend
 	@echo "✅ Backend deployed"
 
 deploy-frontend: require-clean-tree deploy-preflight
 	git pull --rebase origin master
-	@$(MAKE) --no-print-directory deploy-preflight
+	@$(DEPLOY_PREFLIGHT)
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) build --pull --no-cache frontend
 	docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) up -d --no-deps --force-recreate frontend
 	@echo "✅ Frontend deployed"
