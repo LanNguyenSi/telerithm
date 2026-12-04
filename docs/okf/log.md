@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-04T13:26:12Z, re-verified after the deploy preflight moved into an inline recipe (CHANGELOG and DEPLOYMENT changes; no claim affected)
 - 2026-12-02T07:06:00Z, re-stamped alert-evaluation-and-incident-lifecycle.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md after the minimatch 11.0.10 lockfile and override bump (GHSA-cf2h-pxjq-68xw): `CHANGELOG.md` gained one `[Unreleased]` Security bullet and `backend/package.json` only an override value; the cited seed scripts (`backend/package.json:21`, `:23-24`) and the `[0.1.1]` PR #59 entry are unchanged.
 - 2026-12-01T09:19:51Z, Re-stamped clickhouse-retention-and-memory-limits and compose-file-topology-and-drift after a docs-only CHANGELOG entry; claims unchanged.
 - 2026-12-01T07:19:01Z, re-stamped clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md after the cross-spawn 7.1.2 lockfile bump (GHSA-ghv9-86vm-4v8m): `CHANGELOG.md` gained one `[Unreleased]` Security bullet, nothing else changed. The docs cite `CHANGELOG.md` only by name for released entries, which are unchanged; no line citation moved. No claim or citation needed correcting. Checked with `npx okf-kit check docs/okf`.
