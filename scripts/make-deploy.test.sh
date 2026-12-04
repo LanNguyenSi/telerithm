@@ -4,7 +4,11 @@
 # They also cover deploy-preflight, the prerequisite they all run before any
 # build: it refuses when .env.production is missing, when
 # `docker compose ... config --quiet` exits non-zero, and when that command
-# exits 0 while its output holds a `variable is not set` warning.
+# exits 0 while its output holds a `variable is not set` warning. The check
+# that runs after the pull is the recipe text the parent make parsed before
+# it, so a pull that rewrites the Makefile's deploy-preflight target (into an
+# empty recipe or into `true`) cannot skip it; those cases stand in for such a
+# pull with STUB_PULL_REWRITES_PREFLIGHT.
 # Runs in a scratch git repository with a stub `docker` and a `git` wrapper that
 # forwards everything to the real git except `pull`, which it only records, so
 # no network, Docker daemon or real checkout is touched.
@@ -82,16 +86,37 @@ case "$*" in
     ;;
 esac
 STUB
+cat > "${STUB_DIR}/pull-rewrite-preflight" <<'REWRITE'
+#!/usr/bin/env bash
+# Stands in for a pulled commit that rewrites the Makefile in the current
+# directory: with STUB_PULL_REWRITES_PREFLIGHT=empty the recipe of the
+# deploy-preflight target is deleted (the name stays in .PHONY, as a
+# prerequisite and as a target line), with =true that recipe becomes `@true`.
+# Exits non-zero when the file holds no deploy-preflight target line, so a
+# rewrite that matches nothing cannot pass silently.
+awk '
+  /^deploy-preflight:$/ {
+    found = 1
+    print
+    if (ENVIRON["STUB_PULL_REWRITES_PREFLIGHT"] == "true") print "\t@true"
+    next
+  }
+  found && /^\t/ { next }
+  { print }
+  END { if (!found) exit 1 }
+' Makefile > Makefile.rewritten || exit 1
+mv Makefile.rewritten Makefile
+REWRITE
 cat > "${STUB_DIR}/git" <<STUB
 #!/usr/bin/env bash
 case "\${1:-}" in
-  pull) echo "git \$*" >> "\${CALL_LOG}"; [ -z "\${STUB_PULL_ADDS_VARIABLE:-}" ] || : > "\${CALL_LOG}.pulled"; exit 0 ;;
+  pull) echo "git \$*" >> "\${CALL_LOG}"; [ -z "\${STUB_PULL_ADDS_VARIABLE:-}" ] || : > "\${CALL_LOG}.pulled"; if [ -n "\${STUB_PULL_REWRITES_PREFLIGHT:-}" ]; then "${STUB_DIR}/pull-rewrite-preflight" || exit 1; fi; exit 0 ;;
   stash) echo "git \$*" >> "\${CALL_LOG}"; exit 0 ;;
   status) [ -z "\${STUB_GIT_STATUS_FAIL:-}" ] || exit 1 ;;
 esac
 exec "${REAL_GIT}" "\$@"
 STUB
-chmod +x "${STUB_DIR}/docker" "${STUB_DIR}/git"
+chmod +x "${STUB_DIR}/docker" "${STUB_DIR}/git" "${STUB_DIR}/pull-rewrite-preflight"
 export PATH="${STUB_DIR}:${PATH}"
 
 REPO="${SCRATCH}/repo"
@@ -228,13 +253,16 @@ for target in deploy deploy-backend deploy-frontend; do
 done
 
 # --- deploy-preflight: every deploy target renders the compose file first ---
-# The deploy targets depend on deploy-preflight (after require-clean-tree) and run it again after the pull: it
+# The deploy targets depend on deploy-preflight (after require-clean-tree) and
+# expand the same recipe text again after the pull: it
 # refuses when .env.production is missing, when
 # `docker compose ... config --quiet` exits non-zero, or when it exits 0 but
 # its output (stderr, as real Compose prints it, or stdout) holds a `variable
 # is not set` warning (a compose version that only warns would otherwise go on
 # to recreate the stack on a blank password). It runs again right after the
-# pull, since the pull can bring in a compose file with a new variable. Nothing may be built or recreated then; the stub docker in
+# pull, since the pull can bring in a compose file with a new variable; the
+# post-pull copy is the text the parent make parsed before the pull. Nothing
+# may be built or recreated then; the stub docker in
 # scripts/make-deploy.test.sh's header comment says how the config call is
 # steered.
 for target in deploy deploy-backend deploy-frontend; do
@@ -318,6 +346,37 @@ for target in deploy deploy-backend deploy-frontend; do
     && grep -q "\.env\.production" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
     ok "${target}: missing env file refused, docker not called"
   else bad "${target}: missing env file rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+done
+
+# --- a pull that rewrites the Makefile cannot skip the post-pull check ---
+# The pull can bring in a Makefile whose deploy-preflight target holds no
+# check: with STUB_PULL_REWRITES_PREFLIGHT=empty the stub pull deletes the
+# recipe (the name stays in .PHONY, as a prerequisite and as a target line),
+# with =true it replaces the recipe with `@true`. Together with a pulled
+# compose file that references a new unset variable (STUB_PULL_ADDS_VARIABLE,
+# so the config call warns from the pull on), the deploy must still be refused
+# after the pull: the post-pull check is the text the parent make parsed
+# before it, expanded inline in the deploy recipe, so a sub-make that would
+# re-read the pulled Makefile is never involved. The refusal comes after
+# exactly two config calls (one clean before the pull, one warning after it)
+# and no build or up may follow.
+for target in deploy deploy-backend deploy-frontend; do
+  for mode in empty true; do
+    reset_repo
+    STUB_PULL_ADDS_VARIABLE=1 STUB_PULL_REWRITES_PREFLIGHT="${mode}"
+    export STUB_PULL_ADDS_VARIABLE STUB_PULL_REWRITES_PREFLIGHT
+    run_make "${target}"
+    unset STUB_PULL_ADDS_VARIABLE STUB_PULL_REWRITES_PREFLIGHT
+    nconf="$(grep -c "config --quiet" "${CALL_LOG}")"
+    if [ "${RC}" -ne 0 ] \
+      && grep -q "refusing to deploy" <<< "${OUT}" \
+      && grep -q "NEW_VARIABLE" <<< "${OUT}" \
+      && grep -q "^git pull" "${CALL_LOG}" \
+      && [ "${nconf}" -eq 2 ] \
+      && ! grep -q " build " "${CALL_LOG}" && ! grep -q " up -d" "${CALL_LOG}"; then
+      ok "${target}: a pull rewriting the deploy-preflight recipe (${mode}) cannot skip the post-pull check"
+    else bad "${target}: rewritten preflight (${mode}) rc=${RC} configs=${nconf} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+  done
 done
 
 # outside a git work tree the status is unreadable: refused, not waved through
