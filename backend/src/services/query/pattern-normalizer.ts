@@ -1,3 +1,5 @@
+import { replaceAllBounded } from "../replace-bounded.js";
+
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const TIMESTAMP_RE = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?\b/g;
 const QUOTED_RE = /"[^"]*"|'[^']*'/g;
@@ -29,16 +31,20 @@ function replaceIdRun(match: string): string {
 }
 
 export function normalizePatternMessage(message: string): string {
-  return message
+  const beforeNumbers = message
     .replace(UUID_RE, "<UUID>")
     .replace(TIMESTAMP_RE, "<TS>")
     .replace(QUOTED_RE, "<QUOTED>")
     .replace(HEX_RE, "<HEX>")
-    .replace(ID_RUN_RE, replaceIdRun)
-    .replace(NUMBER_RE, "<N>")
-    .replace(SPACE_RE, " ")
-    .trim()
-    .toLowerCase();
+    .replace(ID_RUN_RE, replaceIdRun);
+  // The number step and the whitespace step run through replaceAllBounded
+  // instead of a plain String.replace: on a 10 MB message of "1 " the number
+  // step leaves five million single spaces, and a plain replace on either step
+  // builds a per-match result chain that aborts the process under a bounded
+  // heap. The output is byte-identical, so existing pattern signatures do not
+  // split or merge, and the ClickHouse expression stays in step.
+  const afterNumbers = replaceAllBounded(beforeNumbers, NUMBER_RE, "<N>");
+  return replaceAllBounded(afterNumbers, SPACE_RE, " ").trim().toLowerCase();
 }
 
 export function patternSignatureSqlExpression(column = "message"): string {

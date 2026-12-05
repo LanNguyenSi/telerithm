@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { replaceAllBounded } from "../replace-bounded.js";
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const HEX_RE = /\b0x[0-9a-f]+\b/gi;
@@ -34,13 +35,22 @@ function replaceFileLines(message: string): string {
   return copied === 0 ? message : out + message.slice(copied);
 }
 
+// The number step is run through replaceAllBounded rather than a plain
+// String.replace: a 10 MB message of "1 " carries 5 million `\b\d+\b` matches,
+// and the per-match result chain a plain replace builds aborts the process under
+// a bounded heap. The output is byte-identical, so every fingerprint and issue
+// title is unchanged.
+function replaceNumbers(message: string): string {
+  return replaceAllBounded(message, NUMBER_RE, "<N>");
+}
+
 export function normalizeMessage(message: string): string {
   const beforePaths = message
     .replace(UUID_RE, "<UUID>")
     .replace(TIMESTAMP_RE, "<TS>")
     .replace(IP_RE, "<IP>")
     .replace(HEX_RE, "<HEX>");
-  return replaceFileLines(beforePaths).replace(NUMBER_RE, "<N>").trim();
+  return replaceNumbers(replaceFileLines(beforePaths)).trim();
 }
 
 export function computeFingerprint(level: string, service: string, message: string): string {
