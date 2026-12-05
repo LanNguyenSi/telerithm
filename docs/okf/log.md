@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-05T12:45:57Z, re-verified after the bounded number and whitespace replace in fingerprinting (CHANGELOG change; the memory-limit and compose claims hold: no NODE_OPTIONS heap flag in the prod and traefik compose, backend limit 512M): clickhouse-retention-and-memory-limits, compose-file-topology-and-drift
 - 2026-12-04T13:26:12Z, re-verified after the deploy preflight moved into an inline recipe (CHANGELOG and DEPLOYMENT changes; no claim affected)
 - 2026-12-02T07:06:00Z, re-stamped alert-evaluation-and-incident-lifecycle.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md after the minimatch 11.0.10 lockfile and override bump (GHSA-cf2h-pxjq-68xw): `CHANGELOG.md` gained one `[Unreleased]` Security bullet and `backend/package.json` only an override value; the cited seed scripts (`backend/package.json:21`, `:23-24`) and the `[0.1.1]` PR #59 entry are unchanged.
 - 2026-12-01T09:19:51Z, Re-stamped clickhouse-retention-and-memory-limits and compose-file-topology-and-drift after a docs-only CHANGELOG entry; claims unchanged.
