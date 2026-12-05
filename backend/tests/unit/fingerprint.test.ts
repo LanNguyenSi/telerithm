@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { computeFingerprint, normalizeMessage } from "../../src/services/ingestion/fingerprint.js";
+import { replaceAllBounded } from "../../src/services/replace-bounded.js";
 
 describe("normalizeMessage", () => {
   it("replaces UUIDs with <UUID>", () => {
@@ -331,4 +332,121 @@ describe("computeFingerprint golden values", () => {
   it.each(golden)("%s|%s|%j keeps its fingerprint", (level, service, message, expected) => {
     expect(computeFingerprint(level, service, message)).toBe(expected);
   });
+});
+
+// The number step of normalizeMessage now runs through replaceAllBounded
+// instead of a plain String.replace. replaceAllBounded must be byte-identical to
+// `s.replace(/\b\d+\b/g, "<N>")` for every input, which is what keeps every
+// fingerprint and issue title unchanged.
+describe("replaceAllBounded number step", () => {
+  const mkNumberRe = () => /\b\d+\b/g;
+  const expected = (s: string) => s.replace(/\b\d+\b/g, "<N>");
+
+  const edgeCases = [
+    "",
+    " ",
+    "no digits here",
+    "123",
+    "0",
+    "42",
+    "  7  ",
+    "5a5",
+    "abc123def",
+    "a1",
+    "1a",
+    "_5",
+    "5_",
+    "5_5",
+    "_5_",
+    "1.2.3",
+    "1:2:3",
+    "00:11:22",
+    "12e34",
+    "٣",
+    "٣٤٥",
+    "5٣",
+    "٣5",
+    "1 22 333 4444",
+    "x1y2z3",
+    "v1.2.3-beta7",
+    "code:500 ms:233 id:42",
+    "99999999999999999999",
+    "a".repeat(100) + "9",
+    "9" + "b".repeat(100),
+  ];
+
+  it.each(edgeCases)("equals String.replace for %j", (s) => {
+    expect(replaceAllBounded(s, mkNumberRe(), "<N>")).toBe(expected(s));
+  });
+
+  it("equals String.replace across many chunk flushes", () => {
+    // 20000 matches, well over the helper's chunk threshold, so the chunked join
+    // is exercised at its boundaries as well as in the middle.
+    const s = "1 ".repeat(20_000) + "tail 7";
+    expect(replaceAllBounded(s, mkNumberRe(), "<N>")).toBe(expected(s));
+  });
+
+  it("equals String.replace on 20000 seeded strings of digits, spaces, letters, _ . :", () => {
+    const alphabet = ["0", "1", "5", "9", " ", "a", "Z", "_", ".", ":", "-"];
+    const random = seededRandom(0xf19e05);
+    for (let i = 0; i < 20_000; i++) {
+      const length = Math.floor(random() * 41);
+      let s = "";
+      for (let j = 0; j < length; j++) s += alphabet[Math.floor(random() * alphabet.length)];
+      const actual = replaceAllBounded(s, mkNumberRe(), "<N>");
+      const want = expected(s);
+      if (actual !== want) {
+        throw new Error(
+          `replaceAllBounded diverged for ${JSON.stringify(s)}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(want)}`,
+        );
+      }
+    }
+  });
+
+  it("equals normalizeMessage's number step on the existing corpus", () => {
+    // End-to-end guard: a string with no path-like token reduces to its number
+    // step, so normalizeMessage's trim equals the raw number replacement here.
+    for (const s of edgeCases) {
+      expect(normalizeMessage(s)).toBe(expected(s).trim());
+    }
+  });
+});
+
+describe("normalizeMessage with millions of numbers", () => {
+  it("keeps working under a 256 MB heap on a 10 MB number flood and a 10 MB digit run", () => {
+    // A per-match result chain (what a plain String.replace builds) aborts the
+    // whole process with a heap OOM that no try/catch sees, so the check runs in
+    // a child process with a small heap and asserts a clean exit. normalizeMessage
+    // runs twice per ingest of an error entry (computeFingerprint and the issue
+    // title), so the flood is normalised twice.
+    const moduleUrl = new URL("../../src/services/ingestion/fingerprint.ts", import.meta.url).href;
+    const code = `
+      const { normalizeMessage } = await import(${JSON.stringify(moduleUrl)});
+      const MB = 10 * 1024 * 1024;
+      const digits = "1 ".repeat(Math.ceil(MB / 2));
+      const a = normalizeMessage(digits);
+      const b = normalizeMessage(digits);
+      console.log(JSON.stringify(["digits", a.length, a === b]));
+      const run = "9".repeat(MB - 1) + "x";
+      const c = normalizeMessage(run);
+      console.log(JSON.stringify(["run", c.length, c === run]));
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      ["--max-old-space-size=256", "--import", "tsx", "--input-type=module", "-e", code],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8", timeout: 120_000 },
+    );
+    const lines = stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as [string, number, boolean]);
+    expect(lines.map(([name]) => name)).toEqual(["digits", "run"]);
+    // Each "1 " becomes "<N> " (four characters) and one trailing space is trimmed.
+    expect(lines[0]![1]).toBe(5 * 1024 * 1024 * 4 - 1);
+    expect(lines[0]![2]).toBe(true);
+    // A single digit run followed by a letter carries no `\b` boundary, so it is
+    // returned untouched.
+    expect(lines[1]![1]).toBe(10 * 1024 * 1024);
+    expect(lines[1]![2]).toBe(true);
+  }, 150_000);
 });
