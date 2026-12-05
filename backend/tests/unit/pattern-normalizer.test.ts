@@ -171,10 +171,7 @@ describe("normalizePatternMessage with millions of numbers", () => {
     // a child process with a small heap and asserts a clean exit. A 10 MB "1 "
     // flood leaves five million single spaces for the whitespace step after the
     // number step, so that step is bounded too.
-    const moduleUrl = new URL(
-      "../../src/services/query/pattern-normalizer.ts",
-      import.meta.url,
-    ).href;
+    const moduleUrl = new URL("../../src/services/query/pattern-normalizer.ts", import.meta.url).href;
     const code = `
       const { normalizePatternMessage } = await import(${JSON.stringify(moduleUrl)});
       const MB = 10 * 1024 * 1024;
@@ -193,5 +190,31 @@ describe("normalizePatternMessage with millions of numbers", () => {
     // space is trimmed.
     expect(length).toBe(5 * 1024 * 1024 * 4 - 1);
     expect(same).toBe(true);
+  }, 150_000);
+
+  it("keeps working under a 256 MB heap on a 10 MB whitespace flood", () => {
+    // A message of "- " carries no digit, so the number step matches nothing and
+    // the flood reaches the whitespace step alone: five million runs of one
+    // space, which is what a plain String.replace turns into a per-match result
+    // chain that aborts the process. Pins the whitespace bounding directly.
+    const moduleUrl = new URL("../../src/services/query/pattern-normalizer.ts", import.meta.url).href;
+    const code = `
+      const { normalizePatternMessage } = await import(${JSON.stringify(moduleUrl)});
+      const MB = 10 * 1024 * 1024;
+      const spaces = "- ".repeat(MB / 2);
+      const a = normalizePatternMessage(spaces);
+      const b = normalizePatternMessage(spaces);
+      console.log(JSON.stringify([a.length, a === b, a === spaces.slice(0, -1)]));
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      ["--max-old-space-size=256", "--import", "tsx", "--input-type=module", "-e", code],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8", timeout: 120_000 },
+    );
+    const [length, same, shape] = JSON.parse(stdout.trim()) as [number, boolean, boolean];
+    // Every run is already one space, so only the trailing space is trimmed.
+    expect(length).toBe(10 * 1024 * 1024 - 1);
+    expect(same).toBe(true);
+    expect(shape).toBe(true);
   }, 150_000);
 });

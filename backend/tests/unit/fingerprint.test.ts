@@ -403,7 +403,30 @@ describe("replaceAllBounded number step", () => {
     }
   });
 
-  it("equals normalizeMessage's number step on the existing corpus", () => {
+  it("throws on a non-global regular expression", () => {
+    // Without "g", exec restarts at index 0 forever, so the caller gets a
+    // TypeError instead of a scan that never ends. A digit-free input keeps the
+    // call short even if the guard were missing.
+    expect(() => replaceAllBounded("no digits", /\b\d+\b/, "<N>")).toThrow(TypeError);
+  });
+
+  it("throws on a regular expression that can match the empty string", { timeout: 4000 }, () => {
+    // exec does not move lastIndex past a zero-length match, so the next exec
+    // repeats it forever. An empty match at index 0 would also be lost.
+    expect(() => replaceAllBounded("abc", /x*/g, "<N>")).toThrow(TypeError);
+    expect(() => replaceAllBounded("a\u{1F600}xb", /x*/gu, "<N>")).toThrow(TypeError);
+  });
+
+  it("ignores a stale lastIndex at entry", () => {
+    const re = /\b\d+\b/g;
+    const s = "a 12 b 34 c";
+    re.lastIndex = 5;
+    expect(replaceAllBounded(s, re, "<N>")).toBe(expected(s));
+    re.lastIndex = s.length;
+    expect(replaceAllBounded(s, re, "<N>")).toBe(expected(s));
+  });
+
+  it("equals normalizeMessage's number step on the edge cases", () => {
     // End-to-end guard: a string with no path-like token reduces to its number
     // step, so normalizeMessage's trim equals the raw number replacement here.
     for (const s of edgeCases) {
