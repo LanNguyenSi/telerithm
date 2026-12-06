@@ -122,6 +122,15 @@ const TOKENS: Record<string, string> = {
   "tok-reset": "nq-user-reset",
   "tok-unauth-probe": "nq-user-unauth-probe",
   "tok-invalid": "nq-user-invalid",
+  // One user per route and test below: the lookup-count tests.
+  "tok-lookup-0": "nq-user-lookup-0",
+  "tok-lookup-1": "nq-user-lookup-1",
+  "tok-lookup-2": "nq-user-lookup-2",
+  "tok-sql-lookup": "nq-user-sql-lookup",
+  "tok-failopen-0": "nq-user-failopen-0",
+  "tok-failopen-1": "nq-user-failopen-1",
+  "tok-failopen-2": "nq-user-failopen-2",
+  "tok-bothfail": "nq-user-bothfail",
 };
 
 function authed(request: supertest.Test, token: string): supertest.Test {
@@ -377,5 +386,76 @@ describe("natural-query rate limit", () => {
         }
       }
     }
+  });
+});
+
+// The gate resolves the caller of a natural request; the handler reuses that
+// user id (req.userId) instead of looking the session up again. Counted as
+// session.findUnique calls, never as time.
+describe("natural-query session lookups", () => {
+  const naturalRoutes: Array<[string, (token: string) => supertest.Test]> = [
+    ["POST /query/natural", (token) => explainNatural(token)],
+    ["POST /logs/search with queryType natural", (token) => searchNatural(token)],
+    ["GET /logs with queryType=natural", (token) => getNatural(token)],
+  ];
+
+  it.each(naturalRoutes.map((route, index) => [...route, index] as const))(
+    "%s costs one session lookup, and the handler works on the gate's user id",
+    async (_label, send, index) => {
+      const res = await send(`tok-lookup-${index}`);
+
+      expect(res.status).toBe(403);
+      expect(mockedPrisma.session.findUnique).toHaveBeenCalledTimes(1);
+      // The membership check ran for the user the gate resolved.
+      expect(mockedPrisma.teamMember.findUnique).toHaveBeenCalledExactlyOnceWith({
+        where: { teamId_userId: { teamId: "t-probe", userId: `nq-user-lookup-${index}` } },
+      });
+    },
+  );
+
+  it("SQL search (the gate passes it through) costs exactly one lookup, made by the handler", async () => {
+    const sqlShapes: Array<() => supertest.Test> = [
+      () => searchSql("tok-sql-lookup"),
+      () => searchUnset("tok-sql-lookup"),
+      () => getUnset("tok-sql-lookup"),
+    ];
+    for (const send of sqlShapes) {
+      mockedPrisma.session.findUnique.mockClear();
+      const res = await send();
+      expect(res.status).toBe(403);
+      expect(mockedPrisma.session.findUnique).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it.each(naturalRoutes.map((route, index) => [...route, index] as const))(
+    "%s: a gate lookup that throws and a handler lookup that succeeds handles the request uncounted (documented fail-open)",
+    async (_label, send, index) => {
+      const token = `tok-failopen-${index}`;
+      mockedPrisma.session.findUnique.mockRejectedValueOnce(new Error("database unavailable"));
+
+      const res = await send(token);
+
+      expect(res.status).toBe(403);
+      expect(mockedPrisma.session.findUnique).toHaveBeenCalledTimes(2);
+
+      // The uncounted request left the whole budget: MAX more pass, then 429.
+      for (let i = 0; i < MAX; i++) {
+        expect((await send(token)).status).toBe(403);
+      }
+      expect((await send(token)).status).toBe(429);
+    },
+  );
+
+  it("a gate lookup that throws and a handler lookup that fails answers 401 after two attempts", async () => {
+    mockedPrisma.session.findUnique
+      .mockRejectedValueOnce(new Error("database unavailable"))
+      .mockRejectedValueOnce(new Error("database unavailable"));
+
+    const res = await explainNatural("tok-bothfail");
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Unauthorized" });
+    expect(mockedPrisma.session.findUnique).toHaveBeenCalledTimes(2);
+    expect(mockedPrisma.teamMember.findUnique).not.toHaveBeenCalled();
   });
 });
