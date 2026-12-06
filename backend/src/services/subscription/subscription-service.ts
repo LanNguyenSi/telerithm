@@ -3,6 +3,13 @@ import { createChildLogger } from "../../logger.js";
 
 const log = createChildLogger("subscription-service");
 
+type AlertSubscriptionRow = NonNullable<Awaited<ReturnType<typeof prisma.alertSubscription.findFirst>>>;
+
+export type SubscriptionUpdateResult =
+  | { status: "updated"; subscription: AlertSubscriptionRow }
+  | { status: "conflict" }
+  | { status: "not_found" };
+
 export class SubscriptionService {
   async listByUser(userId: string, teamId: string) {
     const rows = await prisma.alertSubscription.findMany({
@@ -43,6 +50,12 @@ export class SubscriptionService {
     return subscription;
   }
 
+  // Writes only when the row still carries the updatedAt the caller read (and
+  // validated against), and moves updatedAt on with every write so the next
+  // conditional write sees a different version. count 0 means the row changed
+  // or is gone: a second look tells the two apart. updatedAt is set explicitly,
+  // strictly later than the one read, so two writes within one millisecond
+  // still differ and no engine behaviour of updateMany is relied on.
   async update(
     id: string,
     userId: string,
@@ -52,17 +65,23 @@ export class SubscriptionService {
       severities?: string[];
       enabled?: boolean;
     },
-  ) {
+    readUpdatedAt: Date,
+  ): Promise<SubscriptionUpdateResult> {
     const { config, ...rest } = data;
-    return prisma.alertSubscription.update({
-      where: { id, userId },
+    const { count } = await prisma.alertSubscription.updateMany({
+      where: { id, userId, updatedAt: readUpdatedAt },
       data: {
         ...rest,
         ...(config !== undefined
           ? { config: config as Parameters<typeof prisma.alertSubscription.update>[0]["data"]["config"] }
           : {}),
+        updatedAt: new Date(Math.max(Date.now(), readUpdatedAt.getTime() + 1)),
       },
     });
+    const row = await prisma.alertSubscription.findFirst({ where: { id, userId } });
+    if (!row) return { status: "not_found" };
+    if (count === 0) return { status: "conflict" };
+    return { status: "updated", subscription: row };
   }
 
   async delete(id: string, userId: string) {

@@ -221,10 +221,12 @@ const naturalQueryLimiter = rateLimit({
 // body that fails schema validation, say) has already consumed the slot:
 // rejecting over-limit natural requests before their schema check is
 // deliberate, so 400-spam cannot be free (documented in docs/api.md). The
-// handler resolves the caller a second time; the duplicate session lookup
-// is accepted rather than restructuring the handler bodies (the
-// notification-test route avoids it with requireAuthMiddleware because that
-// route has no other auth shape).
+// three gated handlers take the caller from req.userId when the gate set it
+// (requireGatedAuth), so a natural request costs one session lookup; a
+// request the gate passed through (SQL search, or a gate lookup that threw)
+// resolves the caller in the handler as every other route does. When the gate's
+// lookup throws and the handler's succeeds, the request is handled uncounted:
+// the gate fails open, as before.
 function naturalQueryRateGate(isNatural: (req: Request) => boolean) {
   return async function naturalQueryRateLimited(
     req: Request,
@@ -832,7 +834,7 @@ apiRouter.post(
   "/logs/search",
   naturalQueryBodyGate,
   asyncHandler(async (req, res) => {
-    const userId = await requireAuth(req, res);
+    const userId = await requireGatedAuth(req, res);
     if (userId === null) return;
     const parsed = searchSchema.safeParse(withDefaultSearchRange(req.body));
     if (!parsed.success) {
@@ -854,7 +856,7 @@ apiRouter.get(
   "/logs",
   naturalQueryQueryGate,
   asyncHandler(async (req, res) => {
-    const userId = await requireAuth(req, res);
+    const userId = await requireGatedAuth(req, res);
     if (userId === null) return;
     const parsed = searchSchema.safeParse(
       withDefaultSearchRange({
@@ -1154,7 +1156,7 @@ apiRouter.post(
   "/query/natural",
   naturalQueryAlwaysGate,
   asyncHandler(async (req, res) => {
-    const userId = await requireAuth(req, res);
+    const userId = await requireGatedAuth(req, res);
     if (userId === null) return;
     const parsed = naturalQuerySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1461,6 +1463,17 @@ async function requireAuth(req: Request, res: Response): Promise<string | null> 
     res.status(401).json({ error: "Unauthorized" });
     return null;
   }
+}
+
+// requireAuth for the three handlers behind naturalQueryRateGate: the gate has
+// already resolved the caller of a natural request and left it in req.userId,
+// so the handler reuses it instead of looking the session up again. Without
+// req.userId (a request the gate passed through) it is requireAuth. Only the
+// gate and requireAuthMiddleware write req.userId, never request data.
+async function requireGatedAuth(req: Request, res: Response): Promise<string | null> {
+  const gated = (req as Request & { userId?: string }).userId;
+  if (gated) return gated;
+  return requireAuth(req, res);
 }
 
 // requireAuth for a route that needs the session itself (its id), not just the
@@ -1876,21 +1889,24 @@ apiRouter.put(
       return;
     }
     const subscriptionId = String(req.params.id);
-    // A body that sets a channel or a config is checked against what will be
-    // stored: the body's value wins, the stored row fills in the other half. The
-    // row is looked up (scoped to the caller) before any URL work, so a caller
-    // gets neither a DNS verdict nor a different answer for a row it does not own.
+    // Every body reads the caller's row first (scoped to the caller, before any
+    // URL work, so a caller gets neither a DNS verdict nor a different answer
+    // for a row it does not own). A body that sets a channel or a config is
+    // checked against what will be stored: the body's value wins, the stored row
+    // fills in the other half. The write is conditional on the updatedAt that
+    // was read, so a row changed since then is never overwritten with a
+    // combination that was validated against an older state: 409, reload.
+    const stored = await prisma.alertSubscription.findFirst({
+      where: { id: subscriptionId, userId },
+      select: { channel: true, config: true, updatedAt: true },
+    });
+    if (!stored) {
+      res.status(404).json({ error: "Subscription not found" });
+      return;
+    }
     let effectiveChannel: string | undefined = parsed.data.channel;
     let effectiveConfig: Record<string, unknown> | undefined = parsed.data.config;
     if (parsed.data.channel !== undefined || parsed.data.config !== undefined) {
-      const stored = await prisma.alertSubscription.findFirst({
-        where: { id: subscriptionId, userId },
-        select: { channel: true, config: true },
-      });
-      if (!stored) {
-        res.status(404).json({ error: "Subscription not found" });
-        return;
-      }
       effectiveChannel = parsed.data.channel ?? stored.channel;
       effectiveConfig =
         parsed.data.config ??
@@ -1904,8 +1920,18 @@ apiRouter.put(
       return;
     }
     try {
-      const subscription = await subscriptionService.update(subscriptionId, userId, parsed.data);
-      res.json({ subscription });
+      const result = await subscriptionService.update(subscriptionId, userId, parsed.data, stored.updatedAt);
+      if (result.status === "not_found") {
+        res.status(404).json({ error: "Subscription not found" });
+        return;
+      }
+      if (result.status === "conflict") {
+        res
+          .status(409)
+          .json({ error: "Subscription was changed by another request; reload it and try again" });
+        return;
+      }
+      res.json({ subscription: result.subscription });
     } catch (error) {
       if (handlePrismaError(error, res, { notFound: "Subscription not found" })) return;
       throw error;

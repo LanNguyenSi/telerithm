@@ -164,6 +164,7 @@ vi.mock("../../src/repositories/prisma.js", () => {
       findFirst: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
       delete: vi.fn(),
       deleteMany: vi.fn(),
     },
@@ -306,6 +307,7 @@ const mockedPrisma = prisma as typeof prisma & {
     findFirst: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
     update: ReturnType<typeof vi.fn>;
+    updateMany: ReturnType<typeof vi.fn>;
     delete: ReturnType<typeof vi.fn>;
     deleteMany: ReturnType<typeof vi.fn>;
   };
@@ -922,13 +924,11 @@ describe("API Routes", () => {
       expect(res.body.error).toBe("Maintenance window already exists");
     });
 
-    it("maps P2025 on an update to 404 (PUT /subscriptions/:id)", async () => {
-      // Regression: this route had no try/catch at all, so a P2025 from the
-      // service's `where: { id, userId }` update fell through to the global
-      // error handler as a 500 instead of a 404.
+    it("answers 404 for a PUT on a missing subscription, with no write (PUT /subscriptions/:id)", async () => {
+      // Replaces the P2025 mapping test: the route reads the caller's row first,
+      // so a missing row ends at the read and no write is attempted.
       mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
-      const notFound = Object.assign(new Error("Record to update not found."), { code: "P2025" });
-      mockedPrisma.alertSubscription.update.mockRejectedValueOnce(notFound);
+      mockedPrisma.alertSubscription.findFirst.mockResolvedValueOnce(null);
 
       const res = await app
         .put("/api/v1/subscriptions/missing-sub")
@@ -937,13 +937,23 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(404);
       expect(res.body.error).toBe("Subscription not found");
+      expect(mockedPrisma.alertSubscription.updateMany).not.toHaveBeenCalled();
+      expect(mockedPrisma.alertSubscription.update).not.toHaveBeenCalled();
     });
 
-    it("maps P2025 on an update to 404 when the row existed at lookup time and vanished before the update", async () => {
+    it("answers 404 for a PUT when the row existed at the read and was deleted before the write", async () => {
+      // Replaces the P2025 mapping test for a row that vanished between the
+      // lookup and the update: the conditional write matches nothing and the
+      // second look finds no row.
       mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
-      mockedPrisma.alertSubscription.findFirst.mockResolvedValueOnce({ channel: "SLACK", config: {} });
-      const notFound = Object.assign(new Error("Record to update not found."), { code: "P2025" });
-      mockedPrisma.alertSubscription.update.mockRejectedValueOnce(notFound);
+      mockedPrisma.alertSubscription.findFirst
+        .mockResolvedValueOnce({
+          channel: "SLACK",
+          config: {},
+          updatedAt: new Date("2026-03-23T00:00:00.000Z"),
+        })
+        .mockResolvedValueOnce(null);
+      mockedPrisma.alertSubscription.updateMany.mockResolvedValueOnce({ count: 0 });
 
       const res = await app
         .put("/api/v1/subscriptions/vanished-sub")
@@ -952,6 +962,7 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(404);
       expect(res.body.error).toBe("Subscription not found");
+      expect(mockedPrisma.alertSubscription.updateMany).toHaveBeenCalledOnce();
     });
 
     it("maps P2025 on a delete to 404 (DELETE /subscriptions/:id)", async () => {
@@ -2805,11 +2816,9 @@ describe("API Routes", () => {
 
   describe("POST /api/v1/query/natural", () => {
     it("rejects missing query", async () => {
-      // The natural-query rate gate resolves the session before counting,
-      // and the handler's requireAuth resolves it again: two lookups.
-      mockedPrisma.session.findUnique
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }))
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      // The natural-query rate gate resolves the session before counting and
+      // the handler reuses its user id: one lookup.
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       const res = await app
         .post("/api/v1/query/natural")
         .set("Authorization", "Bearer sess_admin")
@@ -2818,10 +2827,9 @@ describe("API Routes", () => {
     });
 
     it("translates natural query", async () => {
-      // Two session lookups: the natural-query rate gate, then requireAuth.
-      mockedPrisma.session.findUnique
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }))
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      // One session lookup: the natural-query rate gate resolves the caller and
+      // the handler reuses it.
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
         id: "member-1",
         teamId: "t1",
@@ -6301,13 +6309,10 @@ describe("API Routes", () => {
     });
 
     function authedMember() {
-      // Two session values: on the natural-language paths the rate gate
-      // resolves the session before counting and requireAuth resolves it
-      // again; SQL-only requests here just leave the second value unused
-      // (drained by the beforeEach resetAllMocks).
-      mockedPrisma.session.findUnique
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }))
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      // One session value per request: on the natural-language paths the rate
+      // gate resolves the session and the handler reuses its user id; every
+      // other request resolves it once in the handler.
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
         id: "member-1",
         teamId: "t1",
@@ -6527,10 +6532,9 @@ describe("API Routes", () => {
 
     it("a ~9 MB natural query is rejected without reaching queryService.explainNaturalQuery", async () => {
       const explainSpy = vi.spyOn(QueryService.prototype, "explainNaturalQuery");
-      // Two session lookups: the natural-query rate gate, then requireAuth.
-      mockedPrisma.session.findUnique
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }))
-        .mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      // One session lookup: the natural-query rate gate resolves the caller and
+      // the handler reuses it.
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       const res = await app
         .post("/api/v1/query/natural")
         .set("Authorization", "Bearer sess_admin")

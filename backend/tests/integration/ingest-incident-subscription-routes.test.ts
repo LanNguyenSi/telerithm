@@ -76,7 +76,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
     logSource: { findUnique: vi.fn() },
     alertIncident: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     incidentEvent: { create: vi.fn() },
-    alertSubscription: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn() },
+    alertSubscription: { create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn() },
     alertRule: { findFirst: vi.fn() },
   },
   connectDatabase: vi.fn(),
@@ -107,7 +107,7 @@ const db = prisma as unknown as {
   logSource: { findUnique: Mock };
   alertIncident: { findUnique: Mock; findFirst: Mock; update: Mock };
   incidentEvent: { create: Mock };
-  alertSubscription: { create: Mock; update: Mock; findFirst: Mock };
+  alertSubscription: { create: Mock; update: Mock; updateMany: Mock; findFirst: Mock };
   alertRule: { findFirst: Mock };
 };
 
@@ -356,17 +356,22 @@ describe("subscriptions: the EMAIL channel is rejected until an email transport 
 
     expect(res.status).toBe(400);
     expect(res.body.error.fieldErrors.channel).toEqual([expect.stringContaining("EMAIL subscriptions are not supported yet")]);
-    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.findFirst).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("PUT /subscriptions/:id without a channel still updates an existing EMAIL subscription", async () => {
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "EMAIL", enabled: false });
+    const readAt = new Date("2026-03-23T00:00:00.000Z");
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce({ channel: "EMAIL", config: {}, updatedAt: readAt })
+      .mockResolvedValueOnce({ id: "sub-1", channel: "EMAIL", enabled: false });
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await app.put("/api/v1/subscriptions/sub-1").set(auth).send({ enabled: false });
 
     expect(res.status).toBe(200);
     expect(res.body.subscription.channel).toBe("EMAIL");
-    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
   it.each(["WEBHOOK", "SLACK", "MSTEAMS"])("POST /subscriptions with %s is accepted", async (channel) => {
@@ -483,9 +488,15 @@ describe("POST /subscriptions: the webhook URL check runs after the membership c
   });
 });
 
+const READ_AT = new Date("2026-03-23T00:00:00.000Z");
+
 describe("PUT /subscriptions/:id: the webhook URL is checked against the channel and config that will be stored", () => {
   const put = (body: Record<string, unknown>) => app.put("/api/v1/subscriptions/sub-1").set(auth).send(body);
-  const stored = (channel: string, config: Record<string, unknown>) => ({ channel, config });
+  const stored = (channel: string, config: Record<string, unknown>) => ({
+    channel,
+    config,
+    updatedAt: READ_AT,
+  });
 
   it("a caller who does not own the row gets 404 before any URL check or DNS lookup", async () => {
     db.alertSubscription.findFirst.mockResolvedValue(null);
@@ -496,87 +507,344 @@ describe("PUT /subscriptions/:id: the webhook URL is checked against the channel
     expect(res.body.error).toBe("Subscription not found");
     expect(db.alertSubscription.findFirst).toHaveBeenCalledWith({
       where: { id: "sub-1", userId: "user-1" },
-      select: { channel: true, config: true },
+      select: { channel: true, config: true, updatedAt: true },
     });
     expect(mockLookup).not.toHaveBeenCalled();
-    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("a config-only body with a blocked URL on an own WEBHOOK row is checked under the stored channel: 400", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+    db.alertSubscription.findFirst.mockResolvedValue(
+      stored("WEBHOOK", { url: "https://hooks.example.com/x" }),
+    );
 
     const res = await put({ config: { url: "http://10.0.0.1/hook" } });
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("Webhook host resolves to a blocked address range");
-    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("a config-only body with a public IP literal on an own WEBHOOK row is accepted", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "WEBHOOK" });
+    db.alertSubscription.findFirst.mockResolvedValue(
+      stored("WEBHOOK", { url: "https://hooks.example.com/x" }),
+    );
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ config: { url: "http://93.184.216.34/hook" } });
 
     expect(res.status).toBe(200);
-    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
   it("a channel-only switch to SLACK validates the stored config under webhook_url: absent key passes", async () => {
     db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://10.0.0.1/hook" }));
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "SLACK" });
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ channel: "SLACK" });
 
     expect(res.status).toBe(200);
-    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
   it("a channel-only switch to SLACK with a blocked stored webhook_url answers 400", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { webhook_url: "http://10.0.0.1/hook" }));
+    db.alertSubscription.findFirst.mockResolvedValue(
+      stored("WEBHOOK", { webhook_url: "http://10.0.0.1/hook" }),
+    );
 
     const res = await put({ channel: "SLACK" });
 
     expect(res.status).toBe(400);
-    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("a body with both channel and config uses the body channel over the stored one (webhook_url key, not url)", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+    db.alertSubscription.findFirst.mockResolvedValue(
+      stored("WEBHOOK", { url: "https://hooks.example.com/x" }),
+    );
 
     const res = await put({ channel: "SLACK", config: { webhook_url: "http://10.0.0.1/hook" } });
 
     expect(res.status).toBe(400);
     expect(db.alertSubscription.findFirst).toHaveBeenCalledOnce();
-    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("a body with both channel and config uses the body config over the stored one", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("SLACK", { webhook_url: "http://10.0.0.1/hook" }));
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "SLACK" });
+    db.alertSubscription.findFirst.mockResolvedValue(
+      stored("SLACK", { webhook_url: "http://10.0.0.1/hook" }),
+    );
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ channel: "SLACK", config: { webhook_url: "http://93.184.216.34/hook" } });
 
     expect(res.status).toBe(200);
   });
 
-  it("a body without channel or config does no row lookup and updates", async () => {
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", enabled: false });
+  it("a body without channel or config reads the row for its version, runs no URL check and writes conditionally", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://10.0.0.1/hook" }));
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ enabled: false });
 
+    // The stored URL is blocked, but this body does not touch it: it is not checked.
     expect(res.status).toBe(200);
-    expect(db.alertSubscription.findFirst).not.toHaveBeenCalled();
-    expect(db.alertSubscription.update).toHaveBeenCalledOnce();
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledWith({
+      where: { id: "sub-1", userId: "user-1" },
+      select: { channel: true, config: true, updatedAt: true },
+    });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
   it("a config change on a stored EMAIL row without a channel has no URL key and is not checked", async () => {
     db.alertSubscription.findFirst.mockResolvedValue(stored("EMAIL", {}));
-    db.alertSubscription.update.mockResolvedValue({ id: "sub-1", channel: "EMAIL" });
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ config: { url: "http://10.0.0.1/hook" } });
 
     expect(res.status).toBe(200);
     expect(mockLookup).not.toHaveBeenCalled();
+  });
+});
+
+describe("PUT /subscriptions/:id: the write is conditional on the version that was read", () => {
+  const put = (body: Record<string, unknown>) => app.put("/api/v1/subscriptions/sub-1").set(auth).send(body);
+  const stored = (channel: string, config: Record<string, unknown>) => ({
+    channel,
+    config,
+    updatedAt: READ_AT,
+  });
+  const readBack = { id: "sub-1", channel: "WEBHOOK", enabled: false, updatedAt: "2026-03-23T00:00:01.000Z" };
+  const where = { id: "sub-1", userId: "user-1", updatedAt: READ_AT };
+
+  it("{ enabled: false }: reads, writes on the read updatedAt, answers 200 with the read-back row; three queries", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ subscription: readBack });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledExactlyOnceWith({
+      where,
+      data: { enabled: false, updatedAt: expect.any(Date) },
+    });
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledTimes(2);
+    expect(db.alertSubscription.findFirst).toHaveBeenLastCalledWith({
+      where: { id: "sub-1", userId: "user-1" },
+    });
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it("a body with config: validated, then written on the read updatedAt with the config", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await put({ config: { url: "http://93.184.216.34/hook" } });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ subscription: readBack });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledExactlyOnceWith({
+      where,
+      data: { config: { url: "http://93.184.216.34/hook" }, updatedAt: expect.any(Date) },
+    });
+  });
+
+  it("a body with channel: validated against the stored config, then written on the read updatedAt with the channel", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { webhook_url: "http://93.184.216.34/hook" }))
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await put({ channel: "SLACK" });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ subscription: readBack });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledExactlyOnceWith({
+      where,
+      data: { channel: "SLACK", updatedAt: expect.any(Date) },
+    });
+  });
+
+  it.each([
+    ["the clock equals the read version", READ_AT.getTime(), READ_AT.getTime() + 1],
+    ["the clock is behind the read version", READ_AT.getTime() - 60_000, READ_AT.getTime() + 1],
+    ["the clock is ahead of the read version", READ_AT.getTime() + 60_000, READ_AT.getTime() + 60_000],
+  ])("the written updatedAt is strictly later than the read one when %s", async (_label, now, expected) => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now);
+    let res;
+    try {
+      res = await put({ enabled: false });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(res.status).toBe(200);
+    const written = db.alertSubscription.updateMany.mock.calls[0][0].data.updatedAt as Date;
+    expect(written.getTime()).toBeGreaterThan(READ_AT.getTime());
+    expect(written.getTime()).toBe(expected);
+  });
+
+  it("count 0 and the row still exists: 409 naming the reload, and no further write", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce({
+        id: "sub-1",
+        channel: "WEBHOOK",
+        updatedAt: new Date("2026-03-23T00:00:05.000Z"),
+      });
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 0 });
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({
+      error: "Subscription was changed by another request; reload it and try again",
+    });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.update).not.toHaveBeenCalled();
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledTimes(2);
+  });
+
+  it("count 0 and the row is gone: 404 Subscription not found, not 409", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce(null);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 0 });
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Subscription not found" });
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
+  });
+
+  it("count 1 and the row is gone at the read-back: 404 Subscription not found", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x" }))
+      .mockResolvedValueOnce(null);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Subscription not found" });
+  });
+
+  it("the row is missing at the first read: 404, no URL check and no write, for a body with and without config", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(null);
+
+    const plain = await put({ enabled: false });
+    const withConfig = await put({ config: { url: "https://probe.example.invalid/hook" } });
+
+    expect(plain.status).toBe(404);
+    expect(withConfig.status).toBe(404);
+    expect(plain.body).toEqual({ error: "Subscription not found" });
+    expect(withConfig.body).toEqual(plain.body);
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a row of another user answers exactly like a missing row and is never written", async () => {
+    db.alertSubscription.findFirst.mockImplementation(
+      async (args: { where: { id: string; userId: string } }) =>
+        args.where.id === "sub-1" && args.where.userId === "user-2"
+          ? stored("WEBHOOK", { url: "https://hooks.example.com/x" })
+          : null,
+    );
+
+    const foreign = await put({ config: { url: "https://hooks.example.com/y" } });
+    const missing = await app
+      .put("/api/v1/subscriptions/no-such-sub")
+      .set(auth)
+      .send({ config: { url: "https://hooks.example.com/y" } });
+
+    expect(foreign.status).toBe(404);
+    expect(foreign.status).toBe(missing.status);
+    expect(foreign.body).toEqual(missing.body);
+    expect(db.alertSubscription.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "sub-1", userId: "user-1" } }),
+    );
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("PUT /subscriptions/:id: two writers on one row (what the next reader finds stored)", () => {
+  const urlA = "https://a.example.com/hook";
+  const urlB = "https://b.example.com/hook";
+
+  it("A and B both read the same version: B wins, A gets 409, and the stored row is exactly B's validated combination", async () => {
+    const row = {
+      id: "sub-1",
+      userId: "user-1",
+      channel: "WEBHOOK",
+      enabled: true,
+      config: { url: "https://hooks.example.com/x" } as Record<string, unknown>,
+      updatedAt: new Date(READ_AT),
+    };
+    // Both selects (the version reads) wait for each other, so each request
+    // holds the original version before either writes.
+    let reads = 0;
+    let bothRead!: () => void;
+    const bothReadGate = new Promise<void>((resolve) => (bothRead = resolve));
+    // A's conditional write is held back until B's write has landed.
+    let bWritten!: () => void;
+    const bWrittenGate = new Promise<void>((resolve) => (bWritten = resolve));
+
+    db.alertSubscription.findFirst.mockImplementation(
+      async (args: { where: { id: string; userId: string }; select?: object }) => {
+        if (args.where.id !== row.id || args.where.userId !== row.userId) return null;
+        const snapshot = { ...row, config: { ...row.config }, updatedAt: new Date(row.updatedAt) };
+        if (args.select) {
+          reads += 1;
+          if (reads === 2) bothRead();
+          await bothReadGate;
+        }
+        return snapshot;
+      },
+    );
+    db.alertSubscription.updateMany.mockImplementation(
+      async (args: {
+        where: { id: string; userId: string; updatedAt: Date };
+        data: { config?: Record<string, unknown>; updatedAt: Date };
+      }) => {
+        const isA = args.data.config?.url === urlA;
+        if (isA) await bWrittenGate;
+        const matches =
+          args.where.id === row.id &&
+          args.where.userId === row.userId &&
+          args.where.updatedAt.getTime() === row.updatedAt.getTime();
+        if (!matches) return { count: 0 };
+        if (args.data.config) row.config = args.data.config;
+        row.updatedAt = args.data.updatedAt;
+        if (!isA) bWritten();
+        return { count: 1 };
+      },
+    );
+
+    const put = (url: string) => app.put("/api/v1/subscriptions/sub-1").set(auth).send({ config: { url } });
+    const [a, b] = await Promise.all([put(urlA), put(urlB)]);
+
+    expect(b.status).toBe(200);
+    expect(b.body.subscription.config).toEqual({ url: urlB });
+    expect(a.status).toBe(409);
+    expect(a.body).toEqual({ error: "Subscription was changed by another request; reload it and try again" });
+    expect(row.config).toEqual({ url: urlB });
+    expect(row.updatedAt.getTime()).toBeGreaterThan(READ_AT.getTime());
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledTimes(2);
+
+    // After the reload, A's retry reads the new version and goes through.
+    const retry = await put(urlA);
+    expect(retry.status).toBe(200);
+    expect(row.config).toEqual({ url: urlA });
   });
 });
