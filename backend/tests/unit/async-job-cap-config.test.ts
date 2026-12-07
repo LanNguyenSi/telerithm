@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ASYNC_JOBS_MAX_INFLIGHT_PER_TEAM and ASYNC_JOBS_MAX_INFLIGHT cap the pending
-// async query jobs of one team and of the whole backend process. Defaults 10 and
+// async query jobs of one team and of the whole backend process. Defaults 20 and
 // 100; a value below 1 or a non-number fails startup. The two variables are
 // independent of each other.
 
@@ -37,9 +37,9 @@ describe("async query job cap config", () => {
     vi.resetModules();
   });
 
-  it("defaults to 10 per team and 100 per process when both are unset", async () => {
+  it("defaults to 20 per team and 100 per process when both are unset", async () => {
     const { config } = await loadConfigWith({});
-    expect(config.asyncJobsMaxInflightPerTeam).toBe(10);
+    expect(config.asyncJobsMaxInflightPerTeam).toBe(20);
     expect(config.asyncJobsMaxInflight).toBe(100);
   });
 
@@ -51,7 +51,7 @@ describe("async query job cap config", () => {
 
   it("takes the process value alone and leaves the per-team default", async () => {
     const { config } = await loadConfigWith({ ASYNC_JOBS_MAX_INFLIGHT: "7" });
-    expect(config.asyncJobsMaxInflightPerTeam).toBe(10);
+    expect(config.asyncJobsMaxInflightPerTeam).toBe(20);
     expect(config.asyncJobsMaxInflight).toBe(7);
   });
 
