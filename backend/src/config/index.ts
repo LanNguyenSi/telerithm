@@ -199,7 +199,7 @@ const configSchema = z.object({
   // Async query jobs (facets, histogram and patterns) still pending: one team
   // and the whole backend process may hold this many at once, counted per
   // process. At either limit a request that would start a job answers 429.
-  asyncJobsMaxInflightPerTeam: coercedIntSchema.min(1).default(10),
+  asyncJobsMaxInflightPerTeam: coercedIntSchema.min(1).default(20),
   asyncJobsMaxInflight: coercedIntSchema.min(1).default(100),
   // Open live tail streams (GET /stream/logs) one user may hold at once, counted
   // per backend process.
