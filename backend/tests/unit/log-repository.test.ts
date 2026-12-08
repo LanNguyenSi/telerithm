@@ -452,6 +452,12 @@ describe("resolveSearchOffset — one home for the effective offset", () => {
     expect(resolveSearchOffset({ offset: 7, pageToken: empty })).toBe(7);
   });
 
+  it("falls back when the token decodes to exactly -1 (the >= 0 boundary)", () => {
+    const minusOne = Buffer.from(JSON.stringify({ offset: -1 }), "utf8").toString("base64url");
+    expect(resolveSearchOffset({ offset: 7, pageToken: minusOne })).toBe(7);
+    expect(resolveSearchOffset({ pageToken: minusOne })).toBe(0);
+  });
+
   it("uses offset ?? 0 with no token", () => {
     expect(resolveSearchOffset({ offset: 25 })).toBe(25);
     expect(resolveSearchOffset({})).toBe(0);

@@ -562,7 +562,9 @@ async function runHealthChecks(): Promise<HealthChecks> {
 
 // The check result to answer with: the cached one while it is fresh, the
 // shared in-flight run while a round is running, otherwise a new round.
-async function getHealthChecks(): Promise<HealthChecks> {
+// Exported as a test seam (the concurrency test calls it back to back with a
+// gated ping); never bound to a route.
+export async function getHealthChecks(): Promise<HealthChecks> {
   if (healthCache && healthNow() < healthCache.expiresAtMs) {
     return healthCache.checks;
   }
@@ -573,9 +575,14 @@ async function getHealthChecks(): Promise<HealthChecks> {
     });
     // Release the shared promise only after the cache holds its result, so
     // the next caller takes the cache and never a resolved-but-stale promise.
-    void healthInFlight.finally(() => {
-      healthInFlight = null;
-    });
+    // The catch keeps this release-only chain from surfacing a rejection the
+    // callers on the shared promise already handle (runHealthChecks cannot
+    // reject today; the guard is cheap insurance).
+    void healthInFlight
+      .catch(() => {})
+      .finally(() => {
+        healthInFlight = null;
+      });
   }
   return healthInFlight;
 }

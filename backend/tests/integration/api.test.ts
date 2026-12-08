@@ -211,7 +211,7 @@ import { QueryService } from "../../src/services/query/query-service.js";
 // Test seams of the /health dependency-check cache (router.ts): the cache must
 // not carry a result across tests, and the TTL test swaps the clock instead of
 // waiting the 5 s of real time.
-import { resetHealthCache, setHealthClock } from "../../src/api/rest/router.js";
+import { getHealthChecks, resetHealthCache, setHealthClock } from "../../src/api/rest/router.js";
 
 let app: supertest.Agent;
 let server: Server;
@@ -591,18 +591,21 @@ describe("API Routes", () => {
         });
         mockedClickhouse.ping.mockImplementation(() => gated);
 
-        // supertest starts the request when the thenable is consumed, so
-        // attach the handlers up front to keep both requests in flight.
-        const first = own.get("/api/v1/health").then((r) => r);
-        // Wait until the first request is inside its (gated) check run, then
-        // send the second: it must join the in-flight run, not start its own.
-        await vi.waitFor(() => expect(mockedClickhouse.ping).toHaveBeenCalledTimes(1), { timeout: 3000 });
-        const second = own.get("/api/v1/health").then((r) => r);
+        // Call the route's own entry point (getHealthChecks, exported as a
+        // test seam) twice back to back, synchronously, while the run is
+        // gated on the clickhouse ping: the overlap is provable, no HTTP
+        // round trip can let the first run finish and fill the cache in
+        // between. A caller that started its own round would ping postgres
+        // again right here, synchronously, while the gate is still closed.
+        const first = getHealthChecks();
+        const second = getHealthChecks();
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+
         releasePing();
         const [a, b] = await Promise.all([first, second]);
 
-        expect(a.status).toBe(200);
-        expect(b.status).toBe(200);
+        expect(a).toEqual({ postgres: "ok", clickhouse: "ok", redis: "ok" });
+        expect(b).toBe(a);
         expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
         expect(mockedClickhouse.ping).toHaveBeenCalledTimes(1);
         expect(mockedRedis.ping).toHaveBeenCalledTimes(1);
