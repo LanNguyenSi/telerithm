@@ -5,9 +5,9 @@ import { randomUUID } from "node:crypto";
 const prisma = new PrismaClient();
 
 async function main() {
-  if (process.env.NODE_ENV === "production" && process.env.SEED_DEMO_DATA !== "true") {
+  if (process.env.SEED_DEMO_DATA !== "true") {
     console.log(
-      "Skipping demo seed: NODE_ENV=production and SEED_DEMO_DATA!=true. Set SEED_DEMO_DATA=true to force.",
+      "Skipping demo seed: the demo data is created only when SEED_DEMO_DATA is exactly true, in every environment. Set SEED_DEMO_DATA=true to create it.",
     );
     return;
   }
@@ -77,7 +77,7 @@ async function main() {
   console.log(`  User: ${user.email}`);
   console.log(`  Team: ${team.slug}`);
   console.log(`  Source: ${source.name} (${source.id})`);
-  console.log(`  API Key: ${apiKey}`);
+  console.log(`  API Key: ${apiKey.slice(0, 7)}... (full key: the source's page in the UI or the API)`);
 }
 
 main()

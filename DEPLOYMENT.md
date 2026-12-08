@@ -81,7 +81,7 @@ This will:
 
 ### 5. Initialize Database
 
-The backend container applies the committed Prisma migrations (`backend/prisma/migrations`) on every start, before it starts the server (`backend/entrypoint.sh` runs `backend/scripts/migrate.sh`). On a new installation the empty database gets the whole schema from them, so no manual step is required; [Database migrations](#database-migrations) describes what the step does with an existing database. The demo seed the entrypoint also invokes is skipped in production unless `SEED_DEMO_DATA=true`. Check that services are healthy:
+The backend container applies the committed Prisma migrations (`backend/prisma/migrations`) on every start, before it starts the server (`backend/entrypoint.sh` runs `backend/scripts/migrate.sh`). On a new installation the empty database gets the whole schema from them, so no manual step is required; [Database migrations](#database-migrations) describes what the step does with an existing database. The demo seed the entrypoint also invokes creates the demo data (demo admin user, team, source) only when `SEED_DEMO_DATA=true` is set; unset or any other value skips it, in every environment. Check that services are healthy:
 
 ```bash
 # Wait for services to be healthy (30-60 seconds)
