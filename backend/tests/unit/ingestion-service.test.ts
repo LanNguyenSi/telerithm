@@ -7,14 +7,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const {
   mockFindSourceById,
   mockLogRepoInsert,
-  mockCacheInvalidate,
+  mockCacheDelete,
   mockTrackError,
   mockIngestBatchInc,
   mockIngestLogsInc,
 } = vi.hoisted(() => ({
   mockFindSourceById: vi.fn(),
   mockLogRepoInsert: vi.fn(),
-  mockCacheInvalidate: vi.fn(),
+  mockCacheDelete: vi.fn(),
   mockTrackError: vi.fn(),
   mockIngestBatchInc: vi.fn(),
   mockIngestLogsInc: vi.fn(),
@@ -49,7 +49,7 @@ vi.mock("../../src/services/issue/issue-service.js", () => ({
 }));
 
 vi.mock("../../src/cache/cache-service.js", () => ({
-  cache: { invalidate: mockCacheInvalidate },
+  cache: { delete: mockCacheDelete },
 }));
 
 vi.mock("../../src/metrics/index.js", () => ({
@@ -98,7 +98,7 @@ describe("IngestionService.ingest", () => {
   it("accepts a structured log object, writes it, invalidates cache, and emits log:new", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     const emitted: unknown[] = [];
     service.events.on("log:new", (entry) => emitted.push(entry));
@@ -119,7 +119,7 @@ describe("IngestionService.ingest", () => {
         fields: {},
       }),
     ]);
-    expect(mockCacheInvalidate).toHaveBeenCalledWith(`dashboard:overview:${TEAM_ID}`);
+    expect(mockCacheDelete).toHaveBeenCalledWith(`dashboard:overview:${TEAM_ID}`);
     expect(emitted).toHaveLength(1);
     // level "warn" must NOT be tracked as an issue
     expect(mockTrackError).not.toHaveBeenCalled();
@@ -135,7 +135,7 @@ describe("IngestionService.ingest", () => {
   it("tracks an issue (fire-and-forget) when an accepted entry has level error or fatal", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     await service.ingest(SOURCE_ID, {
       logs: [
@@ -153,7 +153,7 @@ describe("IngestionService.ingest", () => {
   it("runs at most one trackError at a time for a batch of several error entries", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -188,7 +188,7 @@ describe("IngestionService.ingest", () => {
   it("returns before the error-tracking chain finishes", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     let releaseChain!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -216,7 +216,7 @@ describe("IngestionService.ingest", () => {
   it("keeps calling trackError after one rejects", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     mockTrackError.mockImplementation(async (_teamId: string, _level: string, _svc: string, msg: string) => {
       if (msg === "bad") throw new Error("issue write failed");
@@ -237,7 +237,7 @@ describe("IngestionService.ingest", () => {
   it("does not let a rejected trackError promise reject the ingest call", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
     mockTrackError.mockRejectedValue(new Error("issue write failed"));
 
     await expect(
@@ -248,7 +248,7 @@ describe("IngestionService.ingest", () => {
   it("preserves an explicit batchId when provided", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     const result = await service.ingest(SOURCE_ID, {
       logs: [{ message: "hi" }],
@@ -266,14 +266,14 @@ describe("IngestionService.ingest", () => {
     );
 
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
-    expect(mockCacheInvalidate).not.toHaveBeenCalled();
+    expect(mockCacheDelete).not.toHaveBeenCalled();
     expect(mockIngestBatchInc).not.toHaveBeenCalled();
   });
 
   it("collects a per-item error and continues when a raw string log entry fails to parse, without dropping valid entries", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
 
     const result = await service.ingest(SOURCE_ID, {
       logs: ["{ not valid json", { message: "still ok" }],
@@ -300,7 +300,7 @@ describe("IngestionService.ingest", () => {
     expect(result.accepted).toBe(0);
     expect(result.rejected).toBe(1);
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
-    expect(mockCacheInvalidate).not.toHaveBeenCalled();
+    expect(mockCacheDelete).not.toHaveBeenCalled();
     expect(mockIngestBatchInc).toHaveBeenCalledWith({ status: "partial" });
     expect(mockIngestLogsInc).toHaveBeenCalledWith(0);
   });
@@ -318,13 +318,13 @@ describe("IngestionService.ingest", () => {
     await expect(service.ingest(SOURCE_ID, { logs: [JSON.stringify(expanded)] })).rejects.toThrow(
       IngestBatchTooLargeError,
     );
-    await expect(
-      service.ingest(SOURCE_ID, { logs: [JSON.stringify(expanded)] }),
-    ).rejects.toThrow(String(MAX_INGEST_BATCH));
+    await expect(service.ingest(SOURCE_ID, { logs: [JSON.stringify(expanded)] })).rejects.toThrow(
+      String(MAX_INGEST_BATCH),
+    );
 
     await flushChain();
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
-    expect(mockCacheInvalidate).not.toHaveBeenCalled();
+    expect(mockCacheDelete).not.toHaveBeenCalled();
     expect(mockTrackError).not.toHaveBeenCalled();
     expect(mockIngestBatchInc).not.toHaveBeenCalled();
     expect(mockIngestLogsInc).not.toHaveBeenCalled();
@@ -333,7 +333,7 @@ describe("IngestionService.ingest", () => {
   it("accepts a request that parses into exactly MAX_INGEST_BATCH entries", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheInvalidate.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
     const expanded = Array.from({ length: MAX_INGEST_BATCH }, (_, i) => ({ message: `line ${i}` }));
 
     const result = await service.ingest(SOURCE_ID, { logs: [JSON.stringify(expanded)] });

@@ -208,6 +208,10 @@ import { clickhouse } from "../../src/repositories/clickhouse.js";
 import { prisma } from "../../src/repositories/prisma.js";
 import { redis } from "../../src/repositories/redis.js";
 import { QueryService } from "../../src/services/query/query-service.js";
+// Test seams of the /health dependency-check cache (router.ts): the cache must
+// not carry a result across tests, and the TTL test swaps the clock instead of
+// waiting the 5 s of real time.
+import { getHealthChecks, resetHealthCache, setHealthClock } from "../../src/api/rest/router.js";
 
 let app: supertest.Agent;
 let server: Server;
@@ -353,6 +357,26 @@ function makeClickhouseResult<T>(rows: T[]) {
   };
 }
 
+// The suite-wide `app` shares its global limiter's one 200-per-minute bucket
+// across the whole file and the suite already runs close to that budget. A
+// describe that adds its own burst of requests (the /health cache rounds, the
+// paging-limit probes) builds its own app instead: one createApp() call is one
+// limiter instance is one bucket. Same pattern as appWithTrust below; the
+// caller closes the server in its afterAll.
+async function listenOwnApp(): Promise<{ agent: supertest.Agent; server: Server }> {
+  const { createApp } = await import("../../src/app.js");
+  const server = await new Promise<Server>((resolve, reject) => {
+    const s = createApp().listen(0);
+    s.once("listening", () => resolve(s));
+    s.once("error", reject);
+  });
+  return { agent: supertest(server), server };
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
 beforeAll(async () => {
   const { createApp } = await import("../../src/app.js");
   // Bind ONE real listening server for the whole suite instead of handing
@@ -401,6 +425,9 @@ beforeEach(() => {
   // vi.mock factories above only establish the shape for module-load safety).
   vi.resetAllMocks();
 
+  // The /health cache is module state; drop it (and any swapped clock) so a
+  // test's dependency-check result never leaks into the next test.
+  resetHealthCache();
   mockedConfig.multiTenant = false;
   mockedConfig.registrationMode = "approval";
   mockedConfig.adminEmail = "admin@test.com";
@@ -520,6 +547,102 @@ describe("API Routes", () => {
       const res = await app.get("/api/v1/health").set("Authorization", "Bearer wrong-token-value");
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ status: "ok" });
+    });
+
+    describe("dependency checks cached for 5 s", () => {
+      let own: supertest.Agent;
+      let ownServer: Server;
+
+      beforeAll(async () => {
+        ({ agent: own, server: ownServer } = await listenOwnApp());
+      });
+
+      afterAll(async () => {
+        await closeServer(ownServer);
+      });
+
+      it("runs the three dependency pings once for two requests inside the TTL", async () => {
+        const first = await own.get("/api/v1/health");
+        const second = await own.get("/api/v1/health");
+
+        expect(first.status).toBe(200);
+        expect(second.status).toBe(200);
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+        expect(mockedClickhouse.ping).toHaveBeenCalledTimes(1);
+        expect(mockedRedis.ping).toHaveBeenCalledTimes(1);
+      });
+
+      it("runs the pings again after the TTL has passed", async () => {
+        await own.get("/api/v1/health");
+        const checkedAt = Date.now();
+        setHealthClock(() => checkedAt + 5000);
+        const res = await own.get("/api/v1/health");
+
+        expect(res.status).toBe(200);
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(2);
+        expect(mockedClickhouse.ping).toHaveBeenCalledTimes(2);
+        expect(mockedRedis.ping).toHaveBeenCalledTimes(2);
+      });
+
+      it("shares one check run between concurrent requests", async () => {
+        let releasePing!: () => void;
+        const gated = new Promise<{ success: boolean }>((resolve) => {
+          releasePing = () => resolve({ success: true });
+        });
+        mockedClickhouse.ping.mockImplementation(() => gated);
+
+        // Call the route's own entry point (getHealthChecks, exported as a
+        // test seam) twice back to back, synchronously, while the run is
+        // gated on the clickhouse ping: the overlap is provable, no HTTP
+        // round trip can let the first run finish and fill the cache in
+        // between. A caller that started its own round would ping postgres
+        // again right here, synchronously, while the gate is still closed.
+        const first = getHealthChecks();
+        const second = getHealthChecks();
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+
+        releasePing();
+        const [a, b] = await Promise.all([first, second]);
+
+        expect(a).toEqual({ postgres: "ok", clickhouse: "ok", redis: "ok" });
+        expect(b).toBe(a);
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+        expect(mockedClickhouse.ping).toHaveBeenCalledTimes(1);
+        expect(mockedRedis.ping).toHaveBeenCalledTimes(1);
+      });
+
+      it("caches a degraded dependency as 503 for at most the TTL, then re-checks", async () => {
+        // One rejection: the check run marks postgres down; every later run
+        // of the same mocks succeeds, so a fresh run would answer 200.
+        mockedPrisma.$queryRaw.mockRejectedValueOnce(new Error("postgres unavailable"));
+
+        const degraded = await own.get("/api/v1/health");
+        expect(degraded.status).toBe(503);
+        expect(degraded.body).toEqual({ status: "degraded" });
+
+        // Still inside the TTL: the status code follows the cached result.
+        const cached = await own.get("/api/v1/health");
+        expect(cached.status).toBe(503);
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+
+        // Past the TTL the route runs the pings again and recovers.
+        const checkedAt = Date.now();
+        setHealthClock(() => checkedAt + 5000);
+        const recovered = await own.get("/api/v1/health");
+        expect(recovered.status).toBe(200);
+        expect(recovered.body).toEqual({ status: "ok" });
+        expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(2);
+      });
+
+      it("gives the METRICS_TOKEN caller the checks of the same cached run", async () => {
+        mockedConfig.metricsToken = METRICS_TEST_TOKEN;
+        const res = await own.get("/api/v1/health").set("Authorization", `Bearer ${METRICS_TEST_TOKEN}`);
+        expect(res.body.checks).toEqual({ postgres: "ok", clickhouse: "ok", redis: "ok" });
+
+        const second = await own.get("/api/v1/health").set("Authorization", `Bearer ${METRICS_TEST_TOKEN}`);
+        expect(second.body.checks).toEqual({ postgres: "ok", clickhouse: "ok", redis: "ok" });
+        expect(mockedClickhouse.ping).toHaveBeenCalledTimes(1);
+      });
     });
   });
 
@@ -1362,6 +1485,108 @@ describe("API Routes", () => {
           query_params: expect.objectContaining({ limit: 5, offset: 10 }),
         }),
       );
+    });
+
+    describe("result window: offset + limit past 10000 answers 400", () => {
+      let own: supertest.Agent;
+      let ownServer: Server;
+
+      beforeAll(async () => {
+        ({ agent: own, server: ownServer } = await listenOwnApp());
+      });
+
+      afterAll(async () => {
+        await closeServer(ownServer);
+      });
+
+      function allowSearch() {
+        mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+        mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+          id: "member-1",
+          teamId: "t1",
+          userId: "user-1",
+          role: "MEMBER",
+          joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+        });
+      }
+      function mockEmptySearchResult() {
+        mockedClickhouse.query
+          .mockResolvedValueOnce(makeClickhouseResult([{ total: "0" }]))
+          .mockResolvedValueOnce(makeClickhouseResult([]));
+      }
+      const WINDOW_ERROR = {
+        error: "offset exceeds the result window of 10000 rows; narrow the time range or the query",
+      };
+
+      it("POST /logs/search rejects offset + limit one row past the window", async () => {
+        allowSearch();
+        const res = await own
+          .post("/api/v1/logs/search")
+          .set("Authorization", "Bearer sess_admin")
+          .send({ teamId: "t1", limit: 500, offset: 9501 });
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual(WINDOW_ERROR);
+        // Refused before any ClickHouse query ran.
+        expect(mockedClickhouse.query).not.toHaveBeenCalled();
+      });
+
+      it("POST /logs/search accepts offset + limit exactly at the window", async () => {
+        allowSearch();
+        mockEmptySearchResult();
+        const res = await own
+          .post("/api/v1/logs/search")
+          .set("Authorization", "Bearer sess_admin")
+          .send({ teamId: "t1", limit: 500, offset: 9500 });
+        expect(res.status).toBe(200);
+        expect(mockedClickhouse.query).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({
+            query_params: expect.objectContaining({ limit: 500, offset: 9500 }),
+          }),
+        );
+      });
+
+      it("POST /logs/search rejects a crafted pageToken that decodes past the window", async () => {
+        allowSearch();
+        const pageToken = Buffer.from(JSON.stringify({ offset: 9996 }), "utf8").toString("base64url");
+        const res = await own
+          .post("/api/v1/logs/search")
+          .set("Authorization", "Bearer sess_admin")
+          .send({ teamId: "t1", limit: 5, pageToken });
+        // The pageToken wins over the absent offset, and its decoded offset
+        // plus the page size crosses the window: 400, not a query at 9996.
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual(WINDOW_ERROR);
+        expect(mockedClickhouse.query).not.toHaveBeenCalled();
+      });
+
+      it("GET /logs rejects offset + limit past the window, and passes the page ending at it", async () => {
+        allowSearch();
+        const res = await own
+          .get("/api/v1/logs")
+          .query({ teamId: "t1", limit: "500", offset: "9600" })
+          .set("Authorization", "Bearer sess_admin");
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual(WINDOW_ERROR);
+
+        allowSearch();
+        mockEmptySearchResult();
+        const ok = await own
+          .get("/api/v1/logs")
+          .query({ teamId: "t1", limit: "500", offset: "9500" })
+          .set("Authorization", "Bearer sess_admin");
+        expect(ok.status).toBe(200);
+      });
+
+      it("the facets route keeps answering 200 (its capped limit cannot cross the window)", async () => {
+        allowSearch();
+        mockedClickhouse.query.mockResolvedValue(makeClickhouseResult([{ value: "api", count: "1" }]));
+        const res = await own
+          .post("/api/v1/logs/facets")
+          .set("Authorization", "Bearer sess_admin")
+          .send({ teamId: "t1" });
+        expect(res.status).toBe(200);
+      });
     });
 
     it("returns the next page when offset advances", async () => {

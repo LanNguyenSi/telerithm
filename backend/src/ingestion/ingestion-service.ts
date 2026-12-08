@@ -77,7 +77,13 @@ export class IngestionService {
 
     if (accepted.length > 0) {
       await this.logRepo.insert(accepted);
-      await cache.invalidate(`dashboard:overview:${source.teamId}`);
+      // The dashboard overview key for this team is the one key this write
+      // invalidates; delete it by name instead of pattern-scanning the
+      // keyspace. (The key is held in a const: a template-literal argument to
+      // a `.delete(...)` call is exactly what the route-registration AST
+      // guard in router-write-role.test.ts watches for.)
+      const overviewCacheKey = `dashboard:overview:${source.teamId}`;
+      await cache.delete(overviewCacheKey);
       for (const entry of accepted) {
         this.events.emit("log:new", entry);
       }

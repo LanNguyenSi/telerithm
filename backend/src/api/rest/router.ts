@@ -53,7 +53,12 @@ import {
   updateSubscriptionSchema,
   updateUserRoleSchema,
 } from "../../validation/schemas.js";
-import { SEARCH_QUERY_MAX_TOKENS, searchQueryTokens } from "../../constants/search.js";
+import {
+  SEARCH_QUERY_MAX_TOKENS,
+  SEARCH_RESULT_WINDOW,
+  resolveSearchOffset,
+  searchQueryTokens,
+} from "../../constants/search.js";
 import { prisma } from "../../repositories/prisma.js";
 import { clickhouse } from "../../repositories/clickhouse.js";
 import { redis } from "../../repositories/redis.js";
@@ -303,11 +308,24 @@ function enforceSearchLimits(input: {
   startTime?: string;
   endTime?: string;
   limit?: number;
+  offset?: number;
+  pageToken?: string;
   query?: string;
   queryType?: string;
 }): string | null {
   if (typeof input.limit === "number" && input.limit > config.maxPageSize) {
     return `limit exceeds maximum of ${config.maxPageSize}`;
+  }
+  // The result window: a page reads and discards `offset` filtered rows in
+  // ClickHouse before returning its own rows, so paging deep costs more per
+  // request than paging shallow. Cap offset + limit at SEARCH_RESULT_WINDOW.
+  // The offset is the one the repository will actually run the query at (a
+  // valid pageToken wins over the numeric offset), so a crafted pageToken
+  // cannot skip the cap. The schema bounds `offset` and `limit` separately;
+  // only their sum can cross this line. The repository offers no
+  // nextPageToken past the window, so the paged UI never reaches the 400.
+  if (resolveSearchOffset(input) + (input.limit ?? 0) > SEARCH_RESULT_WINDOW) {
+    return `offset exceeds the result window of ${SEARCH_RESULT_WINDOW} rows; narrow the time range or the query`;
   }
   // The schema bounds the query's length, but every distinct token becomes its
   // own ILIKE group in the generated SQL, so a query at the length cap can
@@ -466,30 +484,12 @@ export function hasValidMetricsToken(authorization: string | undefined): boolean
 apiRouter.get(
   "/health",
   asyncHandler(async (req, res) => {
-    const checks: Record<string, "ok" | "error"> = {
-      postgres: "error",
-      clickhouse: "error",
-      redis: "error",
-    };
-
-    try {
-      await prisma.$queryRaw`SELECT 1`;
-      checks.postgres = "ok";
-    } catch {
-      /* keep error */
-    }
-    try {
-      const ch = await clickhouse.ping();
-      if (ch.success) checks.clickhouse = "ok";
-    } catch {
-      /* keep error */
-    }
-    try {
-      await redis.ping();
-      checks.redis = "ok";
-    } catch {
-      /* keep error */
-    }
+    // The three dependency pings run at most once per HEALTH_CACHE_TTL_MS per
+    // backend process (getHealthChecks below), shared by concurrent callers:
+    // an unauthenticated poller no longer fans out to Postgres, ClickHouse
+    // and Redis on every request. The status code and body shape are
+    // unchanged; the answer may be up to the TTL old.
+    const checks = await getHealthChecks();
 
     const healthy = Object.values(checks).every((v) => v === "ok");
     // The compose healthchecks, the relay deploy check and
@@ -507,6 +507,98 @@ apiRouter.get(
     res.status(healthy ? 200 : 503).json(body);
   }),
 );
+
+// --- /health dependency-check cache ---
+
+// How long one dependency-check result is reused across requests, per backend
+// process, in process memory. Not in Redis: Redis health must not depend on
+// Redis. 5 s stays below every consumer's own polling interval (the compose
+// healthchecks poll every 10 s in docker-compose.yml and 30 s in
+// docker-compose.prod.yml, the relay deploy check and
+// scripts/clickhouse-config-guard.sh poll and read only the status code), so
+// each probe still sees a fresh run, while a fast poller cannot fan the three
+// pings out per request. A dependency that goes down or comes back shows up
+// in the answer one TTL later at most; the degraded answer stays cached as
+// long as a healthy one, so the status code follows the cached result.
+export const HEALTH_CACHE_TTL_MS = 5000;
+
+type HealthChecks = Record<"postgres" | "clickhouse" | "redis", "ok" | "error">;
+
+let healthCache: { checks: HealthChecks; expiresAtMs: number } | null = null;
+// One in-flight round of pings shared by every request that arrives while it
+// runs, so concurrent requests produce one run, not one each.
+let healthInFlight: Promise<HealthChecks> | null = null;
+// The time source, swappable only for tests (resetHealthCache) so a test can
+// move past the TTL without waiting 5 s of real time.
+let healthNow: () => number = Date.now;
+
+async function runHealthChecks(): Promise<HealthChecks> {
+  const checks: HealthChecks = {
+    postgres: "error",
+    clickhouse: "error",
+    redis: "error",
+  };
+
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    checks.postgres = "ok";
+  } catch {
+    /* keep error */
+  }
+  try {
+    const ch = await clickhouse.ping();
+    if (ch.success) checks.clickhouse = "ok";
+  } catch {
+    /* keep error */
+  }
+  try {
+    await redis.ping();
+    checks.redis = "ok";
+  } catch {
+    /* keep error */
+  }
+  return checks;
+}
+
+// The check result to answer with: the cached one while it is fresh, the
+// shared in-flight run while a round is running, otherwise a new round.
+// Exported as a test seam (the concurrency test calls it back to back with a
+// gated ping); never bound to a route.
+export async function getHealthChecks(): Promise<HealthChecks> {
+  if (healthCache && healthNow() < healthCache.expiresAtMs) {
+    return healthCache.checks;
+  }
+  if (!healthInFlight) {
+    healthInFlight = runHealthChecks().then((checks) => {
+      healthCache = { checks, expiresAtMs: healthNow() + HEALTH_CACHE_TTL_MS };
+      return checks;
+    });
+    // Release the shared promise only after the cache holds its result, so
+    // the next caller takes the cache and never a resolved-but-stale promise.
+    // The catch keeps this release-only chain from surfacing a rejection the
+    // callers on the shared promise already handle (runHealthChecks cannot
+    // reject today; the guard is cheap insurance).
+    void healthInFlight
+      .catch(() => {})
+      .finally(() => {
+        healthInFlight = null;
+      });
+  }
+  return healthInFlight;
+}
+
+// Test seam: drops the cached result and the in-flight run and restores the
+// real clock. The cache must not carry a result across tests.
+export function resetHealthCache(): void {
+  healthCache = null;
+  healthInFlight = null;
+  healthNow = Date.now;
+}
+
+// Test seam: replaces the time source used for the cache TTL.
+export function setHealthClock(now: () => number): void {
+  healthNow = now;
+}
 
 apiRouter.post(
   "/auth/register",

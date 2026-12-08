@@ -21,7 +21,11 @@ vi.mock("../../src/repositories/clickhouse.js", () => ({
 }));
 
 import { LogRepository } from "../../src/repositories/log-repository.js";
-import { SEARCH_QUERY_MAX_TOKENS } from "../../src/constants/search.js";
+import {
+  SEARCH_QUERY_MAX_TOKENS,
+  SEARCH_RESULT_WINDOW,
+  resolveSearchOffset,
+} from "../../src/constants/search.js";
 
 describe("LogRepository search query building", () => {
   beforeEach(() => {
@@ -358,6 +362,105 @@ describe("LogRepository: search token cap (defensive, non-route callers)", () =>
     expect(tokenGroupIndices(params)).toEqual([0]);
     expect(sql.match(/message ILIKE/g)).toHaveLength(1);
     expect(Object.values(params).filter((v) => v === "%alpha%")).toHaveLength(1);
+  });
+});
+
+describe("LogRepository — result window: nextPageToken stops at SEARCH_RESULT_WINDOW", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function makeCountResult(total: number) {
+    return { json: vi.fn().mockResolvedValue([{ total: String(total) }]) };
+  }
+  function makeDataResult(rows: unknown[] = []) {
+    return { json: vi.fn().mockResolvedValue(rows) };
+  }
+
+  it("still offers a next page for a page that ends one row short of the window", async () => {
+    queryMock
+      .mockResolvedValueOnce(makeCountResult(SEARCH_RESULT_WINDOW + 5000))
+      .mockResolvedValueOnce(makeDataResult());
+
+    const repo = new LogRepository();
+    const result = await repo.search({
+      teamId: "t1",
+      queryType: "sql",
+      limit: 50,
+      offset: SEARCH_RESULT_WINDOW - 100,
+    });
+
+    expect(result.nextPageToken).toBeTruthy();
+    expect(JSON.parse(Buffer.from(result.nextPageToken!, "base64url").toString("utf8"))).toEqual({
+      offset: SEARCH_RESULT_WINDOW - 50,
+    });
+  });
+
+  it("offers no next page for the page that ends exactly at the window", async () => {
+    queryMock
+      .mockResolvedValueOnce(makeCountResult(SEARCH_RESULT_WINDOW + 5000))
+      .mockResolvedValueOnce(makeDataResult());
+
+    const repo = new LogRepository();
+    const result = await repo.search({
+      teamId: "t1",
+      queryType: "sql",
+      limit: 50,
+      offset: SEARCH_RESULT_WINDOW - 50,
+    });
+
+    // offset + limit == the window: the rows are still returned, the paging
+    // just stops here.
+    expect(result.total).toBe(SEARCH_RESULT_WINDOW + 5000);
+    expect(result.nextPageToken).toBeUndefined();
+  });
+
+  it("offers no next page for a page taken past the window (non-route caller)", async () => {
+    queryMock
+      .mockResolvedValueOnce(makeCountResult(2 * SEARCH_RESULT_WINDOW))
+      .mockResolvedValueOnce(makeDataResult());
+
+    const repo = new LogRepository();
+    const result = await repo.search({
+      teamId: "t1",
+      queryType: "sql",
+      limit: 100,
+      offset: SEARCH_RESULT_WINDOW,
+    });
+
+    expect(result.nextPageToken).toBeUndefined();
+  });
+});
+
+describe("resolveSearchOffset — one home for the effective offset", () => {
+  it("a valid pageToken wins over the numeric offset", () => {
+    const pageToken = Buffer.from(JSON.stringify({ offset: 4200 }), "utf8").toString("base64url");
+    expect(resolveSearchOffset({ offset: 10, pageToken })).toBe(4200);
+  });
+
+  it("falls back to the numeric offset when the token does not decode", () => {
+    expect(resolveSearchOffset({ offset: 7, pageToken: "not-base64url-json!!" })).toBe(7);
+    expect(resolveSearchOffset({ offset: 7, pageToken: "" })).toBe(7);
+  });
+
+  it("falls back to the numeric offset when the token holds a bad offset", () => {
+    const negative = Buffer.from(JSON.stringify({ offset: -5 }), "utf8").toString("base64url");
+    const text = Buffer.from(JSON.stringify({ offset: "9" }), "utf8").toString("base64url");
+    const empty = Buffer.from(JSON.stringify({}), "utf8").toString("base64url");
+    expect(resolveSearchOffset({ offset: 7, pageToken: negative })).toBe(7);
+    expect(resolveSearchOffset({ offset: 7, pageToken: text })).toBe(7);
+    expect(resolveSearchOffset({ offset: 7, pageToken: empty })).toBe(7);
+  });
+
+  it("falls back when the token decodes to exactly -1 (the >= 0 boundary)", () => {
+    const minusOne = Buffer.from(JSON.stringify({ offset: -1 }), "utf8").toString("base64url");
+    expect(resolveSearchOffset({ offset: 7, pageToken: minusOne })).toBe(7);
+    expect(resolveSearchOffset({ pageToken: minusOne })).toBe(0);
+  });
+
+  it("uses offset ?? 0 with no token", () => {
+    expect(resolveSearchOffset({ offset: 25 })).toBe(25);
+    expect(resolveSearchOffset({})).toBe(0);
   });
 });
 

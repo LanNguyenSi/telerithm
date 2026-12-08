@@ -14,7 +14,12 @@ import type {
 } from "../types/domain.js";
 import { createChildLogger } from "../logger.js";
 import { patternSignatureSqlExpression } from "../services/query/pattern-normalizer.js";
-import { SEARCH_QUERY_MAX_TOKENS, searchQueryTokens } from "../constants/search.js";
+import {
+  SEARCH_QUERY_MAX_TOKENS,
+  SEARCH_RESULT_WINDOW,
+  resolveSearchOffset,
+  searchQueryTokens,
+} from "../constants/search.js";
 
 const log = createChildLogger("log-repository");
 const SEARCHABLE_COLUMNS = new Set(["level", "service", "host", "message"]);
@@ -131,6 +136,10 @@ export class LogRepository {
 
     const executedQuery = `SELECT * FROM logs WHERE ${where} ORDER BY ${sortBy} ${sortDirection}, source_id ${sortDirection} LIMIT ${limit} OFFSET ${offset}`;
 
+    // The window also ends paging: no next page is offered past it, so the
+    // paged UI never requests an offset the route answers 400 for.
+    const windowEnd = Math.min(total, SEARCH_RESULT_WINDOW);
+
     return {
       logs,
       total,
@@ -139,7 +148,7 @@ export class LogRepository {
       query: executedQuery,
       executionTimeMs: Math.round((performance.now() - startedAt) * 100) / 100,
       cached: false,
-      nextPageToken: offset + limit < total ? this.encodePageToken(offset + limit) : undefined,
+      nextPageToken: offset + limit < windowEnd ? this.encodePageToken(offset + limit) : undefined,
     };
   }
 
@@ -546,20 +555,7 @@ export class LogRepository {
   }
 
   private resolveOffset(query: LogQuery): number {
-    if (!query.pageToken) {
-      return query.offset ?? 0;
-    }
-    try {
-      const parsed = JSON.parse(Buffer.from(query.pageToken, "base64url").toString("utf8")) as {
-        offset?: number;
-      };
-      if (typeof parsed.offset === "number" && parsed.offset >= 0) {
-        return parsed.offset;
-      }
-    } catch {
-      /* ignore invalid token and fallback */
-    }
-    return query.offset ?? 0;
+    return resolveSearchOffset(query);
   }
 
   private encodePageToken(offset: number): string {
