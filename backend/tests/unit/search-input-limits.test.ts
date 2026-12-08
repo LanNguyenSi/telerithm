@@ -6,6 +6,7 @@ import {
   SEARCH_LIMIT_CEILING,
   SEARCH_QUERY_MAX_LENGTH,
   SEARCH_QUERY_MAX_TOKENS,
+  SEARCH_RESULT_WINDOW,
   searchQueryTokens,
 } from "../../src/constants/search.js";
 import {
@@ -39,6 +40,7 @@ describe("search limit constants", () => {
     expect(SEARCH_FILTER_FIELD_MAX_LENGTH).toBe(200);
     expect(SEARCH_FILTER_VALUE_MAX_LENGTH).toBe(2000);
     expect(SEARCH_QUERY_MAX_TOKENS).toBe(64);
+    expect(SEARCH_RESULT_WINDOW).toBe(10000);
   });
 });
 
