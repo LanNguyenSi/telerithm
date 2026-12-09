@@ -38,12 +38,13 @@ Create log sources in Telerithm for Docker containers:
 #    httpOnly cookie (telerithm_token), not in Local Storage; the login API is
 #    the scriptable route.
 #    POST /api/v1/auth/login returns {"token": "...", "user": {...}}:
-#    read -rs asks for the password without echoing it, jq -j builds the body with
+#    stty -echo plus read -r asks for the password without echoing it (works in
+#    bash and zsh), jq -j builds the body with
 #    no trailing newline (the same bytes the -d form sent) so no password literal
 #    sits in the shell history, and --data-binary @- hands that body to curl on
 #    stdin, so the password never becomes part of curl's argv, which any local
 #    process could read through ps or /proc/<pid>/cmdline.
-read -rs -p 'Telerithm password: ' PW; echo
+printf 'Telerithm password: '; stty -echo; IFS= read -r PW; stty echo; echo
 export TELERITHM_AUTH_TOKEN="$(jq -jnc --arg email 'you@example.com' --arg pw "$PW" \
   '{email: $email, password: $pw}' \
   | curl -s -X POST http://localhost:4000/api/v1/auth/login \
@@ -208,13 +209,12 @@ install -m 600 -o root -g root /dev/null /etc/telerithm-collector.env
 #    line below reads the same file with `.` (sh sourcing), which is why the
 #    value with spaces is double quoted (an unquoted one would be split by the
 #    shell and read as a command name). Keep every character the collector
-#    accepts in a key (see the note under "Configuration Options") and no `%`
-#    anywhere: a bare % in a cron line is a newline.
+#    accepts in a key (see the note under "Configuration Options"). The
+#    container list is not in this file on purpose, see below.
 cat > /etc/telerithm-collector.env <<'EOF'
 TELERITHM_API=http://localhost:4000/api/v1
 TELERITHM_SOURCE_ID=src_abc123
 TELERITHM_API_KEY=lf_xyz789...
-TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1"
 EOF
 ```
 
@@ -222,6 +222,13 @@ The collector itself needs no change for this: it reads the key from its own
 environment only (`TELERITHM_API_KEY`, refused when unset or outside the
 allowed characters) and passes it to curl through a curl config on a file
 descriptor, never through its own argv.
+
+The file holds only the key, API and source settings that both setups share. It
+does not hold `TELERITHM_CONTAINERS`: the cron line below sets the container
+list itself, and the systemd unit takes it from `%i`. Do not add it here:
+systemd lets values from `EnvironmentFile=` override `Environment=` (see
+systemd.exec(5)), so a container list in this file would replace the `%i` of
+every unit instance, and each instance would follow the same containers.
 
 ### Automated Collection (Cron)
 
@@ -241,7 +248,11 @@ cat > /etc/cron.d/telerithm-collector <<'EOF'
 # sourced variable is a shell variable of that shell only, the collector finds
 # TELERITHM_API_KEY unset and refuses. The key is in neither the cron.d file
 # (which is world-readable) nor the argv of cron, of the shell, or of curl.
-* * * * * root set -a; . /etc/telerithm-collector.env; set +a; exec flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
+# The container list is not a secret and is set on the line itself, double
+# quoted because it holds spaces. Keep a bare % out of this line: cron reads it
+# as a newline. A failure while sourcing the env file (file missing, bad line)
+# is reported to cron mail, not to the collector log.
+* * * * * root set -a; . /etc/telerithm-collector.env; set +a; export TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1"; exec flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
 EOF
 
 # Restart cron
@@ -267,6 +278,7 @@ cat > /etc/logrotate.d/telerithm-collector <<'EOF'
     maxsize 10M
     rotate 4
     compress
+    delaycompress
     missingok
     notifempty
 }
@@ -276,7 +288,8 @@ EOF
 logrotate itself runs from `/etc/cron.daily/logrotate` or its systemd timer, so
 the size is checked daily: `maxsize 10M` rotates the active file as soon as a
 check finds it past 10 MB, and `weekly ... rotate 4` keeps at most four rotated
-copies (compressed), which bounds the whole log to a little over 10 MB plus
+copies (compressed, the newest rotated copy one cycle later because of
+`delaycompress`), which bounds the whole log to a little over 10 MB plus
 those. `missingok` and `notifempty` keep the run quiet on a host where the
 collector never wrote a line. The systemd setup needs no snippet: there the
 collector logs to the journal (`journalctl -u telerithm-collector@...`), not to
@@ -344,17 +357,18 @@ journalctl -u telerithm-collector@telerithm-backend-1 -f
 The key comes from `EnvironmentFile=`, not from an `Environment=` line, and the
 two differ in more than tidiness: unit files under `/etc/systemd/system` are
 world-readable, `Environment=` values are copied into the unit's properties, so
-`systemctl show -p Environment <unit>` and `systemctl cat` print them to anyone
+`systemctl show -p Environment` and `systemctl cat` print them to anyone
 allowed to talk to systemd (any user by default), while an
 `EnvironmentFile=` path is shown and its contents are not. With the unit above,
 `systemctl show -p Environment telerithm-collector@telerithm-backend-1` lists
-only `TELERITHM_CONTAINERS` and `TELERITHM_FOLLOW`. `EnvironmentFile=` reads the
-same plain `KEY=value` lines as the cron section wrote (no `export`, no shell
-syntax, quotes allowed), which is why one file serves both setups. One
-difference to keep in mind: this setup runs one unit per container and takes the
-name from `%i`, so drop the `TELERITHM_CONTAINERS` line from the env file when
-you use the units, instead of leaving a container list in it that the units do
-not use.
+only `TELERITHM_CONTAINERS` and `TELERITHM_FOLLOW`; the key is not in that
+output. `EnvironmentFile=` reads the same plain `KEY=value` lines as the cron
+section wrote (no `export`, no shell syntax, quotes allowed), so one file serves
+both setups. The rule that keeps them compatible: the env file holds only the
+key, API and source settings, and the container list comes from the cron line or
+from `%i`. Values in `EnvironmentFile=` override `Environment=`, so the
+container list must not go into the env file, or it would replace
+`Environment="TELERITHM_CONTAINERS=%i"` in every instance.
 
 Keep the default `KillMode=control-group` (do not set `KillMode=process`). On a
 failed send the follow run exits from inside a `while` loop that reads

@@ -45,15 +45,16 @@ That builds the stack and starts everything on Docker:
 
 The local stack is for your own machine only: every port it publishes (the backend and frontend above, plus Postgres, ClickHouse and Redis with default or no credentials) is bound to the loopback interface, so nothing is reachable from the rest of your network; to reach the stack from another machine, use an SSH tunnel (`ssh -L 3000:localhost:3000 -L 4000:localhost:4000 <host>`).
 
-The stack starts empty (no demo data), and sources are created through the API. The steps below use `jq` and bash. No step puts a token, a key or a password in curl's arguments: any local process reads a command line through `ps` or `/proc/<pid>/cmdline`, so the secrets reach curl through a curl config on a file descriptor (`--config <(printf ...)`, which is how `scripts/collect-docker-logs.sh` and `scripts/setup-sources.sh` send them too; `printf` is a shell builtin, so the value never enters any process's argv) or on stdin (`--data-binary @-`), and the password is typed through `read -rs`, which neither echoes it nor writes it to the shell history. See [scripts/README.md](scripts/README.md#configuration-options) for the same rule in the scripts.
+The stack starts empty (no demo data), and sources are created through the API. The steps below use `jq` and bash. No step puts a token, a key or a password in curl's arguments: any local process reads a command line through `ps` or `/proc/<pid>/cmdline`, so the secrets reach curl through a curl config on a file descriptor (`--config <(printf ...)`, which is how `scripts/collect-docker-logs.sh` and `scripts/setup-sources.sh` send them too; `printf` is a shell builtin, so the value never enters any process's argv) or on stdin (`--data-binary @-`), and the password is typed with `stty -echo` and `read -r`, which neither echoes it nor writes it to the shell history. See [scripts/README.md](scripts/README.md#configuration-options) for the same rule in the scripts.
 
 1. Create an account and keep its session token. The local stack allows open signup, and the address `admin@telerithm.local` becomes the instance admin (signing up at http://localhost:3000/register and then calling `POST /api/v1/auth/login` also works):
 
    ```bash
-   # read -rs asks for the password without echoing it, jq -j builds the body
+   # stty -echo plus read -r asks for the password without echoing it (bash and
+   # zsh), jq -j builds the body
    # with no trailing newline (the same bytes the -d form sent), and
    # --data-binary @- hands that body to curl on stdin.
-   read -rs -p 'Password (at least 6 characters): ' PW; echo
+   printf 'Password (at least 6 characters): '; stty -echo; IFS= read -r PW; stty echo; echo
    TOKEN=$(jq -jnc --arg email 'admin@telerithm.local' --arg pw "$PW" --arg name 'Admin' \
      '{email: $email, password: $pw, name: $name}' \
      | curl -s -X POST http://localhost:4000/api/v1/auth/register \
