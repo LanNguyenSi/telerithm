@@ -63,15 +63,6 @@
     "picomatch": ">=4.0.4",
     "postcss": "^8.5.23",
     "esbuild": "^0.28.1",
-    "eslint": {
-      "minimatch": "^11.0.8"
-    },
-    "@eslint/config-array": {
-      "minimatch": "^11.0.8"
-    },
-    "@typescript-eslint/typescript-estree": {
-      "minimatch": "^11.0.8"
-    },
     "@prisma/config": {
       "effect": "3.22.1"
     }
