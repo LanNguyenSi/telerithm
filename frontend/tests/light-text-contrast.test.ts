@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 const globalsCss = readFileSync(resolve(process.cwd(), "src/app/globals.css"), "utf8");
 const liveTailSrc = readFileSync(resolve(process.cwd(), "src/components/logs/live-tail.tsx"), "utf8");
+const searchPanelSrc = readFileSync(resolve(process.cwd(), "src/components/logs/search-panel.tsx"), "utf8");
 const sidebarSrc = readFileSync(resolve(process.cwd(), "src/components/dashboard/sidebar.tsx"), "utf8");
 
 /** The light page background: `--color-paper` in the `:root { ... }` block. */
@@ -119,5 +120,24 @@ describe("sidebar avatar chip contrast", () => {
   it("the avatar initial reaches 4.5:1 on the chip over the sidebar surface", () => {
     const chip = blendOver(AVATAR_CYAN, 0.2, SIDEBAR_BG);
     expect(contrastRatio(AVATAR_CYAN, chip)).toBeGreaterThanOrEqual(AA_BODY_TEXT);
+  });
+});
+
+// The log-detail and drawer "filter" controls and the AI status text sit on the
+// field box (bg-white/60 over the light panel). --color-signal (#0891b2) gave
+// 3.65:1 there, so the light scheme uses sky-700 and the dark scheme keeps signal.
+describe("light-scheme signal text on the field box", () => {
+  it("text-sky-700 reaches 4.5:1 on the field box (white at 60% over the light panel)", () => {
+    const field = blendOver("#ffffff", 0.6, lightPanel());
+    expect(contrastRatio(SKY_700, field)).toBeGreaterThanOrEqual(AA_BODY_TEXT);
+  });
+
+  it("text-sky-700 reaches 4.5:1 on the filter hover background (cyan-100)", () => {
+    expect(contrastRatio(SKY_700, "#cefafe")).toBeGreaterThanOrEqual(AA_BODY_TEXT);
+  });
+
+  it("the AI interpreting status uses text-sky-700 dark:text-signal", () => {
+    expect(searchPanelSrc).toContain('className="text-xs text-sky-700 dark:text-signal">AI interpreting query...');
+    expect(searchPanelSrc).not.toMatch(/text-xs text-signal/);
   });
 });

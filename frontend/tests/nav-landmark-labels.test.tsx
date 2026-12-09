@@ -35,6 +35,14 @@ describe("navigation landmark names", () => {
     expect(navs[0]).toHaveAccessibleName("Main");
   });
 
+  it("puts the mobile top bar brand text in exactly one banner landmark", () => {
+    pathname = "/";
+    render(<Sidebar user={user} />);
+    const banner = screen.getByRole("banner");
+    expect(banner).toHaveTextContent("Telerithm");
+    expect(banner.tagName).toBe("HEADER");
+  });
+
   it("labels the logs section tabs Logs sections", () => {
     pathname = "/logs";
     render(<LogsTabNav />);
