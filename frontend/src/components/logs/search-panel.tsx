@@ -235,7 +235,7 @@ export function SearchPanel({
                 <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-signal [animation-delay:150ms]" />
                 <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-signal [animation-delay:300ms]" />
               </span>
-              <span className="text-xs text-signal">AI interpreting query...</span>
+              <span className="text-xs text-sky-700 dark:text-signal">AI interpreting query...</span>
             </div>
           )}
         </div>

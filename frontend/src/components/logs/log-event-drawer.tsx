@@ -89,7 +89,7 @@ export function LogEventDrawer({
                         <button
                           type="button"
                           onClick={() => onFilter(key, text)}
-                          className="rounded-sm px-1.5 py-0.5 text-[10px] text-signal transition hover:bg-cyan-100 dark:hover:bg-cyan-900/20"
+                          className="rounded-sm px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-signal transition hover:bg-cyan-100 dark:hover:bg-cyan-900/20"
                         >
                           filter
                         </button>
