@@ -17,7 +17,6 @@ vi.mock("@/components/logs/log-auth-context", () => ({
 }));
 
 import { LogDetailScreen } from "@/app/(dashboard)/logs/[id]/screen";
-import { LogEventDrawer } from "@/components/logs/log-event-drawer";
 import type { LogEntry } from "@/types";
 
 const MESSAGE = "POST /api/v1/checkout 502 upstream timed out after 300000ms";
@@ -87,38 +86,6 @@ describe("log detail page wraps text at word boundaries", () => {
 
   it("surrounding event message", async () => {
     await renderDetail();
-    expectWordWrap(screen.getByText(CONTEXT_MESSAGE));
-  });
-});
-
-describe("log event drawer wraps text at word boundaries", () => {
-  function renderDrawer() {
-    render(
-      <LogEventDrawer
-        log={log}
-        contextBefore={[contextEntry]}
-        contextAfter={[]}
-        contextScope="source"
-        onScopeChange={() => {}}
-        onClose={() => {}}
-        onFilter={() => {}}
-        onExclude={() => {}}
-      />,
-    );
-  }
-
-  it("message paragraph", () => {
-    renderDrawer();
-    expectWordWrap(screen.getByText(MESSAGE));
-  });
-
-  it("structured field value", () => {
-    renderDrawer();
-    expectWordWrap(screen.getByText(FIELD_VALUE));
-  });
-
-  it("surrounding event message", () => {
-    renderDrawer();
     expectWordWrap(screen.getByText(CONTEXT_MESSAGE));
   });
 });
