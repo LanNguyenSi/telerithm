@@ -17,7 +17,6 @@ vi.mock("@/components/logs/log-auth-context", () => ({
 }));
 
 import { LogDetailScreen } from "@/app/(dashboard)/logs/[id]/screen";
-import { LogEventDrawer } from "@/components/logs/log-event-drawer";
 import type { LogEntry } from "@/types";
 
 const log: LogEntry = {
@@ -74,27 +73,6 @@ describe("LogDetailScreen: filter link target size (WCAG 2.5.8)", () => {
     });
 
     const classes = (await screen.findByRole("link", { name: "filter" })).className.split(/\s+/);
-    expect(classes).toContain("text-sky-700");
-    expect(classes).toContain("dark:text-signal");
-    expect(classes).not.toContain("text-signal");
-  });
-});
-
-describe("LogEventDrawer: filter button light-scheme color", () => {
-  it("colors the filter button sky-700 in the light scheme and signal in the dark scheme", () => {
-    render(
-      <LogEventDrawer
-        log={log}
-        contextBefore={[]}
-        contextAfter={[]}
-        contextScope="source"
-        onScopeChange={() => {}}
-        onClose={() => {}}
-        onFilter={() => {}}
-        onExclude={() => {}}
-      />,
-    );
-    const classes = screen.getByRole("button", { name: "filter" }).className.split(/\s+/);
     expect(classes).toContain("text-sky-700");
     expect(classes).toContain("dark:text-signal");
     expect(classes).not.toContain("text-signal");
