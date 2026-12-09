@@ -62,9 +62,12 @@ There are two role systems: the instance role (`USER` or `ADMIN`) gates `/admin/
 
 ```bash
 curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID/raw \
-  -H "X-API-Key: $API_KEY" -H "Content-Type: text/plain" \
+  --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
+  -H "Content-Type: text/plain" \
   --data-binary $'first line\nsecond line'
 ```
+
+`$SOURCE_ID` and `$API_KEY` are the source's id and ingest key in the shell environment; the key goes to curl through a config on a file descriptor (bash: `printf` is a builtin) rather than a `-H` argument, because a command line is readable by every local process through `ps` or `/proc/<pid>/cmdline` (the same rule as in [scripts/README.md](../scripts/README.md#configuration-options)).
 
 Both routes answer `401` without an `X-API-Key` header and `403` for a wrong key or a key that belongs to another source.
 

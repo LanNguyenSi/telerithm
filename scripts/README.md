@@ -38,9 +38,17 @@ Create log sources in Telerithm for Docker containers:
 #    httpOnly cookie (telerithm_token), not in Local Storage; the login API is
 #    the scriptable route.
 #    POST /api/v1/auth/login returns {"token": "...", "user": {...}}:
-export TELERITHM_AUTH_TOKEN="$(curl -s -X POST http://localhost:4000/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com","password":"..."}' | jq -r .token)"
+#    read -rs asks for the password without echoing it, jq -j builds the body with
+#    no trailing newline (the same bytes the -d form sent) so no password literal
+#    sits in the shell history, and --data-binary @- hands that body to curl on
+#    stdin, so the password never becomes part of curl's argv, which any local
+#    process could read through ps or /proc/<pid>/cmdline.
+read -rs -p 'Telerithm password: ' PW; echo
+export TELERITHM_AUTH_TOKEN="$(jq -jnc --arg email 'you@example.com' --arg pw "$PW" \
+  '{email: $email, password: $pw}' \
+  | curl -s -X POST http://localhost:4000/api/v1/auth/login \
+      -H 'Content-Type: application/json' --data-binary @- | jq -r .token)"
+unset PW
 
 # 2. Set environment variables
 export TELERITHM_TEAM_ID='team_abc123'  # Get from GET /api/v1/teams (Bearer token), or the UI
@@ -178,20 +186,62 @@ where it stopped instead of replaying the container history:
 - Overlapping runs would double-send; the cron example below guards against
   them with `flock`.
 
+### The Collector Env File
+
+Both production setups below (cron and systemd) read the collector's settings,
+including its ingest key, from one root-only file: `/etc/telerithm-collector.env`.
+Nothing else in this file puts the key anywhere a local user can read it: both
+`/etc/cron.d` files and unit files under `/etc/systemd/system` are world-readable
+by design, and a `KEY=value` assignment written on a command line is visible to
+every local process through `ps` or `/proc/<pid>/cmdline` for the whole run.
+
+```bash
+# 1. Create the file root-only. install creates it at mode 0600 before any
+#    content exists; `cat > /etc/telerithm-collector.env` would create it 0644
+#    first, and a chmod afterwards leaves a window in which any local user
+#    could read the key.
+install -m 600 -o root -g root /dev/null /etc/telerithm-collector.env
+
+# 2. Write the settings (truncating an existing 0600 file keeps its mode).
+#    Plain KEY=value lines, no `export`, no spaces around `=`: systemd's
+#    EnvironmentFile= reads that syntax and refuses shell syntax, and the cron
+#    line below reads the same file with `.` (sh sourcing), which is why the
+#    value with spaces is double quoted (an unquoted one would be split by the
+#    shell and read as a command name). Keep every character the collector
+#    accepts in a key (see the note under "Configuration Options") and no `%`
+#    anywhere: a bare % in a cron line is a newline.
+cat > /etc/telerithm-collector.env <<'EOF'
+TELERITHM_API=http://localhost:4000/api/v1
+TELERITHM_SOURCE_ID=src_abc123
+TELERITHM_API_KEY=lf_xyz789...
+TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1"
+EOF
+```
+
+The collector itself needs no change for this: it reads the key from its own
+environment only (`TELERITHM_API_KEY`, refused when unset or outside the
+allowed characters) and passes it to curl through a curl config on a file
+descriptor, never through its own argv.
+
 ### Automated Collection (Cron)
 
 For periodic log collection:
 
 ```bash
-# Create a cron job config file. The line below is an /etc/cron.d file line:
+# Create the cron job config file. The line below is an /etc/cron.d file line:
 # the "root" field is the user column, which exists only in /etc/cron.d files
 # (a user crontab opened with crontab -e has no user field and would treat
 # "root" as part of the command).
-cat > /etc/cron.d/telerithm-collector <<EOF
+cat > /etc/cron.d/telerithm-collector <<'EOF'
 # Collect Docker logs every minute. The state file (see "State and Duplicates")
 # makes each line go once even though the run repeats; flock -n skips a run
 # that would overlap the previous one (an overlapping run would double-send).
-* * * * * root TELERITHM_API="http://localhost:4000/api/v1" TELERITHM_SOURCE_ID="src_abc123" TELERITHM_API_KEY="lf_xyz..." TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1" flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
+# cron runs this command with /bin/sh. set -a makes the sourced assignments be
+# exported, so the collector sees them in its own environment: without it a
+# sourced variable is a shell variable of that shell only, the collector finds
+# TELERITHM_API_KEY unset and refuses. The key is in neither the cron.d file
+# (which is world-readable) nor the argv of cron, of the shell, or of curl.
+* * * * * root set -a; . /etc/telerithm-collector.env; set +a; exec flock -n /var/lock/telerithm-collector.lock /root/git/telerithm/scripts/collect-docker-logs.sh >> /var/log/telerithm-collector.log 2>&1
 EOF
 
 # Restart cron
@@ -200,6 +250,38 @@ systemctl restart cron
 # View logs
 tail -f /var/log/telerithm-collector.log
 ```
+
+### Rotate the Collector Log
+
+The cron line appends to `/var/log/telerithm-collector.log` and nothing truncates
+it, so left alone it grows for the life of the host. logrotate is installed on
+Ubuntu and Debian, so a snippet is enough:
+
+```bash
+# Create the logrotate snippet. No copytruncate: every cron run is a new
+# process that opens the file with >>, so logrotate can move the file away and
+# the next run simply writes a new one.
+cat > /etc/logrotate.d/telerithm-collector <<'EOF'
+/var/log/telerithm-collector.log {
+    weekly
+    maxsize 10M
+    rotate 4
+    compress
+    missingok
+    notifempty
+}
+EOF
+```
+
+logrotate itself runs from `/etc/cron.daily/logrotate` or its systemd timer, so
+the size is checked daily: `maxsize 10M` rotates the active file as soon as a
+check finds it past 10 MB, and `weekly ... rotate 4` keeps at most four rotated
+copies (compressed), which bounds the whole log to a little over 10 MB plus
+those. `missingok` and `notifempty` keep the run quiet on a host where the
+collector never wrote a line. The systemd setup needs no snippet: there the
+collector logs to the journal (`journalctl -u telerithm-collector@...`), not to
+this file. [DEPLOYMENT.md](../DEPLOYMENT.md) ("Disk (monthly)") names this file
+in its disk inventory.
 
 ### Systemd Service (Recommended for Production)
 
@@ -227,7 +309,7 @@ every container in the list:
 
 ```bash
 # Create systemd service (one instance per container: %i is the container name)
-cat > /etc/systemd/system/telerithm-collector@.service <<EOF
+cat > /etc/systemd/system/telerithm-collector@.service <<'EOF'
 [Unit]
 Description=Telerithm Docker Log Collector for %i
 After=docker.service
@@ -236,9 +318,7 @@ Requires=docker.service
 [Service]
 Type=simple
 User=root
-Environment="TELERITHM_API=http://localhost:4000/api/v1"
-Environment="TELERITHM_SOURCE_ID=src_abc123"
-Environment="TELERITHM_API_KEY=lf_xyz..."
+EnvironmentFile=/etc/telerithm-collector.env
 Environment="TELERITHM_CONTAINERS=%i"
 Environment="TELERITHM_FOLLOW=true"
 ExecStart=/root/git/telerithm/scripts/collect-docker-logs.sh
@@ -260,6 +340,21 @@ systemctl status telerithm-collector@telerithm-backend-1
 # View logs
 journalctl -u telerithm-collector@telerithm-backend-1 -f
 ```
+
+The key comes from `EnvironmentFile=`, not from an `Environment=` line, and the
+two differ in more than tidiness: unit files under `/etc/systemd/system` are
+world-readable, `Environment=` values are copied into the unit's properties, so
+`systemctl show -p Environment <unit>` and `systemctl cat` print them to anyone
+allowed to talk to systemd (any user by default), while an
+`EnvironmentFile=` path is shown and its contents are not. With the unit above,
+`systemctl show -p Environment telerithm-collector@telerithm-backend-1` lists
+only `TELERITHM_CONTAINERS` and `TELERITHM_FOLLOW`. `EnvironmentFile=` reads the
+same plain `KEY=value` lines as the cron section wrote (no `export`, no shell
+syntax, quotes allowed), which is why one file serves both setups. One
+difference to keep in mind: this setup runs one unit per container and takes the
+name from `%i`, so drop the `TELERITHM_CONTAINERS` line from the env file when
+you use the units, instead of leaving a container list in it that the units do
+not use.
 
 Keep the default `KillMode=control-group` (do not set `KillMode=process`). On a
 failed send the follow run exits from inside a `while` loop that reads
@@ -364,7 +459,7 @@ bash scripts/clickhouse-config-guard.sh
 | `TELERITHM_TEAM_ID`    | (required)                     | Team ID to create sources for |
 | `TELERITHM_SOURCES`    | `telerithm-backend telerithm-frontend` | Space-separated source names to create; unset or empty uses the default, each name must be 2 to 100 characters of `A-Z a-z 0-9 _ -` (an invalid entry is refused before any request) |
 
-In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options. `packages/cli/logforge-pipe.sh`, `collect-docker-logs.sh` and `setup-sources.sh` all switch shell tracing off as their first command, so running them with `bash -x` or `SHELLOPTS=xtrace` never prints the API key or the session token. The two scripts that read a response status with curl's `-w "\n%{http_code}"` split it portably (`tail -n1` for the status, `sed '$d'` for the body), so they work the same with the BSD tools on macOS and the GNU coreutils on Linux; `scripts/setup-sources.test.sh` fails if a GNU-only negative `head` count returns to either script.
+In both scripts the credential is passed to curl through a curl config on a file descriptor (bash process substitution, `/dev/fd/N`, nothing written to disk and nothing in curl's argv, which any local process could read through `ps` or `/proc/<pid>/cmdline`), and a key or token is refused with an error (that does not print it) unless it consists only of `A-Z a-z 0-9 . _ ~ + / = -`, because curl's config syntax is line based: a newline, quote or backslash in the value could end it and make curl parse the rest as further options. `packages/cli/logforge-pipe.sh`, `collect-docker-logs.sh` and `setup-sources.sh` all switch shell tracing off as their first command, so running them with `bash -x` or `SHELLOPTS=xtrace` never prints the API key or the session token. The two scripts that read a response status with curl's `-w "\n%{http_code}"` split it portably (`tail -n1` for the status, `sed '$d'` for the body), so they work the same with the BSD tools on macOS and the GNU coreutils on Linux; `scripts/setup-sources.test.sh` fails if a GNU-only negative `head` count returns to either script. The curl examples in this file, in `README.md`, `DEPLOYMENT.md` and `docs/` use the same rule: no documented example puts a token, a key or a password in a curl argument (the same reasoning as above, plus the placeholder case: a reader pastes the real value where the placeholder stands), they pass it as `--config <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN")` or an equivalent `header = "X-API-Key: ..."` config line, and a login or register body is piped into `--data-binary @-`. Those examples use bash, for the process substitution.
 
 ## Dependencies
 
@@ -432,11 +527,11 @@ Update `TELERITHM_CONTAINERS` to match actual container names.
 
 ### "Failed to send logs (HTTP 401)" or "(HTTP 403)"
 
-The backend answers 401 `Missing X-API-Key header` when a request carries no `X-API-Key` header at all. The collector always sets it, so a 401 means something between the script and the backend dropped the header (a reverse proxy, for example). A wrong key answers 403 `Invalid API key`, and a valid key used with another source's ID answers 403 `API key does not match source`. A successful batch answers 202. Check the key and source ID with:
+The backend answers 401 `Missing X-API-Key header` when a request carries no `X-API-Key` header at all. The collector always sets it, so a 401 means something between the script and the backend dropped the header (a reverse proxy, for example). A wrong key answers 403 `Invalid API key`, and a valid key used with another source's ID answers 403 `API key does not match source`. A successful batch answers 202. Check the key and source ID with (bash: `printf` is a shell builtin and `--config` reads the header from a file descriptor, so the key reaches curl the same way the collector sends it, not through argv; see the note under "Configuration Options"):
 
 ```bash
 curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID \
-  -H "X-API-Key: $API_KEY" \
+  --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
   -H "Content-Type: application/json" \
   -d '{"logs":[{"level":"info","message":"test"}]}'
 ```
@@ -454,10 +549,11 @@ apt-get install -y jq
 1. Check collector logs: `tail -f /var/log/telerithm-collector.log`
 2. Verify source ID and API key
 3. Check Telerithm backend logs: `docker compose logs -f backend`
-4. Test manual ingest:
+4. Test manual ingest (same `--config` form as above, so the key stays out of
+   curl's argv):
    ```bash
    curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID \
-     -H "X-API-Key: $API_KEY" \
+     --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
      -H "Content-Type: application/json" \
      -d '{"logs":[{"level":"error","service":"test","message":"Manual test log"}]}'
    ```
