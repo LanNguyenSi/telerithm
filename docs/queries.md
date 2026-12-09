@@ -26,9 +26,11 @@ The frontend renders this as editable chips: you see what the AI inferred, and y
 
 ## Calling the endpoint
 
+`$TOKEN` below is the `sess_` session token from `POST /api/v1/auth/login`. It goes to curl through a config on a file descriptor (bash: `printf` is a builtin) instead of a `-H` argument, so it never sits in curl's argv, which any local process can read through `ps` or `/proc/<pid>/cmdline` (the same rule as in [scripts/README.md](../scripts/README.md#configuration-options)).
+
 ```bash
 curl -X POST http://localhost:4000/api/v1/query/natural \
-  -H "Authorization: Bearer <token>" \
+  --config <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN") \
   -H "Content-Type: application/json" \
   -d '{"teamId":"team_abc","query":"payment errors in the last hour"}'
 ```
@@ -136,8 +138,8 @@ The UI uses this flag to badge the result so users know they're not seeing the L
 Facet, histogram and pattern requests (`POST /api/v1/logs/facets`, `/logs/histogram`, `/logs/patterns`) that exceed `MAX_SYNC_RUNTIME_MS` (default 1500 ms, see [configuration.md](configuration.md)), or that set `"async": true`, return `202` with `{ "requestId": "...", "partial": true, "cached": false, "status": "pending" }`. Log search itself always answers synchronously. Poll for the result:
 
 ```bash
-curl http://localhost:4000/api/v1/query/jobs/<requestId> \
-  -H "Authorization: Bearer <token>"
+curl "http://localhost:4000/api/v1/query/jobs/<requestId>" \
+  --config <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN")
 ```
 
 The response is `{ requestId, status, data, error }`. `status` is `pending`, `completed` or `failed`; once completed, the result is in `data`. Jobs live in the backend process memory and are lost on restart. The number of facet, histogram and pattern queries in flight, pending jobs and plain requests still inside the sync budget, is capped per team and per process (`ASYNC_JOBS_MAX_INFLIGHT_PER_TEAM`, `ASYNC_JOBS_MAX_INFLIGHT`): a request beyond the cap starts no query and answers `429` with a `Retry-After` header, see [api.md](api.md#async-query-job-cap).
