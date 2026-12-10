@@ -146,7 +146,7 @@ The response is `{ requestId, status, data, error }`. `status` is `pending`, `co
 
 ## Domain stop words
 
-The translator strips common log-domain noise words (e.g. "service", "log", "logs", "show", "me") before extracting text terms, so they don't pollute the search. The full list lives in `backend/src/constants/nlq.ts` (`DOMAIN_STOPWORDS`).
+The translator strips common log-domain noise words (e.g. "log", "logs", "show", "me", "all", "the") before extracting text terms, so they don't pollute the search. The base list is `DOMAIN_STOPWORDS` in `backend/src/constants/nlq.ts`; the heuristic fallback adds a handful more, temporal and structural words ("from", "last", "hour", "hours", "service", "count", "with"), in `AIService.translateQueryHeuristicPublic` (`backend/src/services/ai/ai-service.ts`), so on that path the words actually stripped are the union of the two.
 
 ## Tuning
 

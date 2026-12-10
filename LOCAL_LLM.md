@@ -66,7 +66,7 @@ docker compose -f docker-compose.traefik.yml --env-file .env.production up -d --
 Check the logs for confirmation:
 
 ```bash
-docker compose -f docker-compose.traefik.yml logs --tail=10 backend | grep -i "ai service"
+docker compose -f docker-compose.traefik.yml --env-file .env.production logs --tail=10 backend | grep -i "ai service"
 # Expected: "AI Service initialized with OpenAI LLM support"
 ```
 
@@ -105,7 +105,7 @@ Test the AI Query Engine after setup:
 
 ```bash
 # From inside the backend container
-docker compose -f docker-compose.traefik.yml exec backend \
+docker compose -f docker-compose.traefik.yml --env-file .env.production exec backend \
   node -e "
     const OpenAI = require('openai');
     const client = new OpenAI({
