@@ -53,6 +53,7 @@ App-suite releases are tagged on the parent repo as `vX.Y.Z`.
 
 ### Changed
 
+- **Every signed-in page starts with a "Skip to content" link.** It is visible only while it has keyboard focus and moves the focus to the main content, past the top bar and the sidebar. While the mobile navigation is open it is inert like the rest of the page.
 - **The unused `LogEventDrawer` component is removed.** No page rendered `frontend/src/components/logs/log-event-drawer.tsx`: the log detail page `/logs/<id>` replaced it. The component file and the tests that rendered the drawer directly are deleted; the log detail page cases in `frontend/tests/log-detail-target.test.tsx` and `frontend/tests/log-detail-wrap.test.tsx` are unchanged.
 
 ### Fixed
