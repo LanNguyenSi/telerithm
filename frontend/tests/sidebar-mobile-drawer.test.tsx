@@ -242,6 +242,16 @@ describe("AppShell with the mobile drawer", () => {
     expect(document.querySelector("[inert]")).toBeNull();
   });
 
+  it("makes the skip link inert with the rest of the page behind the drawer", () => {
+    renderShell();
+    const link = screen.getByRole("link", { name: "Skip to content" });
+    expect(link.hasAttribute("inert")).toBe(false);
+    open();
+    expect(link.hasAttribute("inert")).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(link.hasAttribute("inert")).toBe(false);
+  });
+
   it("leaves an element that was already inert alone when the drawer closes", () => {
     const content = renderShell();
     content.setAttribute("inert", "");
