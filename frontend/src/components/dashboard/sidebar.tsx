@@ -208,10 +208,12 @@ export function Sidebar({ user }: SidebarProps) {
     containerRef: drawerRef,
     returnFocusRef: toggleRef,
     skipFocusReturnRef,
-    // The page content is a sibling rendered by AppShell, found by its marker.
+    // The page content and the skip link are siblings rendered by AppShell,
+    // found by their markers.
     getInertTargets: () => [
       asideRef.current,
       topBarRef.current,
+      document.querySelector<HTMLElement>("[data-skip-link]"),
       document.querySelector<HTMLElement>("[data-app-content]"),
     ],
   });

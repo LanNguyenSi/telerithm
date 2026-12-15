@@ -114,3 +114,17 @@
 .focus-on-dark :focus-visible {
   outline-color: #e2e8f0;
 }
+
+/*
+  The main landmark is only a programmatic focus target for the skip link, so
+  it draws no ring of its own. An id selector beats the rule above.
+*/
+#main-content:focus,
+#main-content:focus-visible {
+  outline: none;
+}
+
+/* The skip link lands on the always-dark bars: same light ring as above. */
+[data-skip-link]:focus-visible {
+  outline-color: #e2e8f0;
+}

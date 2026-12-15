@@ -51,4 +51,22 @@ describe("main landmark", () => {
     expect(mains).toHaveLength(1);
     expect(mains[0]).toHaveTextContent("page body");
   });
+
+  it("starts every shell page with a skip link that targets the focusable main", () => {
+    render(
+      <AppShell>
+        <button type="button">page action</button>
+      </AppShell>,
+    );
+    const tabbable = Array.from(
+      document.querySelectorAll<HTMLElement>("a[href], button, [tabindex]:not([tabindex='-1'])"),
+    );
+    const link = screen.getByRole("link", { name: "Skip to content" });
+    expect(tabbable[0]).toBe(link);
+    const target = document.getElementById(link.getAttribute("href")!.slice(1));
+    expect(target).toBe(screen.getByRole("main"));
+    expect(target!.getAttribute("tabindex")).toBe("-1");
+    target!.focus();
+    expect(document.activeElement).toBe(target);
+  });
 });
