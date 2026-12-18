@@ -150,7 +150,7 @@ function SourceKey({ id, name, keyHint }: { id: string; name: string; keyHint: s
         {error ?? (loading ? "Loading the key" : copied ? "Copied" : "")}
       </p>
       {error ? (
-        <p role="alert" className="w-full text-xs text-rose-600 dark:text-rose-400">
+        <p role="alert" className="w-full text-xs text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}
@@ -193,7 +193,7 @@ function ShowOnceKey({
         {apiKey}
       </code>
       {error ? (
-        <p role="alert" className="text-sm text-rose-600 dark:text-rose-400">
+        <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}
@@ -363,7 +363,7 @@ export function SourcesPanel({
       </div>
 
       {actionError ? (
-        <p role="alert" className="mt-3 text-sm text-rose-600 dark:text-rose-400">
+        <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
           {actionError}
         </p>
       ) : null}
@@ -439,7 +439,7 @@ export function SourcesPanel({
                     disabled={busyId === source.id}
                     onClick={() => setDeleting(source)}
                     aria-label={`Delete ${source.name}`}
-                    className={`${rowButtonClass} text-rose-600 dark:text-rose-400`}
+                    className={`${rowButtonClass} text-rose-700 dark:text-rose-400`}
                   >
                     Delete
                   </button>
@@ -508,7 +508,7 @@ export function SourcesPanel({
                   </div>
                 </div>
                 {error ? (
-                  <p role="alert" className="mt-4 text-sm text-rose-600 dark:text-rose-400">
+                  <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
                     {error}
                   </p>
                 ) : null}

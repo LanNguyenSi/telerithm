@@ -196,7 +196,7 @@ export function AlertRuleForm({
         </div>
 
         {error ? (
-          <p role="alert" className="mt-4 text-sm text-rose-600 dark:text-rose-400">
+          <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
             {error}
           </p>
         ) : null}
