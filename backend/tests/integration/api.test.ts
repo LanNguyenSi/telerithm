@@ -1244,6 +1244,17 @@ describe("API Routes", () => {
         stackAbsent: ["first", "second"],
       },
       {
+        name: "a URL in a call frame or in the class name keeps only its host",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            name: `Upstream ${WEBHOOK_URL}`,
+            stack: `Upstream: x\n    at fn (https://cdn.example.com/${SECRET_PATH}/app.js?k=${SECRET_QUERY}:1:1)`,
+          }),
+        logged: { errorClass: "Upstream https://hooks.example.com", err: "x" },
+        absent: [SECRET_PATH, SECRET_QUERY],
+        frames: true,
+      },
+      {
         name: "a thrown string is logged with its URLs cut down",
         thrown: () => `failed ${WEBHOOK_URL}`,
         logged: { errorClass: "string", err: "failed https://hooks.example.com" },

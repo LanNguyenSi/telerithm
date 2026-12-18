@@ -19,7 +19,6 @@ const URL_PATTERN = /https?:\/\/[^\s"'<>`]+/gi;
 const TRAILING_PUNCTUATION = /[.,;:!?)\]}]+$/;
 // A V8 call frame: indented "at ...".
 const FRAME_LINE = /^\s+at\s/;
-const NAME_MAX_LENGTH = 100;
 
 export interface UnhandledErrorFields {
   errorClass: string;
@@ -56,10 +55,6 @@ function callFrames(stack: string, message: string): string {
     .join("\n");
 }
 
-function shortText(value: string): string {
-  return redactUrls(value).slice(0, NAME_MAX_LENGTH);
-}
-
 export function describeUnhandledError(thrown: unknown): UnhandledErrorFields {
   try {
     if (typeof thrown === "string") {
@@ -70,9 +65,9 @@ export function describeUnhandledError(thrown: unknown): UnhandledErrorFields {
     }
     const { name, code, message, stack } = thrown as Record<string, unknown>;
     const errorClass =
-      typeof name === "string" && name !== "" ? shortText(name) : shortText(thrown.constructor?.name ?? "object");
+      typeof name === "string" && name !== "" ? redactUrls(name) : redactUrls(thrown.constructor?.name ?? "object");
     const fields: UnhandledErrorFields = { errorClass };
-    if (typeof code === "string" || typeof code === "number") fields.code = shortText(String(code));
+    if (typeof code === "string" || typeof code === "number") fields.code = redactUrls(String(code));
     const text = typeof message === "string" ? message : "";
     if (errorClass !== PRISMA_VALIDATION_ERROR && typeof message === "string") {
       fields.err = redactUrls(message);
