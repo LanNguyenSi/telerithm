@@ -1152,7 +1152,9 @@ describe("API Routes", () => {
       throw new Error("the Prisma client accepted the call");
     }
 
+    // V8 formats `stack` on first read, so read it before the message changes.
     const messageChangedAfterConstruction = new Error(`first\nsecond ${SECRET_PATH}`);
+    void messageChangedAfterConstruction.stack;
     messageChangedAfterConstruction.message = "changed";
     const throwingGetter = Object.defineProperty({}, "message", {
       get() {
@@ -1175,6 +1177,8 @@ describe("API Routes", () => {
       frames?: boolean;
       // Strings of the message that must not come back through the stack.
       stackAbsent?: string[];
+      // Frames that must be in the stack.
+      stackIncludes?: string[];
     }
 
     const rows: Row[] = [
@@ -1255,6 +1259,14 @@ describe("API Routes", () => {
         frames: true,
       },
       {
+        name: "a stack without a message header keeps all of its frames",
+        thrown: () => Object.assign(new Error("x"), { stack: "    at one (/srv/a.js:1:1)\n    at two (/srv/b.js:2:2)" }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [],
+        frames: true,
+        stackIncludes: ["at one", "at two"],
+      },
+      {
         name: "a thrown string is logged with its URLs cut down",
         thrown: () => `failed ${WEBHOOK_URL}`,
         logged: { errorClass: "string", err: "failed https://hooks.example.com" },
@@ -1329,6 +1341,7 @@ describe("API Routes", () => {
         expect(stack).not.toBe("");
         for (const line of stack.split("\n")) expect(line).toMatch(/^\s+at /);
         for (const text of row.stackAbsent ?? []) expect(stack).not.toContain(text);
+        for (const text of row.stackIncludes ?? []) expect(stack).toContain(text);
       } else {
         expect(fields.stack).toBeUndefined();
       }
