@@ -70,5 +70,13 @@ export async function sendMsTeamsMessage(webhookUrl: string, incident: IncidentP
     throw new ChannelHttpError(`MS Teams webhook failed: ${res.status}`, res.status, res.statusText);
   }
 
-  log.debug({ webhookUrl, status: res.status }, "MS Teams message delivered");
+  log.debug({ host: targetHost(webhookUrl), status: res.status }, "MS Teams message delivered");
+}
+
+function targetHost(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "unparseable";
+  }
 }

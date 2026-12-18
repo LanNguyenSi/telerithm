@@ -2,18 +2,28 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ChannelConfigError, ChannelHttpError } from "../../src/services/notification/channels/errors.js";
 
 // vi.mock calls are hoisted above imports by vitest
+// vi.hoisted runs before the mocks so this registry is ready when
+// createChildLogger is first called at module load of the sender under test.
+const { childLoggers } = vi.hoisted((): {
+  childLoggers: Record<string, Record<string, ReturnType<typeof vi.fn>>>;
+} => ({ childLoggers: {} }));
+
 vi.mock("../../src/services/notification/safe-fetch.js", () => ({
   safeFetch: vi.fn(),
 }));
 
 vi.mock("../../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },
-  createChildLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  }),
+  createChildLogger: (name: string) => {
+    childLoggers[name] ??= {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+      fatal: vi.fn(),
+    };
+    return childLoggers[name];
+  },
 }));
 
 import { safeFetch, type SafeFetchInit } from "../../src/services/notification/safe-fetch.js";
@@ -179,5 +189,38 @@ describe("sendMsTeamsMessage — error handling", () => {
   it("does not throw when response is ok", async () => {
     mockSafeFetch.mockResolvedValueOnce({ ok: true, status: 200, statusText: "OK" });
     await expect(sendMsTeamsMessage(TEAMS_URL, SAMPLE_INCIDENT)).resolves.toBeUndefined();
+  });
+});
+
+// The subscriber's Teams webhook URL holds the delivery secret in its path, so
+// the delivery log line may carry at most the target host. Asserted at the
+// mocked child logger (the outer boundary) through the public sender.
+const SECRET = "SEKRIT_TOK_xyz";
+const SECRET_URL = `https://teams.webhook.office.com/webhookb2/${SECRET}?token=${SECRET}#/frag`;
+
+describe("sendMsTeamsMessage — delivery debug log never carries the webhook URL", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSafeFetch.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    globalThis.fetch = plainFetch as unknown as typeof fetch;
+  });
+
+  it("logs at most the target host and status, never the URL, path or query", async () => {
+    await sendMsTeamsMessage(SECRET_URL, SAMPLE_INCIDENT);
+
+    const debug = childLoggers["notify-msteams"].debug;
+    expect(debug).toHaveBeenCalledOnce();
+    const [fields] = debug.mock.calls[0] as [Record<string, unknown>];
+    expect(fields).toEqual({ host: "teams.webhook.office.com", status: 200 });
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
+  });
+
+  it("stays non-throwing and leaks nothing when an unparseable URL is reported delivered", async () => {
+    mockSafeFetch.mockResolvedValueOnce({ ok: true, status: 200, statusText: "OK" });
+
+    await expect(sendMsTeamsMessage(`not a url ${SECRET}`, SAMPLE_INCIDENT)).resolves.toBeUndefined();
+
+    const [fields] = childLoggers["notify-msteams"].debug.mock.calls[0] as [Record<string, unknown>];
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
   });
 });

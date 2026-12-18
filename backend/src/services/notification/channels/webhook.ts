@@ -40,5 +40,13 @@ export async function sendWebhook(
     throw new ChannelHttpError(`Webhook failed: ${res.status} ${res.statusText}`, res.status, res.statusText);
   }
 
-  log.debug({ url, status: res.status }, "Webhook delivered");
+  log.debug({ host: targetHost(url), status: res.status }, "Webhook delivered");
+}
+
+function targetHost(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "unparseable";
+  }
 }
