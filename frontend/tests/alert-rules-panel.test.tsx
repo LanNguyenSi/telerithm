@@ -44,7 +44,7 @@ describe("AlertRulesPanel", () => {
     ["GREATER_THAN", 50, 5, "more than 50 in 5 min"],
     ["LESS_THAN", 100, 15, "less than 100 in 15 min"],
     ["EQUALS", 3, 10, "exactly 3 in 10 min"],
-    ["CHANGES_BY", 20, 30, "changes by 20 in 30 min"],
+    ["CHANGES_BY", 20, 30, "changes by at least 20 in 30 min"],
     ["ANOMALY_DETECTED", 0, 60, "anomaly detected in 60 min"],
     ["FUTURE_SPIKE", 7, 2, "future spike 7 in 2 min"],
   ] as const)("shows %s as readable text, never the enum token", (condition, threshold, windowMinutes, text) => {

@@ -9,9 +9,13 @@ export function subscriptionRuleLabel(sub: Pick<AlertSubscription, "rule" | "rul
   return "All rules in team";
 }
 
-/** True for a subscription pointing at a rule that no longer resolves; it never fires. */
+/**
+ * True for a subscription whose rule id is set but no rule came back: the API
+ * returns rule null for a rule of another team (a deleted rule cascade-deletes
+ * its subscriptions). Such a subscription never fires.
+ */
 export function subscriptionRuleGone(sub: Pick<AlertSubscription, "rule" | "ruleId">): boolean {
   return !sub.rule && sub.ruleId !== null;
 }
 
-export const RULE_GONE_NOTE = "This rule no longer exists, so this subscription never fires.";
+export const RULE_GONE_NOTE = "This rule is not available to this team, so this subscription never fires.";

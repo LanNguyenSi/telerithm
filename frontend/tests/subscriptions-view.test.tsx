@@ -279,7 +279,7 @@ describe("enable, disable and test", () => {
 
   it("says a subscription whose rule is gone never fires, disables Send test and keeps Delete usable", () => {
     renderView([{ ...slackSub, rule: null }]);
-    const note = screen.getByText("This rule no longer exists, so this subscription never fires.");
+    const note = screen.getByText("This rule is not available to this team, so this subscription never fires.");
     const sendTest = screen.getByRole("button", { name: /^Send test notification: SLACK/ });
     expect(sendTest).toBeDisabled();
     expect(sendTest).toHaveAccessibleDescription(note.textContent ?? "");
@@ -291,7 +291,7 @@ describe("enable, disable and test", () => {
     ["team-wide", { ...slackSub, ruleId: null, rule: null }],
   ])("leaves a subscription %s without the gone note and with Send test enabled", (_name, sub) => {
     renderView([sub]);
-    expect(screen.queryByText(/no longer exists/)).toBeNull();
+    expect(screen.queryByText(/not available to this team/)).toBeNull();
     expect(screen.getByRole("button", { name: /^Send test notification: SLACK/ })).toBeEnabled();
   });
 

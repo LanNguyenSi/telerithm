@@ -1,10 +1,11 @@
-import type { AlertRule } from "@/types";
+import type { AlertRule, EditableAlertCondition } from "@/types";
 
-const KNOWN_VERBS: Record<string, string> = {
+// Typed over every editable condition, so a new one cannot compile without a verb.
+const KNOWN_VERBS: Record<EditableAlertCondition, string> = {
   GREATER_THAN: "more than",
   LESS_THAN: "less than",
   EQUALS: "exactly",
-  CHANGES_BY: "changes by",
+  CHANGES_BY: "changes by at least",
 };
 
 /**
@@ -15,6 +16,6 @@ const KNOWN_VERBS: Record<string, string> = {
 export function formatAlertCondition(rule: Pick<AlertRule, "condition" | "threshold" | "windowMinutes">): string {
   const window = `in ${rule.windowMinutes} min`;
   if (rule.condition === "ANOMALY_DETECTED") return `anomaly detected ${window}`;
-  const verb = KNOWN_VERBS[rule.condition] ?? String(rule.condition).toLowerCase().replace(/_/g, " ");
+  const verb = (KNOWN_VERBS as Record<string, string | undefined>)[rule.condition] ?? String(rule.condition).toLowerCase().replace(/_/g, " ");
   return `${verb} ${rule.threshold} ${window}`;
 }
