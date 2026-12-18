@@ -4,18 +4,28 @@ import { createHmac } from "node:crypto";
 
 // vi.mock calls are hoisted to the top of the file by vitest —
 // they must appear before any imports that reference the mocked modules.
+// vi.hoisted runs before the mocks so this registry is ready when
+// createChildLogger is first called at module load of the sender under test.
+const { childLoggers } = vi.hoisted((): {
+  childLoggers: Record<string, Record<string, ReturnType<typeof vi.fn>>>;
+} => ({ childLoggers: {} }));
+
 vi.mock("../../src/services/notification/safe-fetch.js", () => ({
   safeFetch: vi.fn(),
 }));
 
 vi.mock("../../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },
-  createChildLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  }),
+  createChildLogger: (name: string) => {
+    childLoggers[name] ??= {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+      fatal: vi.fn(),
+    };
+    return childLoggers[name];
+  },
 }));
 
 import { safeFetch, type SafeFetchInit } from "../../src/services/notification/safe-fetch.js";
@@ -211,5 +221,38 @@ describe("sendWebhook — error handling", () => {
   it("propagates network errors from safeFetch", async () => {
     mockSafeFetch.mockRejectedValueOnce(new Error("network timeout"));
     await expect(sendWebhook(TARGET_URL, SAMPLE_PAYLOAD)).rejects.toThrow("network timeout");
+  });
+});
+
+// The subscriber's webhook URL can hold a delivery secret in its path or query,
+// so the delivery log line may carry at most the target host. Asserted at the
+// mocked child logger (the outer boundary) through the public sendWebhook.
+const SECRET = "SEKRIT_TOK_xyz";
+const SECRET_URL = `https://hooks.example.com:8443/deliver/${SECRET}?sig=${SECRET}#/frag`;
+
+describe("sendWebhook — delivery debug log never carries the webhook URL", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSafeFetch.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    globalThis.fetch = plainFetch as unknown as typeof fetch;
+  });
+
+  it("logs at most the target host and status, never the URL, path or query", async () => {
+    await sendWebhook(SECRET_URL, SAMPLE_PAYLOAD);
+
+    const debug = childLoggers["notify-webhook"].debug;
+    expect(debug).toHaveBeenCalledOnce();
+    const [fields] = debug.mock.calls[0] as [Record<string, unknown>];
+    expect(fields).toEqual({ host: "hooks.example.com", status: 200 });
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
+  });
+
+  it("stays non-throwing and leaks nothing when an unparseable URL is reported delivered", async () => {
+    mockSafeFetch.mockResolvedValueOnce({ ok: true, status: 200, statusText: "OK" });
+
+    await expect(sendWebhook(`not a url ${SECRET}`, SAMPLE_PAYLOAD)).resolves.toBeUndefined();
+
+    const [fields] = childLoggers["notify-webhook"].debug.mock.calls[0] as [Record<string, unknown>];
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
   });
 });
