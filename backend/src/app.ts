@@ -138,9 +138,11 @@ export function createApp() {
   // The log line never carries what the failing code was called with: a Prisma
   // validation error prints its call arguments (a subscription's webhook URL,
   // say) into message and stack, so describeUnhandledError logs its class name
-  // and call frames only, cuts every http(s) URL in any other message down to
-  // scheme and host, and keeps the message out of the stack. The error object
-  // itself is never logged (a body-parser SyntaxError carries the raw body).
+  // and call frames only (a URIError, whose message holds the raw path
+  // parameter, is treated the same way), cuts a URL written literally in any
+  // other message down to scheme and host (the rest of that message goes with
+  // it), and keeps the message out of the stack. The error object itself is
+  // never logged (a body-parser SyntaxError carries the raw body).
   // requestId is the one the access log line and X-Request-Id carry; an error
   // thrown before the metrics middleware (an unparseable JSON body) has none.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
