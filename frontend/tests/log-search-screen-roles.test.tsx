@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { LogAuthProvider, SHARED_VIEWS_REASON, canManageSharedViews } from "@/components/logs/log-auth-context";
 import type { SavedLogView, TeamRole, TeamWithRole } from "@/types";
 
@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   createSavedLogView: vi.fn(),
   updateSavedLogView: vi.fn(),
   getSavedLogViews: vi.fn(),
+  deleteSavedLogView: vi.fn(),
+  duplicateSavedLogView: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
@@ -16,8 +18,8 @@ vi.mock("@/lib/api/client", () => ({
   createSavedLogView: mocks.createSavedLogView,
   updateSavedLogView: mocks.updateSavedLogView,
   getSavedLogViews: mocks.getSavedLogViews,
-  deleteSavedLogView: vi.fn(),
-  duplicateSavedLogView: vi.fn(),
+  deleteSavedLogView: mocks.deleteSavedLogView,
+  duplicateSavedLogView: mocks.duplicateSavedLogView,
   getNaturalExplanation: vi.fn(async () => null),
   getLogs: vi.fn(async () => ({
     logs: [],
@@ -105,7 +107,7 @@ afterEach(() => {
 async function openSaveDialog() {
   const save = await screen.findByRole("button", { name: "Save New" });
   fireEvent.click(save);
-  await screen.findByLabelText("Team-weit teilen");
+  await screen.findByLabelText("Share with team");
 }
 
 describe.each(["OWNER", "ADMIN"] as const)("SearchScreen sharing controls for %s", (role) => {
@@ -119,10 +121,10 @@ describe.each(["OWNER", "ADMIN"] as const)("SearchScreen sharing controls for %s
     );
 
     await openSaveDialog();
-    expect(screen.getByLabelText("Team-weit teilen")).toBeEnabled();
-    fireEvent.click(screen.getByLabelText("Team-weit teilen"));
-    fireEvent.click(screen.getByLabelText("Als Standardansicht setzen"));
-    fireEvent.click(screen.getByRole("button", { name: /speichern|bestätigen|ok/i }));
+    expect(screen.getByLabelText("Share with team")).toBeEnabled();
+    fireEvent.click(screen.getByLabelText("Share with team"));
+    fireEvent.click(screen.getByLabelText("Set as default view"));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mocks.createSavedLogView).toHaveBeenCalledTimes(1));
     expect(mocks.createSavedLogView.mock.calls[0][1]).toMatchObject({ isShared: true, isDefault: true });
   });
@@ -135,6 +137,7 @@ describe.each(["MEMBER", "VIEWER", undefined] as const)("SearchScreen sharing co
     expect(setDefault).toBeDisabled();
     const hint = screen.getByText(SHARED_VIEWS_REASON);
     expect(setDefault.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(hint).toHaveTextContent("Only team owners and admins can share views or set them as the default.");
     fireEvent.click(setDefault);
     expect(mocks.updateSavedLogView).not.toHaveBeenCalled();
   });
@@ -142,9 +145,9 @@ describe.each(["MEMBER", "VIEWER", undefined] as const)("SearchScreen sharing co
   it("disables the dialog share and default options and saves a private view", async () => {
     renderScreen(role);
     await openSaveDialog();
-    expect(screen.getByLabelText("Team-weit teilen")).toBeDisabled();
-    expect(screen.getByLabelText("Als Standardansicht setzen")).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: /speichern|bestätigen|ok/i }));
+    expect(screen.getByLabelText("Share with team")).toBeDisabled();
+    expect(screen.getByLabelText("Set as default view")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mocks.createSavedLogView).toHaveBeenCalledTimes(1));
     expect(mocks.createSavedLogView.mock.calls[0][1]).toMatchObject({ isShared: false, isDefault: false });
   });
@@ -175,5 +178,78 @@ describe.each(["OWNER", "ADMIN", "MEMBER", "VIEWER"] as const)("SearchScreen man
       }
     }
     expect(mocks.updateSavedLogView).not.toHaveBeenCalled();
+  });
+});
+
+describe("SearchScreen saved-view dialogs", () => {
+  // Every flow of the toolbar opens a dialog; none of them may speak German.
+  it.each([
+    { button: "Save New", title: "Save view", description: "Set the name and options for the view.", confirm: "Save" },
+    { button: "Overwrite", title: 'Overwrite "Errors"?', description: "The current definition of this view will be replaced.", confirm: "Confirm" },
+    { button: "Duplicate", title: "Name for the copy", description: undefined, confirm: "Save" },
+    { button: "Rename", title: "New name", description: undefined, confirm: "Save" },
+    { button: "Delete", title: 'Delete "Errors"?', description: "This view will be deleted permanently.", confirm: "Confirm" },
+  ])("shows the $button dialog in English", async ({ button, title, description, confirm }) => {
+    renderScreen("OWNER");
+    fireEvent.click(await screen.findByRole("button", { name: button }));
+    const dialog = await screen.findByRole("dialog", { name: title });
+    if (description) expect(dialog).toHaveAccessibleDescription(description);
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: confirm })).toBeInTheDocument();
+  });
+
+  it("offers an English-formatted default name in Save New", async () => {
+    renderScreen("OWNER");
+    await openSaveDialog();
+    const input = within(screen.getByRole("dialog")).getByPlaceholderText("View name") as HTMLInputElement;
+    expect(input.value).toMatch(/^View \d{1,2}\/\d{1,2}\/\d{4}, \d{1,2}:\d{2}:\d{2}\s(AM|PM)$/);
+  });
+});
+
+describe("SearchScreen failed saved-view actions", () => {
+  async function confirmDialog() {
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+  }
+  const actions = {
+    save: async () => {
+      await openSaveDialog();
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    },
+    overwrite: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Overwrite" }));
+      await confirmDialog();
+    },
+    duplicate: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Duplicate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    },
+    rename: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    },
+    delete: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+      await confirmDialog();
+    },
+  };
+
+  // An API failure arrives as a plain Error carrying the server's message;
+  // anything else (a TypeError from a malformed response, a failed fetch) is a
+  // programming or network error and must not leak its JS message.
+  it.each([
+    { name: "save, API error", action: "save", setup: () => mocks.createSavedLogView.mockRejectedValue(new Error("A view with this name already exists")), expected: "A view with this name already exists" },
+    { name: "save, answer without view", action: "save", setup: () => mocks.createSavedLogView.mockResolvedValue({ ok: true }), expected: "Could not save the view. Please try again." },
+    { name: "save, failed fetch", action: "save", setup: () => mocks.createSavedLogView.mockRejectedValue(new TypeError("Failed to fetch")), expected: "Could not save the view. Please try again." },
+    { name: "overwrite, API error", action: "overwrite", setup: () => mocks.updateSavedLogView.mockRejectedValue(new Error("API request failed: 403")), expected: "API request failed: 403" },
+    { name: "overwrite, TypeError", action: "overwrite", setup: () => mocks.updateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not overwrite the view. Please try again." },
+    { name: "duplicate, TypeError", action: "duplicate", setup: () => mocks.duplicateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not duplicate the view. Please try again." },
+    { name: "rename, TypeError", action: "rename", setup: () => mocks.updateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not rename the view. Please try again." },
+    { name: "delete, API error", action: "delete", setup: () => mocks.deleteSavedLogView.mockRejectedValue(new Error("View not found")), expected: "View not found" },
+    { name: "delete, TypeError", action: "delete", setup: () => mocks.deleteSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not delete the view. Please try again." },
+  ] as const)("announces a readable message: $name", async ({ action, setup, expected }) => {
+    setup();
+    renderScreen("OWNER");
+    await actions[action]();
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
   });
 });

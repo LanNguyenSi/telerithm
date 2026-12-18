@@ -12,7 +12,7 @@ type DialogProps = {
   description?: string;
   /** Overrides the confirm button text; the default depends on the variant. */
   confirmLabel?: string;
-  /** Overrides the cancel button text (default "Abbrechen"). */
+  /** Overrides the cancel button text (default "Cancel"). */
   cancelLabel?: string;
   onClose: () => void;
 } & (
@@ -251,7 +251,7 @@ export function Dialog(props: DialogProps) {
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") handleConfirm(); }}
-              placeholder="Name der Ansicht"
+              placeholder="View name"
               className="w-full rounded-lg border border-line bg-transparent px-3 py-2 text-sm text-ink outline-hidden focus:border-slate-400 dark:focus:border-slate-500"
             />
             <label className="flex items-center gap-2 text-sm text-muted">
@@ -262,7 +262,7 @@ export function Dialog(props: DialogProps) {
                 onChange={(e) => setShared(e.target.checked)}
                 className="rounded-sm border-line"
               />
-              Team-weit teilen
+              Share with team
             </label>
             <label className="flex items-center gap-2 text-sm text-muted">
               <input
@@ -272,7 +272,7 @@ export function Dialog(props: DialogProps) {
                 onChange={(e) => setIsDefault(e.target.checked)}
                 className="rounded-sm border-line"
               />
-              Als Standardansicht setzen
+              Set as default view
             </label>
             {props.canManageShared !== true && props.disabledReason ? (
               <p className="text-xs text-muted">{props.disabledReason}</p>
@@ -287,14 +287,14 @@ export function Dialog(props: DialogProps) {
             onClick={onClose}
             className="rounded-lg border border-line px-3 py-1.5 text-sm text-ink transition hover:border-slate-400"
           >
-            {props.cancelLabel ?? "Abbrechen"}
+            {props.cancelLabel ?? "Cancel"}
           </button>
           <button
             type="button"
             onClick={handleConfirm}
             className="rounded-lg bg-slate-950 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
           >
-            {props.confirmLabel ?? (props.variant === "confirm" ? "Bestätigen" : "Speichern")}
+            {props.confirmLabel ?? (props.variant === "confirm" ? "Confirm" : "Save")}
           </button>
         </div>
       </div>
@@ -334,7 +334,7 @@ export function useDialog() {
 
   const saveView = useCallback((title: string, defaultName: string | undefined, sharing: { canManageShared: boolean; disabledReason?: string }): Promise<{ name: string; shared: boolean; isDefault: boolean } | null> => {
     return new Promise((resolve) => {
-      setState({ open: true, variant: "save-view", title, description: "Name und Optionen für die Ansicht festlegen.", defaultName, canManageShared: sharing.canManageShared, disabledReason: sharing.disabledReason, resolve });
+      setState({ open: true, variant: "save-view", title, description: "Set the name and options for the view.", defaultName, canManageShared: sharing.canManageShared, disabledReason: sharing.disabledReason, resolve });
     });
   }, []);
 

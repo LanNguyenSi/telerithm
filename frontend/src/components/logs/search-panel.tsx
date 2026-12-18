@@ -48,6 +48,49 @@ const RELATIVE_MS: Record<RelativeDuration, number> = {
   "7d": 7 * 24 * 60 * 60 * 1000,
 };
 
+/** A removable filter chip: the whole chip is the remove button, its icon is decorative. */
+function FilterChip({
+  label,
+  removeLabel,
+  onRemove,
+  exclusion = false,
+}: {
+  label: string;
+  removeLabel: string;
+  onRemove: () => void;
+  exclusion?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onRemove}
+      aria-label={removeLabel}
+      className={
+        exclusion
+          ? "inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs text-rose-700 transition hover:border-rose-300 dark:border-rose-900/40 dark:bg-rose-900/20 dark:text-rose-200"
+          : "inline-flex items-center gap-1.5 rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
+      }
+    >
+      <span>{label}</span>
+      <svg
+        aria-hidden="true"
+        focusable="false"
+        xmlns="http://www.w3.org/2000/svg"
+        width="10"
+        height="10"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M18 6 6 18M6 6l12 12" />
+      </svg>
+    </button>
+  );
+}
+
 export function SearchPanel({
   onSearch,
   aiPlan,
@@ -427,59 +470,48 @@ export function SearchPanel({
 
       <div className="mt-2 flex flex-wrap gap-1.5">
         {query && (
-          <button
-            type="button"
-            onClick={() => onRemoveChip("query")}
-            className="rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
-          >
-            q:{query} x
-          </button>
+          <FilterChip
+            label={`query: ${query}`}
+            removeLabel={`Remove query filter ${query}`}
+            onRemove={() => onRemoveChip("query")}
+          />
         )}
         {level && (
-          <button
-            type="button"
-            onClick={() => onRemoveChip("level")}
-            className="rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
-          >
-            level:{level} x
-          </button>
+          <FilterChip
+            label={`level: ${level}`}
+            removeLabel={`Remove level filter ${level}`}
+            onRemove={() => onRemoveChip("level")}
+          />
         )}
         {service && (
-          <button
-            type="button"
-            onClick={() => onRemoveChip("service")}
-            className="rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
-          >
-            service:{service} x
-          </button>
+          <FilterChip
+            label={`service: ${service}`}
+            removeLabel={`Remove service filter ${service}`}
+            onRemove={() => onRemoveChip("service")}
+          />
         )}
         {host && (
-          <button
-            type="button"
-            onClick={() => onRemoveChip("host")}
-            className="rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
-          >
-            host:{host} x
-          </button>
+          <FilterChip
+            label={`host: ${host}`}
+            removeLabel={`Remove host filter ${host}`}
+            onRemove={() => onRemoveChip("host")}
+          />
         )}
         {sourceId && (
-          <button
-            type="button"
-            onClick={() => onRemoveChip("source")}
-            className="rounded-full border border-line bg-white/70 px-3 py-1 text-xs text-ink transition hover:border-slate-400 dark:bg-white/5"
-          >
-            source:{sourceId} x
-          </button>
+          <FilterChip
+            label={`source: ${sourceId}`}
+            removeLabel={`Remove source filter ${sourceId}`}
+            onRemove={() => onRemoveChip("source")}
+          />
         )}
         {currentExclusions.map((exclusion, index) => (
-          <button
+          <FilterChip
             key={`${exclusion.field}:${exclusion.value}:${index}`}
-            type="button"
-            onClick={() => onRemoveExclusion(index)}
-            className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs text-rose-700 transition hover:border-rose-300 dark:border-rose-900/40 dark:bg-rose-900/20 dark:text-rose-200"
-          >
-            exclude {exclusion.field}:{exclusion.value} x
-          </button>
+            exclusion
+            label={`exclude ${exclusion.field}: ${exclusion.value}`}
+            removeLabel={`Remove exclusion ${exclusion.field} ${exclusion.value}`}
+            onRemove={() => onRemoveExclusion(index)}
+          />
         ))}
       </div>
 
