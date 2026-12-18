@@ -1,6 +1,8 @@
 import type { Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
+import { PrismaClient } from "@prisma/client";
+import { describeUnhandledError } from "../../src/utils/error-log.js";
 import { ChannelConfigError, ChannelHttpError } from "../../src/services/notification/channels/errors.js";
 
 // Hoisted so the vi.mock factory below (itself hoisted above imports) can
@@ -1099,6 +1101,412 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(404);
       expect(res.body.error).toBe("Subscription not found");
+    });
+  });
+
+  describe("the unhandled-error log line", () => {
+    // Every row fails a real route (GET /subscriptions: the rejection comes
+    // from the subscription read) or the body parser, and reads what the
+    // central error handler logged. Own app: the shared one sits close to the
+    // global limiter's budget.
+    const nonce = Math.random().toString(36).slice(2, 10);
+    const SECRET_PATH = `pathsecret${nonce}`;
+    const SECRET_QUERY = `querysecret${nonce}`;
+    const OTHER_VALUE = `othervalue${nonce}`;
+    // The secrets are only ever spliced in at run time, so a source line that
+    // the Prisma error format prints from this file cannot contain one.
+    const WEBHOOK_URL = `https://hooks.example.com/services/${SECRET_PATH}?token=${SECRET_QUERY}`;
+
+    let ownAgent: supertest.Agent;
+    let ownServer: Server;
+
+    beforeAll(async () => {
+      ({ agent: ownAgent, server: ownServer } = await listenOwnApp());
+    });
+
+    afterAll(async () => {
+      if (ownServer) await closeServer(ownServer);
+    });
+
+    // The error the real Prisma client throws, client side and before any
+    // connection, for a subscription create whose config holds one value that
+    // cannot be serialised next to the webhook URL.
+    async function realPrismaValidationError(errorFormat?: "minimal"): Promise<Error> {
+      const client = new PrismaClient({
+        datasourceUrl: "postgresql://nobody:nothing@127.0.0.1:1/none",
+        ...(errorFormat ? { errorFormat } : {}),
+      });
+      try {
+        await client.alertSubscription.create({
+          data: {
+            userId: "user-1",
+            teamId: "t1",
+            channel: "WEBHOOK",
+            config: { url: WEBHOOK_URL, note: OTHER_VALUE, unserialisable: () => 1 } as never,
+          },
+        });
+      } catch (err) {
+        return err as Error;
+      } finally {
+        await client.$disconnect();
+      }
+      throw new Error("the Prisma client accepted the call");
+    }
+
+    // V8 formats `stack` on first read, so read it before the message changes.
+    const messageChangedAfterConstruction = new Error(`first\nsecond ${SECRET_PATH}\n    attention third`);
+    void messageChangedAfterConstruction.stack;
+    messageChangedAfterConstruction.message = "changed";
+    const unindentedLineAfterMessageChange = new Error(`first\nat leak ${SECRET_PATH}`);
+    void unindentedLineAfterMessageChange.stack;
+    unindentedLineAfterMessageChange.message = "changed";
+    const INVITE_TOKEN = `invitesecret${nonce}`;
+    const CREDENTIAL = `credential${nonce}`;
+    const throwingGetter = Object.defineProperty({}, "message", {
+      get() {
+        throw new Error("getter");
+      },
+    });
+
+    const rawBadJson = `{"url":"${WEBHOOK_URL}","pad":"${"x".repeat(200)}", oops}`;
+
+    interface Row {
+      name: string;
+      // What the subscription read rejects with, or the request to send instead.
+      thrown?: () => unknown | Promise<unknown>;
+      send?: () => supertest.Test;
+      // The fields that identify the error; err and code are absent unless named.
+      logged: { errorClass: string; err?: string; code?: string };
+      // Strings that must appear nowhere in the logged call.
+      absent: string[];
+      // True when the thrown value is an Error whose stack the line must reduce to frames.
+      frames?: boolean;
+      // Strings of the message that must not come back through the stack.
+      stackAbsent?: string[];
+      // Frames that must be in the stack.
+      stackIncludes?: string[];
+    }
+
+    const rows: Row[] = [
+      {
+        name: "a real Prisma validation error (default format): class and frames, no message",
+        thrown: () => realPrismaValidationError(),
+        logged: { errorClass: "PrismaClientValidationError" },
+        absent: [WEBHOOK_URL, SECRET_PATH, SECRET_QUERY, OTHER_VALUE, "hooks.example.com", "invocation"],
+        frames: true,
+      },
+      {
+        name: "a real Prisma validation error (minimal format): class and frames, no message",
+        thrown: () => realPrismaValidationError("minimal"),
+        logged: { errorClass: "PrismaClientValidationError" },
+        absent: [WEBHOOK_URL, SECRET_PATH, SECRET_QUERY, OTHER_VALUE, "hooks.example.com", "invocation"],
+        frames: true,
+      },
+      {
+        name: "an ordinary error without a URL: message unchanged",
+        thrown: () => new Error("connection reset by peer"),
+        logged: { errorClass: "Error", err: "connection reset by peer" },
+        absent: [],
+        frames: true,
+        stackAbsent: ["connection reset"],
+      },
+      {
+        name: "an error with a code: the code is logged",
+        thrown: () =>
+          Object.assign(new Error("Unique constraint failed on the fields: (`email`)"), { code: "P2002" }),
+        logged: {
+          errorClass: "Error",
+          code: "P2002",
+          err: "Unique constraint failed on the fields: (`email`)",
+        },
+        absent: [],
+        frames: true,
+      },
+      {
+        name: "a URL in a message: the text ends at the first ://, no host, port, path or text behind it",
+        thrown: () =>
+          new Error(
+            `upstream https://hooks.example.com:8443/${SECRET_PATH}?t=${SECRET_QUERY}#frag failed (HTTP://Other.Example.org/x).`,
+          ),
+        logged: { errorClass: "Error", err: "upstream https://[cut]" },
+        absent: [
+          SECRET_PATH,
+          SECRET_QUERY,
+          "hooks.example.com",
+          "8443",
+          "frag",
+          "failed",
+          "Other.Example.org",
+        ],
+        frames: true,
+      },
+      {
+        name: "a postgresql URL with credentials: the scheme stays, nothing else",
+        thrown: () =>
+          new Error(`Can't reach database server at postgresql://nobody:${OTHER_VALUE}@db.internal:5432/app`),
+        logged: { errorClass: "Error", err: "Can't reach database server at postgresql://[cut]" },
+        absent: [OTHER_VALUE, "nobody", "db.internal"],
+        frames: true,
+      },
+      {
+        name: "credentials before a host with the URL at character 1990 and the @ behind 2000: cut, then capped",
+        thrown: () =>
+          new Error(
+            `${"a".repeat(1990)}https://user${nonce}:${CREDENTIAL}${"b".repeat(300)}@hooks.example.com/p`,
+          ),
+        logged: { errorClass: "Error", err: `${"a".repeat(1990)}https://[c` },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "bbbb"],
+        frames: true,
+      },
+      {
+        name: "the same through the Content-Encoding header of a real request",
+        send: () =>
+          ownAgent
+            .post("/api/v1/auth/login")
+            .set("Content-Type", "application/json")
+            .set(
+              "Content-Encoding",
+              `${"a".repeat(1960)}https://user${nonce}:${CREDENTIAL}${"b".repeat(300)}@hooks.example.com/p`,
+            )
+            .send("{}"),
+        logged: {
+          errorClass: "UnsupportedMediaTypeError",
+          err: `unsupported content encoding "${"a".repeat(1960)}https://[c`,
+        },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "bbbb"],
+        frames: true,
+      },
+      {
+        name: "a message longer than 2000 characters is cut off",
+        thrown: () => new Error("a".repeat(2500)),
+        logged: { errorClass: "Error", err: "a".repeat(2000) },
+        absent: ["a".repeat(2001)],
+        frames: true,
+      },
+      {
+        name: "frame-looking lines in a message do not come back through the stack",
+        thrown: () => new Error(`line one\n    at leak (${SECRET_PATH}:1:1)`),
+        logged: { errorClass: "Error", err: `line one\n    at leak (${SECRET_PATH}:1:1)` },
+        absent: [],
+        frames: true,
+        stackAbsent: ["line one", "leak", SECRET_PATH],
+      },
+      {
+        name: "a message changed after construction: the old message lines stay out of the stack",
+        thrown: () => messageChangedAfterConstruction,
+        logged: { errorClass: "Error", err: "changed" },
+        absent: [SECRET_PATH],
+        frames: true,
+        stackAbsent: ["first", "second", "attention"],
+      },
+      {
+        name: "an unindented at-line of the old message stays out of the stack after the message changed",
+        thrown: () => unindentedLineAfterMessageChange,
+        logged: { errorClass: "Error", err: "changed" },
+        absent: [SECRET_PATH],
+        frames: true,
+        stackAbsent: ["leak", "first"],
+      },
+      {
+        name: "a stack without a message header keeps all of its frames",
+        thrown: () =>
+          Object.assign(new Error("x"), { stack: "    at one (/srv/a.js:1:1)\n    at two (/srv/b.js:2:2)" }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [],
+        frames: true,
+        stackIncludes: ["at one", "at two"],
+      },
+      {
+        name: "a frame with an https URL, or with a scheme that merely ends in file, is dropped whole",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              `    at fn (https://cdn.example.com/${SECRET_PATH}/app.js?k=${SECRET_QUERY}:1:1)`,
+              "    at other (xfile://files.example.com/a.js:1:1)",
+              "    at plus (git+file://files.example.com/a.js:1:1)",
+              "    at digit (1file://files.example.com/a.js:1:1)",
+              "    at ok (/srv/b.js:2:2)",
+            ].join("\n"),
+          }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [SECRET_PATH, SECRET_QUERY, "cdn.example.com", "files.example.com"],
+        frames: true,
+        stackAbsent: ["at fn", "at other", "at plus", "at digit"],
+        stackIncludes: ["at ok (/srv/b.js:2:2)"],
+      },
+      {
+        name: "a file:// call frame stays unchanged, with a second file:// location too",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              "    at fn (file:///srv/app/dist/a.js:12:34)",
+              "    at eval (eval at two (file:///srv/b.js:1:1), file:///srv/c.js:2:2)",
+            ].join("\n"),
+          }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [],
+        frames: true,
+        stackIncludes: [
+          "at fn (file:///srv/app/dist/a.js:12:34)",
+          "at eval (eval at two (file:///srv/b.js:1:1), file:///srv/c.js:2:2)",
+        ],
+      },
+      {
+        name: "a frame with file:// followed by an https URL with user info is dropped whole",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              `    at fn (file:///srv/a.js https://user${nonce}:${CREDENTIAL}@hooks.example.com/p:1:1)`,
+              "    at ok (/srv/b.js:2:2)",
+            ].join("\n"),
+          }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "/srv/a.js"],
+        frames: true,
+        stackAbsent: ["at fn"],
+        stackIncludes: ["at ok (/srv/b.js:2:2)"],
+      },
+      {
+        name: "a URL in the class name is cut at its ://",
+        thrown: () => Object.assign(new Error("x"), { name: `Upstream ${WEBHOOK_URL}` }),
+        logged: { errorClass: "Upstream https://[cut]", err: "x" },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
+        frames: true,
+      },
+      {
+        name: "a thrown string is cut at its ://",
+        thrown: () => `failed ${WEBHOOK_URL}`,
+        logged: { errorClass: "string", err: "failed https://[cut]" },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
+      },
+      {
+        name: "a thrown number: only its type",
+        thrown: () => 42,
+        logged: { errorClass: "number" },
+        absent: [],
+      },
+      {
+        name: "a thrown plain object: message and code, never its other properties",
+        thrown: () => ({ message: `x ${WEBHOOK_URL}`, code: "E_X", body: OTHER_VALUE }),
+        logged: { errorClass: "Object", err: "x https://[cut]", code: "E_X" },
+        absent: [SECRET_PATH, SECRET_QUERY, OTHER_VALUE],
+      },
+      {
+        name: "a thrown object without a prototype: class falls back to object, message and code stay",
+        thrown: () => Object.assign(Object.create(null) as object, { message: "x", code: "E_X" }),
+        logged: { errorClass: "object", err: "x", code: "E_X" },
+        absent: [],
+      },
+      {
+        name: "a numeric code is logged as text",
+        thrown: () => Object.assign(new Error("x"), { code: 42 }),
+        logged: { errorClass: "Error", code: "42", err: "x" },
+        absent: [],
+        frames: true,
+      },
+      {
+        name: "a :// in the code is cut",
+        thrown: () =>
+          Object.assign(new Error("x"), { code: `E_UP https://hooks.example.com/${SECRET_PATH}` }),
+        logged: { errorClass: "Error", code: "E_UP https://[cut]", err: "x" },
+        absent: [SECRET_PATH, "hooks.example.com"],
+        frames: true,
+      },
+      {
+        name: "an empty name falls back to the constructor name",
+        thrown: () => Object.assign(new Error("x"), { name: "" }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [],
+        frames: true,
+      },
+      {
+        name: "a message that is not a string is not logged",
+        thrown: () => Object.assign(new Error("x"), { message: 42 }),
+        logged: { errorClass: "Error" },
+        absent: [],
+        frames: true,
+      },
+      {
+        name: "a URIError from a malformed invite path logs no message, so not the token",
+        send: () => ownAgent.post(`/api/v1/invites/${INVITE_TOKEN}%/accept`),
+        logged: { errorClass: "URIError" },
+        absent: [INVITE_TOKEN, "Failed to decode param"],
+        frames: true,
+      },
+      {
+        name: "a thrown value whose getter throws: the handler still answers",
+        thrown: () => throwingGetter,
+        logged: { errorClass: "unknown" },
+        absent: [],
+      },
+      {
+        name: "a body-parser SyntaxError: its raw body (err.body) is not logged",
+        send: () =>
+          ownAgent.post("/api/v1/auth/login").set("Content-Type", "application/json").send(rawBadJson),
+        logged: { errorClass: "SyntaxError", err: expect.stringContaining("JSON") as unknown as string },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
+        frames: true,
+        stackAbsent: ["SyntaxError", "in JSON at position"],
+      },
+    ];
+
+    it.each(rows)("$name", async (row) => {
+      let req: supertest.Test;
+      if (row.send) {
+        req = row.send();
+      } else {
+        mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+        mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+          id: "member-1",
+          teamId: "t1",
+          userId: "user-1",
+          role: "MEMBER",
+          joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+        });
+        mockedPrisma.alertSubscription.findMany.mockRejectedValueOnce(await row.thrown!());
+        req = ownAgent.get("/api/v1/subscriptions?teamId=t1").set("Authorization", "Bearer sess_admin");
+      }
+
+      const res = await req;
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: "Internal server error" });
+      const calls = childLog.error.mock.calls.filter((call) => call[1] === "Unhandled error");
+      expect(calls).toHaveLength(1);
+      const fields = calls[0][0] as Record<string, unknown>;
+      expect({ errorClass: fields.errorClass, code: fields.code, err: fields.err }).toEqual({
+        code: undefined,
+        err: undefined,
+        ...row.logged,
+      });
+      // The request id of X-Request-Id, which the access log line carries too;
+      // a body the parser rejects never reaches the layer that sets it.
+      expect(fields.requestId).toBe(res.headers["x-request-id"]);
+      if (!row.send) expect(fields.requestId).toEqual(expect.any(String));
+      const serialised = JSON.stringify(calls[0]);
+      for (const text of row.absent) expect(serialised).not.toContain(text);
+      if (row.frames) {
+        const stack = fields.stack as string;
+        expect(stack).not.toBe("");
+        for (const line of stack.split("\n")) expect(line).toMatch(/^\s+at /);
+        for (const text of row.stackAbsent ?? []) expect(stack).not.toContain(text);
+        for (const text of row.stackIncludes ?? []) expect(stack).toContain(text);
+      } else {
+        expect(fields.stack).toBeUndefined();
+      }
+    });
+
+    // Express treats next(null) and next(undefined) as "no error", so these
+    // two cannot reach the handler through a route; the helper's answer for
+    // them is pinned directly.
+    it.each([
+      { name: "null", thrown: null, expected: { errorClass: "object" } },
+      { name: "undefined", thrown: undefined, expected: { errorClass: "undefined" } },
+    ])("a thrown $name: only its type", ({ thrown, expected }) => {
+      expect(describeUnhandledError(thrown)).toEqual(expected);
     });
   });
 

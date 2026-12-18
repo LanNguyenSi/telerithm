@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { apiRouter, hasValidMetricsToken } from "./api/rest/router.js";
 import { config } from "./config/index.js";
 import { createChildLogger } from "./logger.js";
+import { describeUnhandledError } from "./utils/error-log.js";
 import { httpRequestsTotal, httpRequestDuration, registry } from "./metrics/index.js";
 import swaggerUi from "swagger-ui-express";
 import { openApiSpec } from "./api/openapi.js";
@@ -134,8 +135,25 @@ export function createApp() {
   app.use("/api/v1", apiRouter);
 
   // 2.6 — Central error handler (must be after routes)
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    log.error({ err: err.message, stack: err.stack }, "Unhandled error");
+  // The log line never carries the arguments of a Prisma call (a validation
+  // error prints them, a subscription's webhook URL among them), the raw path
+  // parameter of a URIError, or anything after a literal `://`:
+  // describeUnhandledError logs the class name and the call frames of those two
+  // classes without a message, and cuts every other text at its first `://`
+  // (scheme kept, the rest dropped). Limits: an escaped or percent-encoded URL
+  // and one with a single slash are not recognised, a `file://` frame is logged
+  // as it is, and an indented `at ...` line of an unusual stack header can come
+  // back as a frame, or real frames are lost (the cases are in error-log.ts).
+  // The error object itself is never logged (a body-parser SyntaxError carries
+  // the raw body).
+  // requestId is the one the access log line and X-Request-Id carry; an error
+  // thrown before the metrics middleware (an unparseable JSON body) has none.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const requestId = res.getHeader("X-Request-Id");
+    log.error(
+      { requestId: typeof requestId === "string" ? requestId : undefined, ...describeUnhandledError(err) },
+      "Unhandled error",
+    );
     res.status(500).json({ error: "Internal server error" });
   });
 
