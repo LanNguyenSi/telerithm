@@ -135,14 +135,17 @@ export function createApp() {
   app.use("/api/v1", apiRouter);
 
   // 2.6 — Central error handler (must be after routes)
-  // The log line never carries what the failing code was called with: a Prisma
-  // validation error prints its call arguments (a subscription's webhook URL,
-  // say) into message and stack, so describeUnhandledError logs its class name
-  // and call frames only (a URIError, whose message holds the raw path
-  // parameter, is treated the same way), cuts a URL written literally in any
-  // other message down to scheme and host (the rest of that message goes with
-  // it), and keeps the message out of the stack. The error object itself is
-  // never logged (a body-parser SyntaxError carries the raw body).
+  // The log line never carries the arguments of a Prisma call (a validation
+  // error prints them, a subscription's webhook URL among them), the raw path
+  // parameter of a URIError, or anything after a literal `://`:
+  // describeUnhandledError logs the class name and the call frames of those two
+  // classes without a message, and cuts every other text at its first `://`
+  // (scheme kept, the rest dropped). Limits: an escaped or percent-encoded URL
+  // and one with a single slash are not recognised, a `file://` frame is logged
+  // as it is, and an indented `at ...` line can come back as a frame when the
+  // message was shortened after the stack was read or the error has an empty
+  // name. The error object itself is never logged (a body-parser SyntaxError
+  // carries the raw body).
   // requestId is the one the access log line and X-Request-Id carry; an error
   // thrown before the metrics middleware (an unparseable JSON body) has none.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

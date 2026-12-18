@@ -536,7 +536,9 @@ describe("API Routes", () => {
     it("names the failed dependency in checks with a valid METRICS_TOKEN when degraded", async () => {
       mockedConfig.metricsToken = METRICS_TEST_TOKEN;
       mockedPrisma.$queryRaw.mockRejectedValueOnce(new Error("postgres unavailable"));
-      const res = await app.get("/api/v1/health").set("Authorization", `Bearer ${METRICS_TEST_TOKEN}`);
+      const res = await app
+        .get("/api/v1/health")
+        .set("Authorization", `Bearer ${METRICS_TEST_TOKEN}`);
       expect(res.status).toBe(503);
       expect(res.body.status).toBe("degraded");
       expect(res.body.checks).toEqual({ postgres: "error", clickhouse: "ok", redis: "ok" });
@@ -1159,6 +1161,7 @@ describe("API Routes", () => {
     void unindentedLineAfterMessageChange.stack;
     unindentedLineAfterMessageChange.message = "changed";
     const INVITE_TOKEN = `invitesecret${nonce}`;
+    const CREDENTIAL = `credential${nonce}`;
     const throwingGetter = Object.defineProperty({}, "message", {
       get() {
         throw new Error("getter");
@@ -1220,90 +1223,73 @@ describe("API Routes", () => {
         frames: true,
       },
       {
-        name: "a URL in a message keeps scheme, host and port; path, query, fragment and the text after it are gone",
+        name: "a URL in a message: the text ends at the first ://, no host, port, path or text behind it",
         thrown: () =>
           new Error(
             `upstream https://hooks.example.com:8443/${SECRET_PATH}?t=${SECRET_QUERY}#frag failed (HTTP://Other.Example.org/x).`,
           ),
-        logged: { errorClass: "Error", err: "upstream https://hooks.example.com:8443" },
-        absent: [SECRET_PATH, SECRET_QUERY, "frag", "failed", "/x"],
+        logged: { errorClass: "Error", err: "upstream https://[cut]" },
+        absent: [
+          SECRET_PATH,
+          SECRET_QUERY,
+          "hooks.example.com",
+          "8443",
+          "frag",
+          "failed",
+          "Other.Example.org",
+        ],
         frames: true,
       },
       {
-        name: "a bracketed IPv6 host with a port is kept",
-        thrown: () => new Error(`refused http://[2001:db8::1]:8443/${SECRET_PATH}`),
-        logged: { errorClass: "Error", err: "refused http://[2001:db8::1]:8443" },
-        absent: [SECRET_PATH],
-        frames: true,
-      },
-      {
-        name: "any scheme counts: a postgresql URL with credentials keeps neither user info nor host",
+        name: "a postgresql URL with credentials: the scheme stays, nothing else",
         thrown: () =>
           new Error(`Can't reach database server at postgresql://nobody:${OTHER_VALUE}@db.internal:5432/app`),
-        logged: { errorClass: "Error", err: "Can't reach database server at postgresql://[host]" },
+        logged: { errorClass: "Error", err: "Can't reach database server at postgresql://[cut]" },
         absent: [OTHER_VALUE, "nobody", "db.internal"],
         frames: true,
       },
       {
-        name: "user info makes the host uncertain, also when a space or a quote ends the part before the @",
+        name: "credentials before a host with the URL at character 1990 and the @ behind 2000: cut, then capped",
         thrown: () =>
           new Error(
-            `a https://${OTHER_VALUE} x:pw@hooks.example.com/p, b https://u'${SECRET_PATH}:pw@hooks.example.com/p`,
+            `${"a".repeat(1990)}https://user${nonce}:${CREDENTIAL}${"b".repeat(300)}@hooks.example.com/p`,
           ),
-        logged: { errorClass: "Error", err: "a https://[host]" },
-        absent: [OTHER_VALUE, SECRET_PATH, "hooks.example.com"],
+        logged: { errorClass: "Error", err: `${"a".repeat(1990)}https://[c` },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "bbbb"],
         frames: true,
       },
       {
-        name: "a host with a character outside letters, digits, dots and hyphens is not logged",
-        thrown: () => new Error(`bad https://ho_st${OTHER_VALUE}.example.com/${SECRET_PATH}`),
-        logged: { errorClass: "Error", err: "bad https://[host]" },
-        absent: [OTHER_VALUE, SECRET_PATH],
+        name: "the same through the Content-Encoding header of a real request",
+        send: () =>
+          ownAgent
+            .post("/api/v1/auth/login")
+            .set("Content-Type", "application/json")
+            .set(
+              "Content-Encoding",
+              `${"a".repeat(1960)}https://user${nonce}:${CREDENTIAL}${"b".repeat(300)}@hooks.example.com/p`,
+            )
+            .send("{}"),
+        logged: {
+          errorClass: "UnsupportedMediaTypeError",
+          err: `unsupported content encoding "${"a".repeat(1960)}https://[c`,
+        },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "bbbb"],
         frames: true,
       },
       {
-        name: "an apostrophe in the path ends nothing: the text after the host is gone",
-        thrown: () => new Error(`bad https://hooks.example.com/it's${SECRET_PATH}?t=${SECRET_QUERY} after`),
-        logged: { errorClass: "Error", err: "bad https://hooks.example.com" },
-        absent: [SECRET_PATH, SECRET_QUERY, "after"],
-        frames: true,
-      },
-      {
-        name: "a quoted URL with a space inside: the host before the space, nothing after",
-        thrown: () => new Error(`Failed to parse URL from 'https://hooks example.com/${SECRET_PATH}'`),
-        logged: { errorClass: "Error", err: "Failed to parse URL from 'https://hooks" },
-        absent: [SECRET_PATH, "example.com"],
-        frames: true,
-      },
-      ...[`'`, "`", `"`].map((quote) => ({
-        name: `a ${quote} right after the host ends it: user info or path behind it are not logged`,
-        thrown: () =>
-          new Error(`bad https://hooks.example.com${quote}${SECRET_PATH}?token=${SECRET_QUERY}${quote}`),
-        logged: { errorClass: "Error", err: "bad https://hooks.example.com" },
-        absent: [SECRET_PATH, SECRET_QUERY],
-        frames: true,
-      })),
-      {
-        name: "an angle bracket after the host makes it uncertain",
-        thrown: () => new Error(`bad <https://hooks.example.com>${SECRET_PATH}`),
-        logged: { errorClass: "Error", err: "bad <https://[host]" },
-        absent: [SECRET_PATH, "hooks.example.com"],
-        frames: true,
-      },
-      {
-        name: "a :// or a digit-only scheme in front of a URL does not hide it",
-        thrown: () => new Error(`://x 1://y https://hooks.example.com/${SECRET_PATH}`),
-        logged: { errorClass: "Error", err: "://x 1://y https://hooks.example.com" },
-        absent: [SECRET_PATH],
+        name: "a message longer than 2000 characters is cut off",
+        thrown: () => new Error("a".repeat(2500)),
+        logged: { errorClass: "Error", err: "a".repeat(2000) },
+        absent: ["a".repeat(2001)],
         frames: true,
       },
       {
         name: "frame-looking lines in a message do not come back through the stack",
-        thrown: () => new Error(`line one\n    at leak (https://evil.example.com/${SECRET_PATH}:1:1)`),
-        logged: { errorClass: "Error", err: "line one\n    at leak (https://evil.example.com" },
-        absent: [SECRET_PATH],
+        thrown: () => new Error(`line one\n    at leak (${SECRET_PATH}:1:1)`),
+        logged: { errorClass: "Error", err: `line one\n    at leak (${SECRET_PATH}:1:1)` },
+        absent: [],
         frames: true,
-        stackAbsent: ["line one", "leak"],
+        stackAbsent: ["line one", "leak", SECRET_PATH],
       },
       {
         name: "a message changed after construction: the old message lines stay out of the stack",
@@ -1314,15 +1300,12 @@ describe("API Routes", () => {
         stackAbsent: ["first", "second"],
       },
       {
-        name: "a URL in a call frame or in the class name keeps only its host",
-        thrown: () =>
-          Object.assign(new Error("x"), {
-            name: `Upstream ${WEBHOOK_URL}`,
-            stack: `Upstream: x\n    at fn (https://cdn.example.com/${SECRET_PATH}/app.js?k=${SECRET_QUERY}:1:1)`,
-          }),
-        logged: { errorClass: "Upstream https://hooks.example.com", err: "x" },
-        absent: [SECRET_PATH, SECRET_QUERY],
+        name: "an unindented at-line of the old message stays out of the stack after the message changed",
+        thrown: () => unindentedLineAfterMessageChange,
+        logged: { errorClass: "Error", err: "changed" },
+        absent: [SECRET_PATH],
         frames: true,
+        stackAbsent: ["leak", "first"],
       },
       {
         name: "a stack without a message header keeps all of its frames",
@@ -1334,10 +1317,59 @@ describe("API Routes", () => {
         stackIncludes: ["at one", "at two"],
       },
       {
-        name: "a thrown string is logged with its URLs cut down",
+        name: "a frame with an https URL, or with a scheme that merely ends in file, is dropped whole",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              `    at fn (https://cdn.example.com/${SECRET_PATH}/app.js?k=${SECRET_QUERY}:1:1)`,
+              "    at other (xfile://files.example.com/a.js:1:1)",
+              "    at ok (/srv/b.js:2:2)",
+            ].join("\n"),
+          }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [SECRET_PATH, SECRET_QUERY, "cdn.example.com", "files.example.com"],
+        frames: true,
+        stackAbsent: ["at fn", "at other"],
+        stackIncludes: ["at ok (/srv/b.js:2:2)"],
+      },
+      {
+        name: "a file:// call frame stays unchanged",
+        thrown: () =>
+          Object.assign(new Error("x"), { stack: "Error: x\n    at fn (file:///srv/app/dist/a.js:12:34)" }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [],
+        frames: true,
+        stackIncludes: ["at fn (file:///srv/app/dist/a.js:12:34)"],
+      },
+      {
+        name: "a frame with file:// followed by an https URL with user info is dropped whole",
+        thrown: () =>
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              `    at fn (file:///srv/a.js https://user${nonce}:${CREDENTIAL}@hooks.example.com/p:1:1)`,
+              "    at ok (/srv/b.js:2:2)",
+            ].join("\n"),
+          }),
+        logged: { errorClass: "Error", err: "x" },
+        absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "/srv/a.js"],
+        frames: true,
+        stackAbsent: ["at fn"],
+        stackIncludes: ["at ok (/srv/b.js:2:2)"],
+      },
+      {
+        name: "a URL in the class name is cut at its ://",
+        thrown: () => Object.assign(new Error("x"), { name: `Upstream ${WEBHOOK_URL}` }),
+        logged: { errorClass: "Upstream https://[cut]", err: "x" },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
+        frames: true,
+      },
+      {
+        name: "a thrown string is cut at its ://",
         thrown: () => `failed ${WEBHOOK_URL}`,
-        logged: { errorClass: "string", err: "failed https://hooks.example.com" },
-        absent: [SECRET_PATH, SECRET_QUERY],
+        logged: { errorClass: "string", err: "failed https://[cut]" },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
       },
       {
         name: "a thrown number: only its type",
@@ -1348,8 +1380,14 @@ describe("API Routes", () => {
       {
         name: "a thrown plain object: message and code, never its other properties",
         thrown: () => ({ message: `x ${WEBHOOK_URL}`, code: "E_X", body: OTHER_VALUE }),
-        logged: { errorClass: "Object", err: "x https://hooks.example.com", code: "E_X" },
+        logged: { errorClass: "Object", err: "x https://[cut]", code: "E_X" },
         absent: [SECRET_PATH, SECRET_QUERY, OTHER_VALUE],
+      },
+      {
+        name: "a thrown object without a prototype: class falls back to object, message and code stay",
+        thrown: () => Object.assign(Object.create(null) as object, { message: "x", code: "E_X" }),
+        logged: { errorClass: "object", err: "x", code: "E_X" },
+        absent: [],
       },
       {
         name: "a numeric code is logged as text",
@@ -1359,11 +1397,11 @@ describe("API Routes", () => {
         frames: true,
       },
       {
-        name: "a URL in the code is cut down to its host",
+        name: "a :// in the code is cut",
         thrown: () =>
           Object.assign(new Error("x"), { code: `E_UP https://hooks.example.com/${SECRET_PATH}` }),
-        logged: { errorClass: "Error", code: "E_UP https://hooks.example.com", err: "x" },
-        absent: [SECRET_PATH],
+        logged: { errorClass: "Error", code: "E_UP https://[cut]", err: "x" },
+        absent: [SECRET_PATH, "hooks.example.com"],
         frames: true,
       },
       {
@@ -1381,49 +1419,10 @@ describe("API Routes", () => {
         frames: true,
       },
       {
-        name: "a message longer than 2000 characters is cut off",
-        thrown: () => new Error("a".repeat(2500)),
-        logged: { errorClass: "Error", err: "a".repeat(2000) },
-        absent: ["a".repeat(2001)],
-        frames: true,
-      },
-      {
-        name: "an unindented at-line of the old message stays out of the stack after the message changed",
-        thrown: () => unindentedLineAfterMessageChange,
-        logged: { errorClass: "Error", err: "changed" },
-        absent: [SECRET_PATH],
-        frames: true,
-        stackAbsent: ["leak", "first"],
-      },
-      {
-        name: "a file:// call frame keeps its location",
-        thrown: () =>
-          Object.assign(new Error("x"), { stack: "Error: x\n    at fn (file:///srv/app/dist/a.js:12:34)" }),
-        logged: { errorClass: "Error", err: "x" },
-        absent: [],
-        frames: true,
-        stackIncludes: ["at fn (file:///srv/app/dist/a.js:12:34)"],
-      },
-      {
         name: "a URIError from a malformed invite path logs no message, so not the token",
         send: () => ownAgent.post(`/api/v1/invites/${INVITE_TOKEN}%/accept`),
         logged: { errorClass: "URIError" },
         absent: [INVITE_TOKEN, "Failed to decode param"],
-        frames: true,
-      },
-      {
-        name: "a Content-Encoding header of https:// and a long punctuation run: host placeholder, bounded text",
-        send: () =>
-          ownAgent
-            .post("/api/v1/auth/login")
-            .set("Content-Type", "application/json")
-            .set("Content-Encoding", `https://${"!".repeat(3000)}a`)
-            .send("{}"),
-        logged: {
-          errorClass: "UnsupportedMediaTypeError",
-          err: 'unsupported content encoding "https://[host]',
-        },
-        absent: ["!!!!"],
         frames: true,
       },
       {
@@ -3741,9 +3740,7 @@ describe("API Routes", () => {
     it("redacts access_token=, authorization= and a mixed-case X-Auth-Token= from the access log line of GET /metrics", async () => {
       mockedConfig.metricsToken = METRICS_TEST_TOKEN;
       childLog.info.mockClear();
-      await app.get(
-        "/metrics?access_token=query-secret-1&authorization=Bearer%20query-secret-2&X-Auth-Token=query-secret-3",
-      );
+      await app.get("/metrics?access_token=query-secret-1&authorization=Bearer%20query-secret-2&X-Auth-Token=query-secret-3");
 
       await vi.waitFor(() => {
         const lines = childLog.info.mock.calls
@@ -4548,10 +4545,7 @@ describe("API Routes", () => {
       expect(res.text).not.toContain(TOKEN);
       // The details go to the server log: the router logger was called with
       // the error, and the invite token is not part of what was logged.
-      expect(childLog.error).toHaveBeenCalledWith(
-        expect.objectContaining({ err: unexpected }),
-        expect.any(String),
-      );
+      expect(childLog.error).toHaveBeenCalledWith(expect.objectContaining({ err: unexpected }), expect.any(String));
       for (const call of childLog.error.mock.calls) {
         expect(JSON.stringify(call)).not.toContain(TOKEN);
       }
@@ -4609,12 +4603,8 @@ describe("API Routes", () => {
       {
         name: "email-restricted invite for another user",
         seed: () => {
-          mockedPrisma.teamInvite.findUnique.mockResolvedValueOnce(
-            makeAcceptInvite({ email: "target@team-a.com" }),
-          );
-          mockedPrisma.user.findUnique.mockResolvedValueOnce(
-            makeUser({ id: "user-9", email: "someone-else@x.com" }),
-          );
+          mockedPrisma.teamInvite.findUnique.mockResolvedValueOnce(makeAcceptInvite({ email: "target@team-a.com" }));
+          mockedPrisma.user.findUnique.mockResolvedValueOnce(makeUser({ id: "user-9", email: "someone-else@x.com" }));
         },
         message: "Invite is for a different email",
       },
@@ -4847,9 +4837,7 @@ describe("API Routes", () => {
     }
 
     const get = (qs: string) =>
-      timelineApp
-        .get(`/api/v1/alerts/incidents/inc-1/timeline${qs}`)
-        .set("Authorization", "Bearer sess_admin");
+      timelineApp.get(`/api/v1/alerts/incidents/inc-1/timeline${qs}`).set("Authorization", "Bearer sess_admin");
 
     function timelineEvent(id: string, createdAt: string) {
       return {
@@ -4876,7 +4864,10 @@ describe("API Routes", () => {
         where: {
           incidentId: "inc-1",
           incident: { rule: { teamId: "t1" } },
-          OR: [{ createdAt: { gt: createdAt } }, { AND: [{ createdAt }, { id: { gt: id } }] }],
+          OR: [
+            { createdAt: { gt: createdAt } },
+            { AND: [{ createdAt }, { id: { gt: id } }] },
+          ],
         },
       });
     }
@@ -4942,9 +4933,7 @@ describe("API Routes", () => {
 
     it("a cursor resumes after its row and the short page ends with nextCursor null", async () => {
       openTimeline();
-      mockedPrisma.incidentEvent.findMany.mockResolvedValueOnce([
-        timelineEvent("ev-3", "2026-01-03T00:00:00.000Z"),
-      ]);
+      mockedPrisma.incidentEvent.findMany.mockResolvedValueOnce([timelineEvent("ev-3", "2026-01-03T00:00:00.000Z")]);
       const cursor = encodeCursor("inc-1", new Date("2026-01-02T00:00:00.000Z"), "ev-2");
 
       const res = await get(`?limit=2&cursor=${cursor}`);
@@ -5007,18 +4996,21 @@ describe("API Routes", () => {
       ["+275760-09-13T00:00:00.000Z"],
       ["+010000-01-01T00:00:00.000Z"],
       ["1969-12-31T23:59:59.999Z"],
-    ])("a cursor with the out-of-range timestamp %s answers 400 before any query", async (timestamp) => {
-      openTimeline();
+    ])(
+      "a cursor with the out-of-range timestamp %s answers 400 before any query",
+      async (timestamp) => {
+        openTimeline();
 
-      // These parse and round-trip, but the year range (1970 to 9999)
-      // refuses them before the query: extended years make the database
-      // driver throw, and the two edge rows pin both bounds exactly.
-      const res = await get(`?cursor=${rawCursor("inc-1", timestamp, "x")}`);
+        // These parse and round-trip, but the year range (1970 to 9999)
+        // refuses them before the query: extended years make the database
+        // driver throw, and the two edge rows pin both bounds exactly.
+        const res = await get(`?cursor=${rawCursor("inc-1", timestamp, "x")}`);
 
-      expect(res.status).toBe(400);
-      expect(res.body).toEqual({ error: "Invalid cursor" });
-      expect(mockedPrisma.incidentEvent.findMany).not.toHaveBeenCalled();
-    });
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ error: "Invalid cursor" });
+        expect(mockedPrisma.incidentEvent.findMany).not.toHaveBeenCalled();
+      },
+    );
 
     it("an undecodable cursor answers 400 before any query", async () => {
       openTimeline();
@@ -5040,21 +5032,22 @@ describe("API Routes", () => {
       expect(mockedPrisma.incidentEvent.findMany).not.toHaveBeenCalled();
     });
 
-    it.each([["0"], ["-1"], ["1.5"], ["abc"], [""]])("limit=%s answers 400 before any query", async (raw) => {
-      openTimeline();
+    it.each([["0"], ["-1"], ["1.5"], ["abc"], [""]])(
+      "limit=%s answers 400 before any query",
+      async (raw) => {
+        openTimeline();
 
-      const res = await get(`?limit=${raw}`);
+        const res = await get(`?limit=${raw}`);
 
-      expect(res.status).toBe(400);
-      expect(res.body).toEqual({ error: "limit must be a positive integer" });
-      expect(mockedPrisma.incidentEvent.findMany).not.toHaveBeenCalled();
-    });
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ error: "limit must be a positive integer" });
+        expect(mockedPrisma.incidentEvent.findMany).not.toHaveBeenCalled();
+      },
+    );
 
     it("a VIEWER member of the incident's team still reads it", async () => {
       openTimeline("VIEWER");
-      mockedPrisma.incidentEvent.findMany.mockResolvedValueOnce([
-        timelineEvent("ev-1", "2026-01-01T00:00:00.000Z"),
-      ]);
+      mockedPrisma.incidentEvent.findMany.mockResolvedValueOnce([timelineEvent("ev-1", "2026-01-01T00:00:00.000Z")]);
 
       const res = await get("");
 
@@ -7137,18 +7130,15 @@ describe("API Routes", () => {
       expect(explainSpy).toHaveBeenCalledTimes(1);
     });
 
-    it.each(["facets", "histogram", "patterns"])(
-      "POST /logs/%s rejects a query over the maximum",
-      async (route) => {
-        mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
-        const res = await app
-          .post(`/api/v1/logs/${route}`)
-          .set("Authorization", "Bearer sess_admin")
-          .send({ teamId: "t1", query: queryOver });
-        expect(res.status).toBe(400);
-        expect(res.body.error.fieldErrors.query).toBeDefined();
-      },
-    );
+    it.each(["facets", "histogram", "patterns"])("POST /logs/%s rejects a query over the maximum", async (route) => {
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      const res = await app
+        .post(`/api/v1/logs/${route}`)
+        .set("Authorization", "Bearer sess_admin")
+        .send({ teamId: "t1", query: queryOver });
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.query).toBeDefined();
+    });
 
     it("a ~9 MB search query is rejected without reaching queryService.search", async () => {
       const searchSpy = vi.spyOn(QueryService.prototype, "search");
@@ -7264,7 +7254,7 @@ describe("API Routes", () => {
       ["omitted", undefined],
       ["empty", ""],
       ["whitespace-only", "   "],
-    ])('still names the copy "<name> (copy)" for a %s name', async (_label, name) => {
+    ])("still names the copy \"<name> (copy)\" for a %s name", async (_label, name) => {
       asMember();
       mockedPrisma.logView.findUnique.mockResolvedValueOnce(view({ name: "Team view" }));
       mockedPrisma.logView.create.mockResolvedValueOnce(view({ id: "copy", name: "Team view (copy)" }));
