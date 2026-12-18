@@ -22,9 +22,10 @@
 // single slash, is not recognised and passes unchanged. A `file://` frame is
 // logged as it is. The header skip counts the lines of the current message, so
 // a stack whose header has another line count (a message changed after the
-// stack was read, an empty name, a line break in the class name, a message
-// that is not a string) can bring an indented `at ...` line of the header back
-// as a frame, or lose real frames.
+// stack was read, a line break in the class name, a message that is not a
+// string) can bring an indented `at ...` line of the header back as a frame,
+// or lose real frames. With an empty name the header is the message alone, and
+// a first line that looks like a frame turns the skip off.
 
 const NO_MESSAGE_CLASSES = new Set(["PrismaClientValidationError", "URIError"]);
 
