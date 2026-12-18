@@ -1,6 +1,7 @@
 import type { Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
+import { PrismaClient } from "@prisma/client";
 import { ChannelConfigError, ChannelHttpError } from "../../src/services/notification/channels/errors.js";
 
 // Hoisted so the vi.mock factory below (itself hoisted above imports) can
@@ -1099,6 +1100,227 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(404);
       expect(res.body.error).toBe("Subscription not found");
+    });
+  });
+
+  describe("the unhandled-error log line", () => {
+    // Every row fails a real route (GET /subscriptions: the rejection comes
+    // from the subscription read) or the body parser, and reads what the
+    // central error handler logged. Own app: the shared one sits close to the
+    // global limiter's budget.
+    const nonce = Math.random().toString(36).slice(2, 10);
+    const SECRET_PATH = `pathsecret${nonce}`;
+    const SECRET_QUERY = `querysecret${nonce}`;
+    const OTHER_VALUE = `othervalue${nonce}`;
+    // The secrets are only ever spliced in at run time, so a source line that
+    // the Prisma error format prints from this file cannot contain one.
+    const WEBHOOK_URL = `https://hooks.example.com/services/${SECRET_PATH}?token=${SECRET_QUERY}`;
+
+    let ownAgent: supertest.Agent;
+    let ownServer: Server;
+
+    beforeAll(async () => {
+      ({ agent: ownAgent, server: ownServer } = await listenOwnApp());
+    });
+
+    afterAll(async () => {
+      if (ownServer) await closeServer(ownServer);
+    });
+
+    // The error the real Prisma client throws, client side and before any
+    // connection, for a subscription create whose config holds one value that
+    // cannot be serialised next to the webhook URL.
+    async function realPrismaValidationError(errorFormat?: "minimal"): Promise<Error> {
+      const client = new PrismaClient({
+        datasourceUrl: "postgresql://nobody:nothing@127.0.0.1:1/none",
+        ...(errorFormat ? { errorFormat } : {}),
+      });
+      try {
+        await client.alertSubscription.create({
+          data: {
+            userId: "user-1",
+            teamId: "t1",
+            channel: "WEBHOOK",
+            config: { url: WEBHOOK_URL, note: OTHER_VALUE, unserialisable: () => 1 } as never,
+          },
+        });
+      } catch (err) {
+        return err as Error;
+      } finally {
+        await client.$disconnect();
+      }
+      throw new Error("the Prisma client accepted the call");
+    }
+
+    const messageChangedAfterConstruction = new Error(`first\nsecond ${SECRET_PATH}`);
+    messageChangedAfterConstruction.message = "changed";
+    const throwingGetter = Object.defineProperty({}, "message", {
+      get() {
+        throw new Error("getter");
+      },
+    });
+
+    const rawBadJson = `{"url":"${WEBHOOK_URL}","pad":"${"x".repeat(200)}", oops}`;
+
+    interface Row {
+      name: string;
+      // What the subscription read rejects with, or the request to send instead.
+      thrown?: () => unknown | Promise<unknown>;
+      send?: () => supertest.Test;
+      // The fields that identify the error; err and code are absent unless named.
+      logged: { errorClass: string; err?: string; code?: string };
+      // Strings that must appear nowhere in the logged call.
+      absent: string[];
+      // True when the thrown value is an Error whose stack the line must reduce to frames.
+      frames?: boolean;
+      // Strings of the message that must not come back through the stack.
+      stackAbsent?: string[];
+    }
+
+    const rows: Row[] = [
+      {
+        name: "a real Prisma validation error (default format): class and frames, no message",
+        thrown: () => realPrismaValidationError(),
+        logged: { errorClass: "PrismaClientValidationError" },
+        absent: [WEBHOOK_URL, SECRET_PATH, SECRET_QUERY, OTHER_VALUE, "hooks.example.com", "invocation"],
+        frames: true,
+      },
+      {
+        name: "a real Prisma validation error (minimal format): class and frames, no message",
+        thrown: () => realPrismaValidationError("minimal"),
+        logged: { errorClass: "PrismaClientValidationError" },
+        absent: [WEBHOOK_URL, SECRET_PATH, SECRET_QUERY, OTHER_VALUE, "hooks.example.com", "invocation"],
+        frames: true,
+      },
+      {
+        name: "an ordinary error without a URL: message unchanged",
+        thrown: () => new Error("connection reset by peer"),
+        logged: { errorClass: "Error", err: "connection reset by peer" },
+        absent: [],
+        frames: true,
+        stackAbsent: ["connection reset"],
+      },
+      {
+        name: "an error with a code: the code is logged",
+        thrown: () => Object.assign(new Error("Unique constraint failed on the fields: (`email`)"), { code: "P2002" }),
+        logged: { errorClass: "Error", code: "P2002", err: "Unique constraint failed on the fields: (`email`)" },
+        absent: [],
+        frames: true,
+      },
+      {
+        name: "URLs in a message keep scheme and host (user info, port, path, query, fragment, trailing punctuation)",
+        thrown: () =>
+          new Error(
+            `upstream https://svc:${OTHER_VALUE}@hooks.example.com:8443/${SECRET_PATH}?t=${SECRET_QUERY}#frag failed (HTTP://Other.Example.org/x).`,
+          ),
+        logged: {
+          errorClass: "Error",
+          err: "upstream https://hooks.example.com:8443 failed (http://other.example.org).",
+        },
+        absent: [OTHER_VALUE, SECRET_PATH, SECRET_QUERY, "frag", "/x"],
+        frames: true,
+      },
+      {
+        name: "a URL that does not parse becomes a placeholder",
+        thrown: () => new Error(`bad https://[::1/${SECRET_PATH} broken`),
+        logged: { errorClass: "Error", err: "bad [url] broken" },
+        absent: [SECRET_PATH],
+        frames: true,
+      },
+      {
+        name: "frame-looking lines in a message do not come back through the stack",
+        thrown: () => new Error(`line one\n    at leak (https://evil.example.com/${SECRET_PATH}:1:1)`),
+        logged: { errorClass: "Error", err: "line one\n    at leak (https://evil.example.com)" },
+        absent: [SECRET_PATH],
+        frames: true,
+        stackAbsent: ["line one", "leak"],
+      },
+      {
+        name: "a message changed after construction: the old message lines stay out of the stack",
+        thrown: () => messageChangedAfterConstruction,
+        logged: { errorClass: "Error", err: "changed" },
+        absent: [SECRET_PATH],
+        frames: true,
+        stackAbsent: ["first", "second"],
+      },
+      {
+        name: "a thrown string is logged with its URLs cut down",
+        thrown: () => `failed ${WEBHOOK_URL}`,
+        logged: { errorClass: "string", err: "failed https://hooks.example.com" },
+        absent: [SECRET_PATH, SECRET_QUERY],
+      },
+      {
+        name: "a thrown number: only its type",
+        thrown: () => 42,
+        logged: { errorClass: "number" },
+        absent: [],
+      },
+      {
+        name: "a thrown plain object: message and code, never its other properties",
+        thrown: () => ({ message: `x ${WEBHOOK_URL}`, code: "E_X", body: OTHER_VALUE }),
+        logged: { errorClass: "Object", err: "x https://hooks.example.com", code: "E_X" },
+        absent: [SECRET_PATH, SECRET_QUERY, OTHER_VALUE],
+      },
+      {
+        name: "a thrown value whose getter throws: the handler still answers",
+        thrown: () => throwingGetter,
+        logged: { errorClass: "unknown" },
+        absent: [],
+      },
+      {
+        name: "a body-parser SyntaxError: its raw body (err.body) is not logged",
+        send: () =>
+          ownAgent.post("/api/v1/auth/login").set("Content-Type", "application/json").send(rawBadJson),
+        logged: { errorClass: "SyntaxError", err: expect.stringContaining("JSON") as unknown as string },
+        absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
+        frames: true,
+        stackAbsent: ["SyntaxError", "in JSON at position"],
+      },
+    ];
+
+    it.each(rows)("$name", async (row) => {
+      let req: supertest.Test;
+      if (row.send) {
+        req = row.send();
+      } else {
+        mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+        mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+          id: "member-1",
+          teamId: "t1",
+          userId: "user-1",
+          role: "MEMBER",
+          joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+        });
+        mockedPrisma.alertSubscription.findMany.mockRejectedValueOnce(await row.thrown!());
+        req = ownAgent.get("/api/v1/subscriptions?teamId=t1").set("Authorization", "Bearer sess_admin");
+      }
+
+      const res = await req;
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: "Internal server error" });
+      const calls = childLog.error.mock.calls.filter((call) => call[1] === "Unhandled error");
+      expect(calls).toHaveLength(1);
+      const fields = calls[0][0] as Record<string, unknown>;
+      expect({ errorClass: fields.errorClass, code: fields.code, err: fields.err }).toEqual({
+        code: undefined,
+        err: undefined,
+        ...row.logged,
+      });
+      // The request id of X-Request-Id, which the access log line carries too;
+      // a body the parser rejects never reaches the layer that sets it.
+      expect(fields.requestId).toBe(res.headers["x-request-id"]);
+      if (!row.send) expect(fields.requestId).toEqual(expect.any(String));
+      const serialised = JSON.stringify(calls[0]);
+      for (const text of row.absent) expect(serialised).not.toContain(text);
+      if (row.frames) {
+        const stack = fields.stack as string;
+        expect(stack).not.toBe("");
+        for (const line of stack.split("\n")) expect(line).toMatch(/^\s+at /);
+        for (const text of row.stackAbsent ?? []) expect(stack).not.toContain(text);
+      } else {
+        expect(fields.stack).toBeUndefined();
+      }
     });
   });
 

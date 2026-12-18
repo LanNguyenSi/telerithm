@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { apiRouter, hasValidMetricsToken } from "./api/rest/router.js";
 import { config } from "./config/index.js";
 import { createChildLogger } from "./logger.js";
+import { describeUnhandledError } from "./utils/error-log.js";
 import { httpRequestsTotal, httpRequestDuration, registry } from "./metrics/index.js";
 import swaggerUi from "swagger-ui-express";
 import { openApiSpec } from "./api/openapi.js";
@@ -134,8 +135,20 @@ export function createApp() {
   app.use("/api/v1", apiRouter);
 
   // 2.6 — Central error handler (must be after routes)
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    log.error({ err: err.message, stack: err.stack }, "Unhandled error");
+  // The log line never carries what the failing code was called with: a Prisma
+  // validation error prints its call arguments (a subscription's webhook URL,
+  // say) into message and stack, so describeUnhandledError logs its class name
+  // and call frames only, cuts every http(s) URL in any other message down to
+  // scheme and host, and keeps the message out of the stack. The error object
+  // itself is never logged (a body-parser SyntaxError carries the raw body).
+  // requestId is the one the access log line and X-Request-Id carry; an error
+  // thrown before the metrics middleware (an unparseable JSON body) has none.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const requestId = res.getHeader("X-Request-Id");
+    log.error(
+      { requestId: typeof requestId === "string" ? requestId : undefined, ...describeUnhandledError(err) },
+      "Unhandled error",
+    );
     res.status(500).json({ error: "Internal server error" });
   });
 
