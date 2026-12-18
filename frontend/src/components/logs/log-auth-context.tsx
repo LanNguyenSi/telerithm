@@ -19,7 +19,7 @@ export function canManageSharedViews(role: TeamWithRole["role"]): boolean {
   return role === "OWNER" || role === "ADMIN";
 }
 
-export const SHARED_VIEWS_REASON = "Nur Team-Owner und Admins können Ansichten teilen oder als Standard setzen.";
+export const SHARED_VIEWS_REASON = "Only team owners and admins can share views or set them as the default.";
 
 export const LogAuthProvider = LogAuthCtx.Provider;
 

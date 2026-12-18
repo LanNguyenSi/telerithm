@@ -60,7 +60,7 @@ describe("Dialog focus on open", () => {
     render(<ConfirmHarness />);
     openFrom("Remove");
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Abbrechen" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
   });
 
   it("keeps the input focus of the prompt variant", () => {
@@ -74,7 +74,7 @@ describe("Dialog focus on open", () => {
   it("keeps the input focus of the save-view variant", () => {
     render(<PromptHarness />);
     openFrom("Save view");
-    expect(document.activeElement).toBe(screen.getByPlaceholderText("Name der Ansicht"));
+    expect(document.activeElement).toBe(screen.getByPlaceholderText("View name"));
   });
 });
 
@@ -90,14 +90,14 @@ describe("Dialog focus restore on close", () => {
 
   it("returns focus to the opener on Cancel", async () => {
     const opener = await opened();
-    fireEvent.click(screen.getByRole("button", { name: "Abbrechen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(dialogEl()).toBeNull();
     expect(document.activeElement).toBe(opener);
   });
 
   it("returns focus to the opener on Confirm", async () => {
     const opener = await opened();
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(dialogEl()).toBeNull();
     expect(document.activeElement).toBe(opener);
   });
@@ -121,7 +121,7 @@ describe("Dialog focus restore on close", () => {
     await opened();
     fireEvent.click(screen.getByRole("dialog"));
     expect(dialogEl()).not.toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Abbrechen" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
   });
 
   it("restores focus to the prompt opener after Enter confirms", () => {
@@ -157,7 +157,7 @@ describe("Dialog focus restore on close", () => {
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
     const ancestor = opener.parentElement as HTMLElement;
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await act(async () => {});
     expect(dialogEl()).toBeNull();
     expect(opener.isConnected).toBe(false);
@@ -180,7 +180,7 @@ describe("Dialog focus restore on close", () => {
         <Dialog open variant="confirm" title="Sure?" onClose={vi.fn()} onConfirm={vi.fn()} />
       </div>,
     );
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Abbrechen" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     rerender(
       <div>
         <button type="button">Opener</button>
@@ -198,7 +198,7 @@ describe("Dialog focus restore on close", () => {
       </div>
     );
     const { rerender } = render(tree(vi.fn()));
-    const confirmBtn = screen.getByRole("button", { name: "Bestätigen" });
+    const confirmBtn = screen.getByRole("button", { name: "Confirm" });
     confirmBtn.focus();
     rerender(tree(vi.fn()));
     rerender(tree(vi.fn()));
@@ -212,8 +212,8 @@ describe("Dialog Tab trap", () => {
     openFrom("Remove");
     await screen.findByRole("dialog");
     return {
-      cancel: screen.getByRole("button", { name: "Abbrechen" }),
-      confirm: screen.getByRole("button", { name: "Bestätigen" }),
+      cancel: screen.getByRole("button", { name: "Cancel" }),
+      confirm: screen.getByRole("button", { name: "Confirm" }),
     };
   }
 
@@ -250,8 +250,8 @@ describe("Dialog Tab trap", () => {
   it("wraps across the input, checkboxes and buttons of the save-view variant", () => {
     render(<PromptHarness />);
     openFrom("Save view");
-    const input = screen.getByPlaceholderText("Name der Ansicht");
-    const confirm = screen.getByRole("button", { name: "Speichern" });
+    const input = screen.getByPlaceholderText("View name");
+    const confirm = screen.getByRole("button", { name: "Save" });
     confirm.focus();
     fireEvent.keyDown(document, { key: "Tab" });
     expect(document.activeElement).toBe(input);
@@ -270,12 +270,12 @@ describe("Dialog Tab trap", () => {
         onConfirm={vi.fn()}
       />,
     );
-    const input = screen.getByPlaceholderText("Name der Ansicht");
-    screen.getByRole("button", { name: "Speichern" }).focus();
+    const input = screen.getByPlaceholderText("View name");
+    screen.getByRole("button", { name: "Save" }).focus();
     fireEvent.keyDown(document, { key: "Tab" });
     expect(document.activeElement).toBe(input);
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Speichern" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save" }));
   });
 
   it("does not intercept Tab while closed", () => {
@@ -318,7 +318,7 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
     const region = screen.getByTestId("region");
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(document.activeElement).toBe(opener);
     await waitFor(() => expect(opener.isConnected).toBe(false));
     await act(async () => {});
@@ -330,7 +330,7 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
     render(<ConfirmHarness />);
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(document.activeElement).toBe(opener);
     const other = document.createElement("p");
     act(() => {
@@ -346,7 +346,7 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
     const region = screen.getByTestId("region");
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     const other = screen.getByRole("button", { name: "Other" });
     other.focus();
     await waitFor(() => expect(opener.isConnected).toBe(false));
@@ -360,7 +360,7 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
     const main = document.querySelector("main") as HTMLElement;
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(opener.isConnected).toBe(false));
     await act(async () => {});
     expect(document.activeElement).toBe(main);
@@ -371,10 +371,10 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
     render(<LateRemovalHarness />);
     const opener = openFrom("Remove");
     await screen.findByRole("dialog");
-    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     fireEvent.click(opener);
     await screen.findByRole("dialog");
-    const cancel = screen.getByRole("button", { name: "Abbrechen" });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
     expect(document.activeElement).toBe(cancel);
     await waitFor(() => expect(opener.isConnected).toBe(false));
     await act(async () => {});
@@ -445,7 +445,7 @@ describe("Dialog focus when the confirmed action removes the opener later", () =
       const opener = openFrom("Remove");
       expect(screen.getByRole("dialog")).toBeInTheDocument();
       const region = screen.getByTestId("region");
-      fireEvent.click(screen.getByRole("button", { name: "Abbrechen" }));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       expect(document.activeElement).toBe(opener);
       act(() => {
         vi.advanceTimersByTime(3001);

@@ -40,7 +40,7 @@ function renderDialog(role: TeamRole, onConfirm = vi.fn()) {
     <Dialog
       open
       variant="save-view"
-      title="Ansicht speichern"
+      title="Save view"
       defaultName="My view"
       canManageShared={canManageSharedViews(role)}
       disabledReason={SHARED_VIEWS_REASON}
@@ -73,14 +73,14 @@ describe.each(["OWNER", "ADMIN"] as const)("log view controls for %s", (role) =>
 
   it("keeps the share and default checkboxes enabled and submits them", () => {
     const onConfirm = renderDialog(role);
-    const share = screen.getByLabelText("Team-weit teilen");
-    const def = screen.getByLabelText("Als Standardansicht setzen");
+    const share = screen.getByLabelText("Share with team");
+    const def = screen.getByLabelText("Set as default view");
     expect(share).toBeEnabled();
     expect(def).toBeEnabled();
     expect(screen.queryByText(SHARED_VIEWS_REASON)).not.toBeInTheDocument();
     fireEvent.click(share);
     fireEvent.click(def);
-    fireEvent.click(screen.getByRole("button", { name: /speichern|bestätigen|ok/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(onConfirm).toHaveBeenCalledWith({ name: "My view", shared: true, isDefault: true });
   });
 });
@@ -96,7 +96,7 @@ describe("fail-closed defaults", () => {
       <Dialog
         open
         variant="save-view"
-        title="Ansicht speichern"
+        title="Save view"
         defaultName="My view"
         {...({} as { canManageShared: boolean })}
         disabledReason={SHARED_VIEWS_REASON}
@@ -104,8 +104,8 @@ describe("fail-closed defaults", () => {
         onConfirm={onConfirm}
       />,
     );
-    expect(screen.getByLabelText("Team-weit teilen")).toBeDisabled();
-    expect(screen.getByLabelText("Als Standardansicht setzen")).toBeDisabled();
+    expect(screen.getByLabelText("Share with team")).toBeDisabled();
+    expect(screen.getByLabelText("Set as default view")).toBeDisabled();
   });
 
   it("names the saved view combobox", () => {
@@ -138,17 +138,17 @@ describe("fail-closed defaults", () => {
     const props = {
       open: true,
       variant: "save-view" as const,
-      title: "Ansicht speichern",
+      title: "Save view",
       defaultName: "My view",
       disabledReason: SHARED_VIEWS_REASON,
       onClose: () => {},
       onConfirm,
     };
     const { rerender } = render(<Dialog {...props} canManageShared={true} />);
-    fireEvent.click(screen.getByLabelText("Team-weit teilen"));
-    fireEvent.click(screen.getByLabelText("Als Standardansicht setzen"));
+    fireEvent.click(screen.getByLabelText("Share with team"));
+    fireEvent.click(screen.getByLabelText("Set as default view"));
     rerender(<Dialog {...props} canManageShared={false} />);
-    fireEvent.click(screen.getByRole("button", { name: /speichern|bestätigen|ok/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(onConfirm).toHaveBeenCalledWith({ name: "My view", shared: false, isDefault: false });
   });
 });
@@ -166,10 +166,10 @@ describe.each(["MEMBER", "VIEWER"] as const)("log view controls for %s", (role) 
 
   it("disables the share and default checkboxes, shows the reason, submits a private view", () => {
     const onConfirm = renderDialog(role);
-    expect(screen.getByLabelText("Team-weit teilen")).toBeDisabled();
-    expect(screen.getByLabelText("Als Standardansicht setzen")).toBeDisabled();
+    expect(screen.getByLabelText("Share with team")).toBeDisabled();
+    expect(screen.getByLabelText("Set as default view")).toBeDisabled();
     expect(screen.getByText(SHARED_VIEWS_REASON)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /speichern|bestätigen|ok/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(onConfirm).toHaveBeenCalledWith({ name: "My view", shared: false, isDefault: false });
   });
 });

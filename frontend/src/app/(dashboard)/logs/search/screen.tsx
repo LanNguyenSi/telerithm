@@ -46,6 +46,20 @@ import type {
 } from "@/types";
 import { isSavedLogViewStub } from "@/types";
 
+/**
+ * Text for a failed saved-view action, always naming the action. `request()`
+ * throws a plain `Error` carrying the server's message, which is appended.
+ * Anything else (a `TypeError` from an unexpected response shape, a
+ * `SyntaxError` from a non-JSON answer, a network failure) is not written for
+ * users, so its message is left out.
+ */
+function describeSavedViewFailure(error: unknown, action: string): string {
+  if (error instanceof Error && error.name === "Error" && error.message) {
+    return `Could not ${action}: ${error.message}`;
+  }
+  return `Could not ${action}. Please try again.`;
+}
+
 export function SearchScreen() {
   const { team } = useLogAuth();
   const canManageShared = canManageSharedViews(team.role);
@@ -146,7 +160,7 @@ export function SearchScreen() {
       .catch((loadError) => {
         if (!active) return;
         setSavedViews([]);
-        setSavedViewsError(loadError instanceof Error ? loadError.message : "Could not load saved views");
+        setSavedViewsError(describeSavedViewFailure(loadError, "load saved views"));
       })
       .finally(() => {
         if (active) setSavedViewsLoading(false);
@@ -423,8 +437,8 @@ export function SearchScreen() {
             if (view) applySavedView(view);
           }}
           onSave={async () => {
-            const defaultName = `View ${new Date().toLocaleString("de-DE")}`;
-            const result = await dialog.saveView("Ansicht speichern", defaultName, {
+            const defaultName = `View ${new Date().toLocaleString("en-US")}`;
+            const result = await dialog.saveView("Save view", defaultName, {
               canManageShared,
               disabledReason: SHARED_VIEWS_REASON,
             });
@@ -442,14 +456,14 @@ export function SearchScreen() {
                 applySavedView(view);
               })
               .catch((saveError) =>
-                setSavedViewsError(saveError instanceof Error ? saveError.message : "Save failed"),
+                setSavedViewsError(describeSavedViewFailure(saveError, "save the view")),
               );
           }}
           onOverwrite={async () => {
             if (!selectedView || !canManageSelectedView) return;
             const ok = await dialog.confirm(
-              `"${selectedView.name}" überschreiben?`,
-              "Die aktuelle Definition dieser Ansicht wird ersetzt.",
+              `Overwrite "${selectedView.name}"?`,
+              "The current definition of this view will be replaced.",
             );
             if (!ok) return;
             void updateSavedLogView(selectedView.id, team.id, BROWSER_SESSION, { definition: currentDefinition })
@@ -459,12 +473,12 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((updateError) =>
-                setSavedViewsError(updateError instanceof Error ? updateError.message : "Update failed"),
+                setSavedViewsError(describeSavedViewFailure(updateError, "overwrite the view")),
               );
           }}
           onDuplicate={async () => {
             if (!selectedView) return;
-            const name = await dialog.prompt("Name für Kopie", `${selectedView.name} (copy)`);
+            const name = await dialog.prompt("Name for the copy", `${selectedView.name} (copy)`);
             if (!name) return;
             void duplicateSavedLogView(selectedView.id, BROWSER_SESSION, { teamId: team.id, name })
               .then(async ({ view }) => {
@@ -473,14 +487,12 @@ export function SearchScreen() {
                 applySavedView(view);
               })
               .catch((duplicateError) =>
-                setSavedViewsError(
-                  duplicateError instanceof Error ? duplicateError.message : "Duplicate failed",
-                ),
+                setSavedViewsError(describeSavedViewFailure(duplicateError, "duplicate the view")),
               );
           }}
           onRename={async () => {
             if (!selectedView || !canManageSelectedView) return;
-            const name = await dialog.prompt("Neuer Name", selectedView.name);
+            const name = await dialog.prompt("New name", selectedView.name);
             if (!name) return;
             void updateSavedLogView(selectedView.id, team.id, BROWSER_SESSION, { name })
               .then(async ({ view }) => {
@@ -489,7 +501,7 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((renameError) =>
-                setSavedViewsError(renameError instanceof Error ? renameError.message : "Rename failed"),
+                setSavedViewsError(describeSavedViewFailure(renameError, "rename the view")),
               );
           }}
           canManageShared={canManageShared}
@@ -503,16 +515,14 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((defaultError) =>
-                setSavedViewsError(
-                  defaultError instanceof Error ? defaultError.message : "Set default failed",
-                ),
+                setSavedViewsError(describeSavedViewFailure(defaultError, "set the default view")),
               );
           }}
           onDelete={async () => {
             if (!selectedView || !canManageSelectedView) return;
             const ok = await dialog.confirm(
-              `"${selectedView.name}" löschen?`,
-              "Diese Ansicht wird unwiderruflich gelöscht.",
+              `Delete "${selectedView.name}"?`,
+              "This view will be deleted permanently.",
             );
             if (!ok) return;
             void deleteSavedLogView(selectedView.id, team.id, BROWSER_SESSION)
@@ -522,12 +532,16 @@ export function SearchScreen() {
                 updateSearch({ viewId: "" });
               })
               .catch((deleteError) =>
-                setSavedViewsError(deleteError instanceof Error ? deleteError.message : "Delete failed"),
+                setSavedViewsError(describeSavedViewFailure(deleteError, "delete the view")),
               );
           }}
         />
       )}
-      {savedViewsError ? <p className="text-xs text-rose-700">{savedViewsError}</p> : null}
+      {savedViewsError ? (
+        <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
+          {savedViewsError}
+        </p>
+      ) : null}
 
       <SearchPanel
         onSearch={handleSearch}

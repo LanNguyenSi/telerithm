@@ -9,13 +9,13 @@ afterEach(cleanup);
 describe("Dialog button labels", () => {
   it("keeps the existing defaults when no labels are passed", () => {
     render(<Dialog open variant="confirm" title="Sure?" onClose={vi.fn()} onConfirm={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Bestätigen" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Abbrechen" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
   });
 
-  it("keeps Speichern as the default for the prompt variant", () => {
+  it("keeps Save as the default for the prompt variant", () => {
     render(<Dialog open variant="prompt" title="Name" onClose={vi.fn()} onConfirm={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Speichern" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
   it("uses confirmLabel and cancelLabel when given", () => {
@@ -32,7 +32,7 @@ describe("Dialog button labels", () => {
     );
     expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Bestätigen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
   });
 });
 
@@ -105,8 +105,8 @@ describe("useDialog hook confirm labels", () => {
     const dialog = screen.getByRole("dialog", { name: "Remove member?" });
     expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Bestätigen" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Abbrechen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
     expect(dialog).toBeInTheDocument();
   });
 
@@ -120,7 +120,7 @@ describe("useDialog hook confirm labels", () => {
     }
     render(<Plain />);
     expect(screen.getByRole("dialog", { name: "Sure?" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Bestätigen" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Abbrechen" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
   });
 });
