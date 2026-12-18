@@ -97,6 +97,8 @@ beforeEach(() => {
   mocks.getSavedLogViews.mockResolvedValue({ views: [view] });
   mocks.createSavedLogView.mockResolvedValue({ view });
   mocks.updateSavedLogView.mockResolvedValue({ view });
+  mocks.deleteSavedLogView.mockReset();
+  mocks.duplicateSavedLogView.mockReset();
 });
 
 afterEach(() => {
@@ -231,21 +233,37 @@ describe("SearchScreen failed saved-view actions", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
       await confirmDialog();
     },
+    setDefault: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Set Default" }));
+    },
+    // The load failure surfaces on its own; nothing to click.
+    load: async () => {},
   };
 
-  // An API failure arrives as a plain Error carrying the server's message;
-  // anything else (a TypeError from a malformed response, a failed fetch) is a
-  // programming or network error and must not leak its JS message.
+  const sav = (m: ReturnType<typeof vi.fn>, err: unknown) => () => m.mockRejectedValue(err);
+  const TYPE = new TypeError("x is undefined");
+  const generic = (action: string) => `Could not ${action}. Please try again.`;
+
+  // An API failure arrives as a plain Error carrying the server's message and
+  // is shown after the action. Anything else (a TypeError from a malformed
+  // response, a SyntaxError from a non-JSON answer, a failed fetch, an empty
+  // message) must not leak its JS message and falls back to the generic text.
   it.each([
-    { name: "save, API error", action: "save", setup: () => mocks.createSavedLogView.mockRejectedValue(new Error("A view with this name already exists")), expected: "A view with this name already exists" },
-    { name: "save, answer without view", action: "save", setup: () => mocks.createSavedLogView.mockResolvedValue({ ok: true }), expected: "Could not save the view. Please try again." },
-    { name: "save, failed fetch", action: "save", setup: () => mocks.createSavedLogView.mockRejectedValue(new TypeError("Failed to fetch")), expected: "Could not save the view. Please try again." },
-    { name: "overwrite, API error", action: "overwrite", setup: () => mocks.updateSavedLogView.mockRejectedValue(new Error("API request failed: 403")), expected: "API request failed: 403" },
-    { name: "overwrite, TypeError", action: "overwrite", setup: () => mocks.updateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not overwrite the view. Please try again." },
-    { name: "duplicate, TypeError", action: "duplicate", setup: () => mocks.duplicateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not duplicate the view. Please try again." },
-    { name: "rename, TypeError", action: "rename", setup: () => mocks.updateSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not rename the view. Please try again." },
-    { name: "delete, API error", action: "delete", setup: () => mocks.deleteSavedLogView.mockRejectedValue(new Error("View not found")), expected: "View not found" },
-    { name: "delete, TypeError", action: "delete", setup: () => mocks.deleteSavedLogView.mockRejectedValue(new TypeError("x is undefined")), expected: "Could not delete the view. Please try again." },
+    { name: "save, API error", action: "save", setup: sav(mocks.createSavedLogView, new Error("A view with this name already exists")), expected: "Could not save the view: A view with this name already exists" },
+    { name: "save, answer without view", action: "save", setup: () => mocks.createSavedLogView.mockResolvedValue({ ok: true }), expected: generic("save the view") },
+    { name: "save, failed fetch", action: "save", setup: sav(mocks.createSavedLogView, new TypeError("Failed to fetch")), expected: generic("save the view") },
+    { name: "save, non-JSON answer", action: "save", setup: sav(mocks.createSavedLogView, new SyntaxError("Unexpected token < in JSON")), expected: generic("save the view") },
+    { name: "save, empty message", action: "save", setup: sav(mocks.createSavedLogView, new Error("")), expected: generic("save the view") },
+    { name: "overwrite, API error", action: "overwrite", setup: sav(mocks.updateSavedLogView, new Error("API request failed: 403")), expected: "Could not overwrite the view: API request failed: 403" },
+    { name: "overwrite, TypeError", action: "overwrite", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("overwrite the view") },
+    { name: "duplicate, TypeError", action: "duplicate", setup: sav(mocks.duplicateSavedLogView, TYPE), expected: generic("duplicate the view") },
+    { name: "rename, TypeError", action: "rename", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("rename the view") },
+    { name: "set default, API error", action: "setDefault", setup: sav(mocks.updateSavedLogView, new Error("API request failed: 403")), expected: "Could not set the default view: API request failed: 403" },
+    { name: "set default, TypeError", action: "setDefault", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("set the default view") },
+    { name: "delete, API error", action: "delete", setup: sav(mocks.deleteSavedLogView, new Error("View not found")), expected: "Could not delete the view: View not found" },
+    { name: "delete, TypeError", action: "delete", setup: sav(mocks.deleteSavedLogView, TYPE), expected: generic("delete the view") },
+    { name: "load, API error", action: "load", setup: sav(mocks.getSavedLogViews, new Error("API request failed: 500")), expected: "Could not load saved views: API request failed: 500" },
+    { name: "load, TypeError", action: "load", setup: sav(mocks.getSavedLogViews, TYPE), expected: generic("load saved views") },
   ] as const)("announces a readable message: $name", async ({ action, setup, expected }) => {
     setup();
     renderScreen("OWNER");

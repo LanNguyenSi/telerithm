@@ -47,13 +47,16 @@ import type {
 import { isSavedLogViewStub } from "@/types";
 
 /**
- * Text for a failed saved-view action. `request()` throws a plain `Error`
- * carrying the server's message, which is safe to show. Anything else (a
- * `TypeError` from an unexpected response shape, a network failure) is not
- * written for users, so it is replaced by a message naming the action.
+ * Text for a failed saved-view action, always naming the action. `request()`
+ * throws a plain `Error` carrying the server's message, which is appended.
+ * Anything else (a `TypeError` from an unexpected response shape, a
+ * `SyntaxError` from a non-JSON answer, a network failure) is not written for
+ * users, so its message is left out.
  */
 function describeSavedViewFailure(error: unknown, action: string): string {
-  if (error instanceof Error && error.name === "Error" && error.message) return error.message;
+  if (error instanceof Error && error.name === "Error" && error.message) {
+    return `Could not ${action}: ${error.message}`;
+  }
   return `Could not ${action}. Please try again.`;
 }
 
@@ -157,7 +160,7 @@ export function SearchScreen() {
       .catch((loadError) => {
         if (!active) return;
         setSavedViews([]);
-        setSavedViewsError(loadError instanceof Error ? loadError.message : "Could not load saved views");
+        setSavedViewsError(describeSavedViewFailure(loadError, "load saved views"));
       })
       .finally(() => {
         if (active) setSavedViewsLoading(false);

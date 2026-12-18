@@ -35,11 +35,11 @@ function renderPanel() {
 
 describe("SearchPanel filter chips", () => {
   it.each([
-    { label: "query: payment errors", remove: "Remove query filter payment errors", chip: "query" },
-    { label: "level: error", remove: "Remove level filter error", chip: "level" },
-    { label: "service: checkout", remove: "Remove service filter checkout", chip: "service" },
-    { label: "host: api-1", remove: "Remove host filter api-1", chip: "host" },
-    { label: "source: src-1", remove: "Remove source filter src-1", chip: "source" },
+    { label: "query: payment errors", remove: "Remove query: payment errors", chip: "query" },
+    { label: "level: error", remove: "Remove level: error", chip: "level" },
+    { label: "service: checkout", remove: "Remove service: checkout", chip: "service" },
+    { label: "host: api-1", remove: "Remove host: api-1", chip: "host" },
+    { label: "source: src-1", remove: "Remove source: src-1", chip: "source" },
   ] as const)("shows $label with an accessible remove control that removes only that filter", ({ label, remove, chip }) => {
     const { onRemoveChip, onRemoveExclusion } = renderPanel();
     const button = screen.getByRole("button", { name: remove });
@@ -53,8 +53,8 @@ describe("SearchPanel filter chips", () => {
   });
 
   it.each([
-    { label: "exclude host: web-1", remove: "Remove exclusion host web-1", index: 0 },
-    { label: "exclude service: cron", remove: "Remove exclusion service cron", index: 1 },
+    { label: "exclude host: web-1", remove: "Remove exclude host: web-1", index: 0 },
+    { label: "exclude service: cron", remove: "Remove exclude service: cron", index: 1 },
   ])("removes the exclusion $label by its index", ({ label, remove, index }) => {
     const { onRemoveChip, onRemoveExclusion } = renderPanel();
     const button = screen.getByRole("button", { name: remove });

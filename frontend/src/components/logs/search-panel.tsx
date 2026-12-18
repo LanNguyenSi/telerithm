@@ -48,15 +48,16 @@ const RELATIVE_MS: Record<RelativeDuration, number> = {
   "7d": 7 * 24 * 60 * 60 * 1000,
 };
 
-/** A removable filter chip: the whole chip is the remove button, its icon is decorative. */
+/**
+ * A removable filter chip: the whole chip is the remove button, its icon is
+ * decorative, and its accessible name starts from the visible label.
+ */
 function FilterChip({
   label,
-  removeLabel,
   onRemove,
   exclusion = false,
 }: {
   label: string;
-  removeLabel: string;
   onRemove: () => void;
   exclusion?: boolean;
 }) {
@@ -64,7 +65,7 @@ function FilterChip({
     <button
       type="button"
       onClick={onRemove}
-      aria-label={removeLabel}
+      aria-label={`Remove ${label}`}
       className={
         exclusion
           ? "inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs text-rose-700 transition hover:border-rose-300 dark:border-rose-900/40 dark:bg-rose-900/20 dark:text-rose-200"
@@ -472,35 +473,30 @@ export function SearchPanel({
         {query && (
           <FilterChip
             label={`query: ${query}`}
-            removeLabel={`Remove query filter ${query}`}
             onRemove={() => onRemoveChip("query")}
           />
         )}
         {level && (
           <FilterChip
             label={`level: ${level}`}
-            removeLabel={`Remove level filter ${level}`}
             onRemove={() => onRemoveChip("level")}
           />
         )}
         {service && (
           <FilterChip
             label={`service: ${service}`}
-            removeLabel={`Remove service filter ${service}`}
             onRemove={() => onRemoveChip("service")}
           />
         )}
         {host && (
           <FilterChip
             label={`host: ${host}`}
-            removeLabel={`Remove host filter ${host}`}
             onRemove={() => onRemoveChip("host")}
           />
         )}
         {sourceId && (
           <FilterChip
             label={`source: ${sourceId}`}
-            removeLabel={`Remove source filter ${sourceId}`}
             onRemove={() => onRemoveChip("source")}
           />
         )}
@@ -509,7 +505,6 @@ export function SearchPanel({
             key={`${exclusion.field}:${exclusion.value}:${index}`}
             exclusion
             label={`exclude ${exclusion.field}: ${exclusion.value}`}
-            removeLabel={`Remove exclusion ${exclusion.field} ${exclusion.value}`}
             onRemove={() => onRemoveExclusion(index)}
           />
         ))}
