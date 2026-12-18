@@ -1154,7 +1154,7 @@ describe("API Routes", () => {
     }
 
     // V8 formats `stack` on first read, so read it before the message changes.
-    const messageChangedAfterConstruction = new Error(`first\nsecond ${SECRET_PATH}`);
+    const messageChangedAfterConstruction = new Error(`first\nsecond ${SECRET_PATH}\n    attention third`);
     void messageChangedAfterConstruction.stack;
     messageChangedAfterConstruction.message = "changed";
     const unindentedLineAfterMessageChange = new Error(`first\nat leak ${SECRET_PATH}`);
@@ -1297,7 +1297,7 @@ describe("API Routes", () => {
         logged: { errorClass: "Error", err: "changed" },
         absent: [SECRET_PATH],
         frames: true,
-        stackAbsent: ["first", "second"],
+        stackAbsent: ["first", "second", "attention"],
       },
       {
         name: "an unindented at-line of the old message stays out of the stack after the message changed",
@@ -1324,23 +1324,34 @@ describe("API Routes", () => {
               "Error: x",
               `    at fn (https://cdn.example.com/${SECRET_PATH}/app.js?k=${SECRET_QUERY}:1:1)`,
               "    at other (xfile://files.example.com/a.js:1:1)",
+              "    at plus (git+file://files.example.com/a.js:1:1)",
+              "    at digit (1file://files.example.com/a.js:1:1)",
               "    at ok (/srv/b.js:2:2)",
             ].join("\n"),
           }),
         logged: { errorClass: "Error", err: "x" },
         absent: [SECRET_PATH, SECRET_QUERY, "cdn.example.com", "files.example.com"],
         frames: true,
-        stackAbsent: ["at fn", "at other"],
+        stackAbsent: ["at fn", "at other", "at plus", "at digit"],
         stackIncludes: ["at ok (/srv/b.js:2:2)"],
       },
       {
-        name: "a file:// call frame stays unchanged",
+        name: "a file:// call frame stays unchanged, with a second file:// location too",
         thrown: () =>
-          Object.assign(new Error("x"), { stack: "Error: x\n    at fn (file:///srv/app/dist/a.js:12:34)" }),
+          Object.assign(new Error("x"), {
+            stack: [
+              "Error: x",
+              "    at fn (file:///srv/app/dist/a.js:12:34)",
+              "    at eval (eval at two (file:///srv/b.js:1:1), file:///srv/c.js:2:2)",
+            ].join("\n"),
+          }),
         logged: { errorClass: "Error", err: "x" },
         absent: [],
         frames: true,
-        stackIncludes: ["at fn (file:///srv/app/dist/a.js:12:34)"],
+        stackIncludes: [
+          "at fn (file:///srv/app/dist/a.js:12:34)",
+          "at eval (eval at two (file:///srv/b.js:1:1), file:///srv/c.js:2:2)",
+        ],
       },
       {
         name: "a frame with file:// followed by an https URL with user info is dropped whole",

@@ -20,9 +20,11 @@
 //
 // Limits: a URL that is escaped (`https:\/\/`) or percent-encoded, or has a
 // single slash, is not recognised and passes unchanged. A `file://` frame is
-// logged as it is. A message that was shortened after its stack was read, and
-// an error with an empty name, can bring an indented `at ...` line back as a
-// frame (the header skip counts the lines of the current message).
+// logged as it is. The header skip counts the lines of the current message, so
+// a stack whose header has another line count (a message changed after the
+// stack was read, an empty name, a line break in the class name, a message
+// that is not a string) can bring an indented `at ...` line of the header back
+// as a frame, or lose real frames.
 
 const NO_MESSAGE_CLASSES = new Set(["PrismaClientValidationError", "URIError"]);
 

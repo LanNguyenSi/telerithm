@@ -142,9 +142,9 @@ export function createApp() {
   // classes without a message, and cuts every other text at its first `://`
   // (scheme kept, the rest dropped). Limits: an escaped or percent-encoded URL
   // and one with a single slash are not recognised, a `file://` frame is logged
-  // as it is, and an indented `at ...` line can come back as a frame when the
-  // message was shortened after the stack was read or the error has an empty
-  // name. The error object itself is never logged (a body-parser SyntaxError
+  // as it is, and when the stack header has another line count than the current
+  // message an indented `at ...` line of it can come back as a frame, or real
+  // frames are lost (the cases are named in error-log.ts). The error object itself is never logged (a body-parser SyntaxError
   // carries the raw body).
   // requestId is the one the access log line and X-Request-Id carry; an error
   // thrown before the metrics middleware (an unparseable JSON body) has none.
