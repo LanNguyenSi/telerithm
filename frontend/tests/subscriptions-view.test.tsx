@@ -277,6 +277,30 @@ describe("enable, disable and test", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The channel could not be reached");
   });
 
+  it("says a subscription whose rule is gone never fires, disables Send test and keeps Delete usable", () => {
+    renderView([{ ...slackSub, rule: null }]);
+    const note = screen.getByText("This rule no longer exists, so this subscription never fires.");
+    const sendTest = screen.getByRole("button", { name: /^Send test notification: SLACK/ });
+    expect(sendTest).toBeDisabled();
+    expect(sendTest).toHaveAccessibleDescription(note.textContent ?? "");
+    expect(screen.getByRole("button", { name: /^Delete SLACK subscription/ })).toBeEnabled();
+  });
+
+  it.each([
+    ["with a rule", slackSub],
+    ["team-wide", { ...slackSub, ruleId: null, rule: null }],
+  ])("leaves a subscription %s without the gone note and with Send test enabled", (_name, sub) => {
+    renderView([sub]);
+    expect(screen.queryByText(/no longer exists/)).toBeNull();
+    expect(screen.getByRole("button", { name: /^Send test notification: SLACK/ })).toBeEnabled();
+  });
+
+  it("lists each available rule with its readable condition", () => {
+    renderView([]);
+    expect(screen.getByText("more than 50 in 5 min")).toBeInTheDocument();
+    expect(screen.getByText("more than 10 in 10 min")).toBeInTheDocument();
+  });
+
   it("offers no test for an EMAIL subscription, which sends nothing", () => {
     renderView([emailSub]);
     expect(screen.queryByRole("button", { name: /Send test/ })).toBeNull();

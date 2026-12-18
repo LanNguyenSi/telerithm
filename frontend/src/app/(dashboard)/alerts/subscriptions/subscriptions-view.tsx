@@ -6,8 +6,9 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Dialog, useDialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createSubscription, deleteSubscription, testSubscription, updateSubscription } from "@/lib/api/client";
+import { formatAlertCondition } from "@/lib/utils/alert-condition";
 import { formatDate } from "@/lib/utils/format";
-import { subscriptionRuleLabel } from "@/lib/utils/subscription-rule-label";
+import { RULE_GONE_NOTE, subscriptionRuleGone, subscriptionRuleLabel } from "@/lib/utils/subscription-rule-label";
 import type { AlertRule, SubscriptionRow } from "@/types";
 import { SubscriptionForm } from "./subscription-form";
 import { toSubscriptionRow, type SubscriptionPayload } from "./subscription-input";
@@ -141,7 +142,7 @@ export function SubscriptionsView({
         </div>
 
         {error ? (
-          <p role="alert" className="mt-3 text-sm text-rose-600 dark:text-rose-400">
+          <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
             {error}
           </p>
         ) : null}
@@ -166,6 +167,11 @@ export function SubscriptionsView({
                 {!sub.enabled && <Badge tone="neutral">DISABLED</Badge>}
               </div>
               <p className="mt-2 text-sm font-medium text-ink">{subscriptionRuleLabel(sub)}</p>
+              {subscriptionRuleGone(sub) ? (
+                <p id={`rule-gone-${sub.id}`} className="mt-0.5 text-xs text-muted">
+                  {RULE_GONE_NOTE}
+                </p>
+              ) : null}
               <p className="mt-1 text-xs text-muted">Created {formatDate(sub.createdAt)}</p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <label className="flex min-h-6 items-center gap-1.5 text-xs text-ink">
@@ -182,7 +188,8 @@ export function SubscriptionsView({
                 {sub.channel !== "EMAIL" ? (
                   <button
                     type="button"
-                    disabled={busyId === sub.id}
+                    disabled={busyId === sub.id || subscriptionRuleGone(sub)}
+                    aria-describedby={subscriptionRuleGone(sub) ? `rule-gone-${sub.id}` : undefined}
                     onClick={() => void sendTest(sub)}
                     aria-label={`Send test notification: ${sub.channel} subscription for ${targetDescription(sub)}`}
                     className={buttonClass}
@@ -204,7 +211,7 @@ export function SubscriptionsView({
                 <p
                   role={notices[sub.id].kind === "error" ? "alert" : "status"}
                   className={`mt-2 text-xs ${
-                    notices[sub.id].kind === "error" ? "text-rose-600 dark:text-rose-400" : "text-muted"
+                    notices[sub.id].kind === "error" ? "text-rose-700 dark:text-rose-400" : "text-muted"
                   }`}
                 >
                   {notices[sub.id].text}
@@ -241,7 +248,7 @@ export function SubscriptionsView({
             >
               <p className="text-sm font-medium text-ink">{rule.name}</p>
               <p className="mt-0.5 text-xs text-muted">{rule.description ?? "No description"}</p>
-              <p className="mt-1 font-mono text-xs text-muted">Threshold: {rule.threshold}</p>
+              <p className="mt-1 font-mono text-xs text-muted">{formatAlertCondition(rule)}</p>
               <button
                 type="button"
                 onClick={() => openForm(rule.id)}

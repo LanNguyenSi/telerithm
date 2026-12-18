@@ -97,6 +97,33 @@ describe("live tail Connected status contrast", () => {
   });
 });
 
+// Tailwind v4 palette value behind text-rose-700 (oklch(51.4% 0.222 16.935),
+// converted to sRGB). rose-600 (#ec003f) measured 4.49:1 on the light card and
+// failed axe color-contrast for the source Delete button and error alerts.
+const ROSE_700 = "#c70036"; // text-rose-700 (errors and destructive actions, light scheme)
+
+describe("light-scheme rose text contrast", () => {
+  it("text-rose-700 reaches 4.5:1 on the light panel and on the white/70 card inside it", () => {
+    expect(contrastRatio(ROSE_700, lightPanel())).toBeGreaterThanOrEqual(AA_BODY_TEXT);
+    expect(contrastRatio(ROSE_700, blendOver("#ffffff", 0.7, lightPanel()))).toBeGreaterThanOrEqual(AA_BODY_TEXT);
+  });
+});
+
+const ROSE_SOURCES = [
+  "src/components/alerts/alert-rules-panel.tsx",
+  "src/components/alerts/alert-rule-form.tsx",
+  "src/components/settings/sources-panel.tsx",
+  "src/components/admin/user-table.tsx",
+  "src/app/(dashboard)/alerts/subscriptions/subscription-form.tsx",
+  "src/app/(dashboard)/alerts/subscriptions/subscriptions-view.tsx",
+];
+
+describe("rose text classes in the light scheme", () => {
+  it.each(ROSE_SOURCES)("%s has no text-rose-600", (file) => {
+    expect(readFileSync(resolve(process.cwd(), file), "utf8")).not.toContain("text-rose-600");
+  });
+});
+
 // The sidebar surfaces are always #0f1419, but the chip must not follow
 // --color-signal (#0891b2 in light gave 3.9:1 on the chip); a fixed cyan
 // keeps the same numbers in both schemes.

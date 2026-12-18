@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createAlertRule, deleteAlertRule, updateAlertRule } from "@/lib/api/client";
 import { canWriteTeam } from "@/lib/auth/roles";
+import { formatAlertCondition } from "@/lib/utils/alert-condition";
 import type { AlertRule, TeamRole } from "@/types";
 
 const buttonClass =
@@ -90,7 +91,7 @@ export function AlertRulesPanel({
       </div>
 
       {error ? (
-        <p role="alert" className="mt-3 text-sm text-rose-600 dark:text-rose-400">
+        <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}
@@ -129,7 +130,7 @@ export function AlertRulesPanel({
               </div>
               <p className="mt-1 text-xs text-muted">{rule.description ?? "No description"}</p>
               <p className="mt-1.5 font-mono text-xs text-muted">
-                {rule.condition} {rule.threshold} in {rule.windowMinutes} min
+                {formatAlertCondition(rule)}
               </p>
               {writable ? (
                 <div className="mt-2 flex flex-wrap gap-2">

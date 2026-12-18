@@ -176,7 +176,7 @@ export function UserTable({
                             type="button"
                             disabled={pendingId === user.id}
                             onClick={() => void requestRemove(user, team)}
-                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-lg px-1.5 text-xs text-muted transition hover:text-rose-600 disabled:opacity-50"
+                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-lg px-1.5 text-xs text-muted transition hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-50"
                           >
                             Remove
                           </button>
