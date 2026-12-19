@@ -86,6 +86,14 @@ function otherRealmError(nonce: string): unknown {
   return err;
 }
 
+// Only instanceof tells this one from a plain object: it has no string stack.
+function errorWithoutStack(nonce: string): Error {
+  return Object.assign(new Error(leakyMessage(nonce)), {
+    stack: undefined,
+    headers: { authorization: `Bearer tok${nonce}` },
+  });
+}
+
 function errorLikePlainObject(nonce: string): Record<string, unknown> {
   return {
     message: leakyMessage(nonce),
@@ -122,16 +130,16 @@ describe("the logger reduces a top-level error to the allowlist (AC1)", () => {
   });
 
   it.each([
-    ["an error from another realm", otherRealmError],
-    ["an error-like plain object with an own headers field", errorLikePlainObject],
-  ] as [string, (nonce: string) => unknown][])(
+    ["an error from another realm", otherRealmError, ["err", "errorClass", "stack"]],
+    ["an error-like plain object", errorLikePlainObject, ["err", "errorClass", "stack"]],
+    ["an Error instance without a string stack", errorWithoutStack, ["err", "errorClass"]],
+  ] as [string, (nonce: string) => unknown, string[]][])(
     "reduces %s to only the allowlist fields",
-    (_label, make) => {
-      logger.error({ err: make(nonce) }, "not an error of this realm");
+    (_label, make, fields) => {
+      logger.error({ err: make(nonce) }, "unusual error value");
       const field = reducedField(parsed(), "err");
       expect(field.err).toBe("upstream https://[cut]");
-      expect(typeof field.stack).toBe("string");
-      expect(Object.keys(field).sort()).toEqual(["err", "errorClass", "stack"]);
+      expect(Object.keys(field).sort()).toEqual(fields);
       for (const leak of [nonce, "Bearer", "host.example.com", "authorization"]) {
         expect(raw()).not.toContain(leak);
       }
