@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   getSavedLogViews: vi.fn(),
   deleteSavedLogView: vi.fn(),
   duplicateSavedLogView: vi.fn(),
+  getLogs: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
@@ -21,14 +22,7 @@ vi.mock("@/lib/api/client", () => ({
   deleteSavedLogView: mocks.deleteSavedLogView,
   duplicateSavedLogView: mocks.duplicateSavedLogView,
   getNaturalExplanation: vi.fn(async () => null),
-  getLogs: vi.fn(async () => ({
-    logs: [],
-    total: 0,
-    executionTimeMs: 1,
-    requestId: "r",
-    partial: false,
-    nextPageToken: undefined,
-  })),
+  getLogs: mocks.getLogs,
   getLogFacets: vi.fn(async () => ({ facets: [] })),
   getLogHistogram: vi.fn(async () => ({ buckets: [] })),
   getLogPatterns: vi.fn(async () => ({ patterns: [] })),
@@ -99,6 +93,14 @@ beforeEach(() => {
   mocks.updateSavedLogView.mockResolvedValue({ view });
   mocks.deleteSavedLogView.mockReset();
   mocks.duplicateSavedLogView.mockReset();
+  mocks.getLogs.mockResolvedValue({
+    logs: [],
+    total: 0,
+    executionTimeMs: 1,
+    requestId: "r",
+    partial: false,
+    nextPageToken: undefined,
+  });
 });
 
 afterEach(() => {
@@ -238,6 +240,8 @@ describe("SearchScreen failed saved-view actions", () => {
     },
     // The load failure surfaces on its own; nothing to click.
     load: async () => {},
+    // A failed results load surfaces on its own in its own alert.
+    results: async () => {},
   };
 
   const sav = (m: ReturnType<typeof vi.fn>, err: unknown) => () => m.mockRejectedValue(err);
@@ -264,10 +268,23 @@ describe("SearchScreen failed saved-view actions", () => {
     { name: "delete, TypeError", action: "delete", setup: sav(mocks.deleteSavedLogView, TYPE), expected: generic("delete the view") },
     { name: "load, API error", action: "load", setup: sav(mocks.getSavedLogViews, new Error("API request failed: 500")), expected: "Could not load saved views: API request failed: 500" },
     { name: "load, TypeError", action: "load", setup: sav(mocks.getSavedLogViews, TYPE), expected: generic("load saved views") },
+    { name: "results, API error", action: "results", setup: sav(mocks.getLogs, new Error("Search backend unavailable")), expected: "Could not load logs: Search backend unavailable" },
+    { name: "results, TypeError", action: "results", setup: sav(mocks.getLogs, TYPE), expected: generic("load logs") },
+    { name: "results, empty message", action: "results", setup: sav(mocks.getLogs, new Error("")), expected: generic("load logs") },
   ] as const)("announces a readable message: $name", async ({ action, setup, expected }) => {
     setup();
     renderScreen("OWNER");
     await actions[action]();
     expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+  });
+
+  it("keeps the results error as an alert and recovers on Retry", async () => {
+    mocks.getLogs.mockRejectedValueOnce(new Error("boom"));
+    renderScreen("OWNER");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load logs: boom");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(mocks.getLogs).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 });

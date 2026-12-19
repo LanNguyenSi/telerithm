@@ -109,8 +109,13 @@ describe("AlertRulesPanel", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("keeps the dialog open and shows the API error when saving fails", async () => {
-    mocks.createAlertRule.mockRejectedValue(new Error("Forbidden"));
+  it.each([
+    { name: "API error", rejection: new Error("Forbidden"), expected: "Could not save the rule: Forbidden" },
+    { name: "failed fetch", rejection: new TypeError("Failed to fetch"), expected: "Could not save the rule. Please try again." },
+    { name: "non-JSON answer", rejection: new SyntaxError("Unexpected token < in JSON"), expected: "Could not save the rule. Please try again." },
+    { name: "empty message", rejection: new Error(""), expected: "Could not save the rule. Please try again." },
+  ])("keeps the dialog open and shows a readable message when saving fails: $name", async ({ rejection, expected }) => {
+    mocks.createAlertRule.mockRejectedValue(rejection);
     renderPanel("MEMBER", []);
 
     fireEvent.click(screen.getByRole("button", { name: "New rule" }));
@@ -118,7 +123,7 @@ describe("AlertRulesPanel", () => {
     fireEvent.change(screen.getByLabelText("Query text"), { target: { value: "timeout" } });
     fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Forbidden");
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
@@ -166,10 +171,14 @@ describe("AlertRulesPanel", () => {
     expect(payload).toHaveProperty("description", null);
   });
 
-  it("asks for a supported condition when the stored rule uses ANOMALY_DETECTED", () => {
-    renderPanel("ADMIN", [{ ...rule, condition: "ANOMALY_DETECTED" }]);
+  it.each([
+    { condition: "ANOMALY_DETECTED", words: "anomaly detection" },
+    { condition: "FUTURE_SPIKE", words: "future spike" },
+  ] as const)("names a stored condition the form no longer offers in words, never the token ($condition)", ({ condition, words }) => {
+    renderPanel("ADMIN", [{ ...rule, condition: condition as AlertRule["condition"] }]);
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    expect(screen.getByText(/ANOMALY_DETECTED, which is no longer supported/)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`${words}, which is no longer supported`))).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(condition))).toBeNull();
   });
 
   it("toggles enabled with a partial update", async () => {

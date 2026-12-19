@@ -9,6 +9,7 @@ import { Card } from "@/components/ui/card";
 import { SkeletonTable } from "@/components/ui/skeleton";
 import { Select } from "@/components/ui/select";
 import { BROWSER_SESSION, getLogs } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import type { LogEntry } from "@/types";
 
 const LEVEL_OPTIONS = [
@@ -55,7 +56,7 @@ export function TodayScreen() {
         setTotal(result.total);
       } catch (loadError) {
         if (active) {
-          setError(loadError instanceof Error ? loadError.message : "Could not load logs");
+          setError(describeActionFailure(loadError, "load logs"));
           setLogs([]);
           setTotal(0);
         }

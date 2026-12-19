@@ -36,6 +36,7 @@ import {
   type TimeMode,
   useLogSearch,
 } from "@/hooks/use-log-search";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import type {
   LogEntry,
   LogFacet,
@@ -45,20 +46,6 @@ import type {
   SavedLogView,
 } from "@/types";
 import { isSavedLogViewStub } from "@/types";
-
-/**
- * Text for a failed saved-view action, always naming the action. `request()`
- * throws a plain `Error` carrying the server's message, which is appended.
- * Anything else (a `TypeError` from an unexpected response shape, a
- * `SyntaxError` from a non-JSON answer, a network failure) is not written for
- * users, so its message is left out.
- */
-function describeSavedViewFailure(error: unknown, action: string): string {
-  if (error instanceof Error && error.name === "Error" && error.message) {
-    return `Could not ${action}: ${error.message}`;
-  }
-  return `Could not ${action}. Please try again.`;
-}
 
 export function SearchScreen() {
   const { team } = useLogAuth();
@@ -160,7 +147,7 @@ export function SearchScreen() {
       .catch((loadError) => {
         if (!active) return;
         setSavedViews([]);
-        setSavedViewsError(describeSavedViewFailure(loadError, "load saved views"));
+        setSavedViewsError(describeActionFailure(loadError, "load saved views"));
       })
       .finally(() => {
         if (active) setSavedViewsLoading(false);
@@ -283,7 +270,7 @@ export function SearchScreen() {
         setPatterns(patternResult.patterns);
       } catch (loadError) {
         if (active) {
-          setError(loadError instanceof Error ? loadError.message : "Could not load logs");
+          setError(describeActionFailure(loadError, "load logs"));
           setLogs([]);
           setTotal(0);
           setFacets([]);
@@ -456,7 +443,7 @@ export function SearchScreen() {
                 applySavedView(view);
               })
               .catch((saveError) =>
-                setSavedViewsError(describeSavedViewFailure(saveError, "save the view")),
+                setSavedViewsError(describeActionFailure(saveError, "save the view")),
               );
           }}
           onOverwrite={async () => {
@@ -473,7 +460,7 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((updateError) =>
-                setSavedViewsError(describeSavedViewFailure(updateError, "overwrite the view")),
+                setSavedViewsError(describeActionFailure(updateError, "overwrite the view")),
               );
           }}
           onDuplicate={async () => {
@@ -487,7 +474,7 @@ export function SearchScreen() {
                 applySavedView(view);
               })
               .catch((duplicateError) =>
-                setSavedViewsError(describeSavedViewFailure(duplicateError, "duplicate the view")),
+                setSavedViewsError(describeActionFailure(duplicateError, "duplicate the view")),
               );
           }}
           onRename={async () => {
@@ -501,7 +488,7 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((renameError) =>
-                setSavedViewsError(describeSavedViewFailure(renameError, "rename the view")),
+                setSavedViewsError(describeActionFailure(renameError, "rename the view")),
               );
           }}
           canManageShared={canManageShared}
@@ -515,7 +502,7 @@ export function SearchScreen() {
                 if (!isSavedLogViewStub(view)) applySavedView(view);
               })
               .catch((defaultError) =>
-                setSavedViewsError(describeSavedViewFailure(defaultError, "set the default view")),
+                setSavedViewsError(describeActionFailure(defaultError, "set the default view")),
               );
           }}
           onDelete={async () => {
@@ -532,7 +519,7 @@ export function SearchScreen() {
                 updateSearch({ viewId: "" });
               })
               .catch((deleteError) =>
-                setSavedViewsError(describeSavedViewFailure(deleteError, "delete the view")),
+                setSavedViewsError(describeActionFailure(deleteError, "delete the view")),
               );
           }}
         />
@@ -727,7 +714,7 @@ export function SearchScreen() {
         <div>
           {error ? (
             <Card>
-              <div className="flex flex-col items-center gap-3 py-12 text-center">
+              <div role="alert" className="flex flex-col items-center gap-3 py-12 text-center">
                 <p className="text-base font-medium text-ink">Failed to load logs</p>
                 <p className="max-w-md text-sm text-muted">{error}</p>
                 <button

@@ -9,6 +9,7 @@ import { Select } from "@/components/ui/select";
 import { SkeletonTable } from "@/components/ui/skeleton";
 import { useOverflowTabindex } from "@/components/ui/use-overflow-tabindex";
 import { BROWSER_SESSION, getIssues } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { formatDate } from "@/lib/utils/format";
 import type { Issue, Team } from "@/types";
 
@@ -132,7 +133,7 @@ export function IssueExplorer({ team }: { team: Team }) {
         setTotal(result.total);
       } catch (loadError) {
         if (active) {
-          setError(loadError instanceof Error ? loadError.message : "Could not load issues");
+          setError(describeActionFailure(loadError, "load issues"));
           setIssues([]);
           setTotal(0);
         }
@@ -303,7 +304,7 @@ export function IssueExplorer({ team }: { team: Team }) {
         <SkeletonTable rows={8} />
       ) : error ? (
         <Card>
-          <div className="py-12 text-center">
+          <div role="alert" className="py-12 text-center">
             <p className="text-base font-medium text-ink">Failed to load issues</p>
             <p className="mt-2 text-sm text-muted">{error}</p>
             <button
