@@ -17,7 +17,7 @@ export const prisma = new PrismaClient({
 });
 
 // The Prisma client's error event is a plain object (message, target, timestamp,
-// attributes), not an Error, so the logger's error reducer does not recognise it.
+// attributes) with no `stack`, so the logger's error check leaves it alone.
 // Reduce it here with the same helper, so the line keeps only the named fields
 // and its message ends at its first `://`.
 prisma.$on("error" as never, (e: unknown) => {

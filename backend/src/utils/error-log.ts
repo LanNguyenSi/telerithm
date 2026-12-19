@@ -8,11 +8,10 @@
 // root logger and in children, so every present and future log call gets it
 // without editing each one. The central handler in app.ts uses the same helper
 // for its "Unhandled error" line, and repositories/prisma.ts uses it for the
-// Prisma error event (a plain object the logger cannot tell from an error).
-// Limits of the logger's reach, not of this helper: an error nested deeper than
-// one level, a message a caller builds itself before the call, and an error
-// logged with no message (pino then uses the raw error text as the line's
-// message) are not reduced here.
+// Prisma error event (a plain object with a message but no stack, which the
+// logger's error check leaves alone).
+// What the logger's reach does not cover is stated in its header comment
+// (logger.ts), not repeated here; the limits below are this helper's own.
 //
 // Why a message is not enough to scrub: a PrismaClientValidationError prints
 // the complete call arguments (a subscription's webhook URL with its path and

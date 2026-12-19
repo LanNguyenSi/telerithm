@@ -5,6 +5,7 @@
 // in-memory stream, then drives the public entry a production caller uses
 // (logger.error / a child logger's error, and the Prisma error event).
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import vm from "node:vm";
 import type { DestinationStream, Logger, LoggerOptions } from "pino";
 
 const { destination, lines, prismaHandlers } = vi.hoisted(() => {
@@ -72,6 +73,27 @@ function leakyError(nonce: string): Error {
   return err;
 }
 
+function leakyMessage(nonce: string): string {
+  return `upstream https://host.example.com/${nonce}/p failed`;
+}
+
+// An Error of another realm (vm, a worker, structuredClone): instanceof Error
+// is false here, only the message/stack shape tells it from a plain object.
+function otherRealmError(nonce: string): unknown {
+  const err = vm.runInNewContext("new Error(msg)", { msg: leakyMessage(nonce) }) as Error;
+  Object.assign(err, { headers: { authorization: `Bearer tok${nonce}` } });
+  void err.stack;
+  return err;
+}
+
+function errorLikePlainObject(nonce: string): Record<string, unknown> {
+  return {
+    message: leakyMessage(nonce),
+    stack: "at fn (/app/a.js:1:1)",
+    headers: { authorization: `Bearer tok${nonce}` },
+  };
+}
+
 beforeEach(() => {
   lines.length = 0;
 });
@@ -98,6 +120,23 @@ describe("the logger reduces a top-level error to the allowlist (AC1)", () => {
       expect(raw()).not.toContain(leak);
     }
   });
+
+  it.each([
+    ["an error from another realm", otherRealmError],
+    ["an error-like plain object with an own headers field", errorLikePlainObject],
+  ] as [string, (nonce: string) => unknown][])(
+    "reduces %s to only the allowlist fields",
+    (_label, make) => {
+      logger.error({ err: make(nonce) }, "not an error of this realm");
+      const field = reducedField(parsed(), "err");
+      expect(field.err).toBe("upstream https://[cut]");
+      expect(typeof field.stack).toBe("string");
+      expect(Object.keys(field).sort()).toEqual(["err", "errorClass", "stack"]);
+      for (const leak of [nonce, "Bearer", "host.example.com", "authorization"]) {
+        expect(raw()).not.toContain(leak);
+      }
+    },
+  );
 
   it("reduces an Error passed as the first argument with a message, and keeps the message", () => {
     logger.error(leakyError(nonce), "boom");
@@ -166,6 +205,21 @@ describe("existing line shapes are preserved (AC4)", () => {
     expect(line.level).toBe(30);
   });
 
+  it("leaves a plain object with a message but no stack untouched", () => {
+    const notAnError = { message: "just a shape https://host.example.com/xyz", code: "NOPE" };
+    logger.error({ detail: notAnError }, "shape");
+    expect(parsed().detail).toEqual(notAnError);
+  });
+
+  it("writes the caller's own log object with the error still in it after the call", () => {
+    const err = leakyError("own1234");
+    const obj: Record<string, unknown> = { err, requestId: "req-9" };
+    logger.error(obj, "request failed");
+    expect(obj.err).toBe(err);
+    expect(obj.requestId).toBe("req-9");
+    expect(reducedField(parsed(), "err").errorClass).toBe("Error");
+  });
+
   it("reduces only errors and leaves a plain object field and the message string beside it untouched", () => {
     const err = new Error(`upstream https://host.example.com/xyz/p failed`);
     logger.error({ err, payload: { url: "http://plain.example/keep", n: 1 } }, "mixed");
@@ -195,6 +249,26 @@ describe("a field that throws on access cannot fail the log call (AC5)", () => {
     });
     expect(() => logger.error({ err: bad }, "guard")).not.toThrow();
     expect(reducedField(parsed(), "err")).toEqual({ errorClass: "unknown" });
+  });
+
+  it("does not throw for an object whose [[GetPrototypeOf]] trap throws, and writes nothing of it raw", () => {
+    const target = {
+      message: `upstream https://host.example.com/prx1234/p failed`,
+      stack: "at fn (/app/a.js:1:1)",
+      headers: { authorization: "Bearer tokprx1234" },
+    };
+    const proxy = new Proxy(target, {
+      getPrototypeOf(): object | null {
+        throw new Error("boom");
+      },
+    });
+    expect(() => logger.error({ err: proxy }, "guard")).not.toThrow();
+    const field = reducedField(parsed(), "err");
+    expect(field.err).toBe("upstream https://[cut]");
+    expect(Object.keys(field).sort()).toEqual(["err", "errorClass", "stack"]);
+    for (const leak of ["prx1234", "Bearer", "host.example.com"]) {
+      expect(raw()).not.toContain(leak);
+    }
   });
 
   it("does not throw for an Error whose stack getter throws", () => {
