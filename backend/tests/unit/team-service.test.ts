@@ -853,7 +853,8 @@ describe("TeamService source key visibility", () => {
     type: "HTTP",
     config: {},
     retentionDays: 7,
-    apiKey: "lf_secret",
+    apiKeyHash: hashValue("lf_secret"),
+    keyHint: "****",
     createdAt: new Date("2024-01-15T10:00:00.000Z"),
     ...overrides,
   });
@@ -864,7 +865,9 @@ describe("TeamService source key visibility", () => {
   });
 
   it("listSources with the hint view returns keyHint and never the full key", async () => {
-    mockLogSourceFindMany.mockResolvedValue([sourceRow({ apiKey: "lf_0123456789abcdef01234567" })]);
+    mockLogSourceFindMany.mockResolvedValue([
+      sourceRow({ apiKeyHash: hashValue("lf_0123456789abcdef01234567"), keyHint: "lf_****4567" }),
+    ]);
 
     const sources = await service.listSources(TEAM_A, { keyView: "hint" });
 
@@ -882,7 +885,7 @@ describe("TeamService source key visibility", () => {
       },
     ]);
     expect("apiKey" in sources[0]).toBe(false);
-    expect(JSON.stringify(sources)).not.toContain("0123456789abcdef");
+    expect(JSON.stringify(sources)).not.toContain(hashValue("lf_0123456789abcdef01234567"));
   });
 
   it("listSources with the none view omits both apiKey and keyHint (absent, not masked)", async () => {
@@ -895,11 +898,11 @@ describe("TeamService source key visibility", () => {
       expect("apiKey" in source).toBe(false);
       expect("keyHint" in source).toBe(false);
     }
-    expect(JSON.stringify(sources)).not.toContain("lf_secret");
+    expect(JSON.stringify(sources)).not.toContain(hashValue("lf_secret"));
   });
 
   it("renameSource updates by id and team, and applies the same key view", async () => {
-    mockLogSourceUpdate.mockResolvedValue(sourceRow({ name: "renamed", apiKey: "lf_0123456789abcdef01234567" }));
+    mockLogSourceUpdate.mockResolvedValue(sourceRow({ name: "renamed", keyHint: "lf_****4567" }));
 
     const withHint = await service.renameSource(TEAM_A, "src-1", "renamed", { keyView: "hint" });
     const withoutKey = await service.renameSource(TEAM_A, "src-1", "renamed", { keyView: "none" });
@@ -912,24 +915,6 @@ describe("TeamService source key visibility", () => {
     expect("apiKey" in withHint).toBe(false);
     expect("apiKey" in withoutKey).toBe(false);
     expect("keyHint" in withoutKey).toBe(false);
-  });
-
-  it("revealSourceKey reads the key scoped by id and team", async () => {
-    mockLogSourceFindUnique.mockResolvedValue({ apiKey: "lf_secret" });
-
-    const key = await service.revealSourceKey(TEAM_A, "src-1");
-
-    expect(key).toBe("lf_secret");
-    expect(mockLogSourceFindUnique).toHaveBeenCalledExactlyOnceWith({
-      where: { id: "src-1", teamId: TEAM_A },
-      select: { apiKey: true },
-    });
-  });
-
-  it("revealSourceKey returns null for a source that is not in the team", async () => {
-    mockLogSourceFindUnique.mockResolvedValue(null);
-
-    expect(await service.revealSourceKey(TEAM_A, "src-other")).toBeNull();
   });
 
   it("deleteSource deletes the row scoped by id and team and returns nothing", async () => {
@@ -947,25 +932,26 @@ describe("TeamService source key visibility", () => {
     await expect(service.deleteSource(TEAM_A, "src-1")).rejects.toMatchObject({ code: "P2025" });
   });
 
-  it("rotateSourceKey writes a new lf_ key in place scoped by id and team, and returns it", async () => {
-    mockLogSourceUpdate.mockImplementation(async (args: { data: { apiKey: string } }) =>
-      sourceRow({ apiKey: args.data.apiKey }),
+  it("rotateSourceKey writes the new key's hash and hint together, scoped by id and team, and returns the clear key", async () => {
+    mockLogSourceUpdate.mockImplementation(async (args: { data: Record<string, unknown> }) =>
+      sourceRow({ ...args.data }),
     );
 
     const rotated = await service.rotateSourceKey(TEAM_A, "src-1");
 
+    expect(rotated.apiKey).toMatch(/^lf_[0-9a-f]{24}$/);
     expect(mockLogSourceUpdate).toHaveBeenCalledExactlyOnceWith({
       where: { id: "src-1", teamId: TEAM_A },
-      data: { apiKey: expect.stringMatching(/^lf_[0-9a-f]{24}$/) },
+      data: { apiKeyHash: hashValue(rotated.apiKey!), keyHint: sourceKeyHint(rotated.apiKey!) },
     });
-    const written = mockLogSourceUpdate.mock.calls[0][0].data.apiKey as string;
-    expect(written).not.toBe("lf_secret");
-    expect(rotated.apiKey).toBe(written);
+    expect(rotated.apiKey).not.toBe("lf_secret");
+    expect("keyHint" in rotated).toBe(false);
+    expect(JSON.stringify(rotated)).not.toContain(hashValue(rotated.apiKey!));
   });
 
   it("rotateSourceKey draws a different key on each call", async () => {
-    mockLogSourceUpdate.mockImplementation(async (args: { data: { apiKey: string } }) =>
-      sourceRow({ apiKey: args.data.apiKey }),
+    mockLogSourceUpdate.mockImplementation(async (args: { data: Record<string, unknown> }) =>
+      sourceRow({ ...args.data }),
     );
 
     const first = await service.rotateSourceKey(TEAM_A, "src-1");
@@ -974,12 +960,12 @@ describe("TeamService source key visibility", () => {
     expect(first.apiKey).not.toBe(second.apiKey);
   });
 
-  it("createSource and rotateSourceKey draw keys of the same format", async () => {
-    mockLogSourceCreate.mockImplementation(async (args: { data: { apiKey: string } }) =>
-      sourceRow({ apiKey: args.data.apiKey }),
+  it("createSource writes only the hash and hint of the key it returns, and the key is of the same format as a rotated one", async () => {
+    mockLogSourceCreate.mockImplementation(async (args: { data: Record<string, unknown> }) =>
+      sourceRow({ ...args.data }),
     );
-    mockLogSourceUpdate.mockImplementation(async (args: { data: { apiKey: string } }) =>
-      sourceRow({ apiKey: args.data.apiKey }),
+    mockLogSourceUpdate.mockImplementation(async (args: { data: Record<string, unknown> }) =>
+      sourceRow({ ...args.data }),
     );
 
     const created = await service.createSource(TEAM_A, "web", "HTTP");
@@ -987,6 +973,18 @@ describe("TeamService source key visibility", () => {
 
     expect(created.apiKey).toMatch(/^lf_[0-9a-f]{24}$/);
     expect(rotated.apiKey).toMatch(/^lf_[0-9a-f]{24}$/);
+    expect(mockLogSourceCreate).toHaveBeenCalledExactlyOnceWith({
+      data: {
+        teamId: TEAM_A,
+        name: "web",
+        type: "HTTP",
+        config: {},
+        retentionDays: 7,
+        apiKeyHash: hashValue(created.apiKey!),
+        keyHint: sourceKeyHint(created.apiKey!),
+      },
+    });
+    expect(JSON.stringify(mockLogSourceCreate.mock.calls)).not.toContain(created.apiKey);
   });
 });
 

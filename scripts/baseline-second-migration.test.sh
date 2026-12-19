@@ -31,8 +31,21 @@
 # nothing again, and a migration that fails after the hashing statements leaves
 # the clear rows untouched.
 #
+# The migration that replaces the clear ingest keys of the log sources by their
+# SHA-256 and a stored display hint is proved in the SAME start: the database
+# at the baseline holds sessions, invites and sources with six keys of
+# different shape, and one start applies both hashing migrations. Each key
+# becomes the digest the backend computes, its hint is what sourceKeyHint
+# returns for the clear key (the real function, run through tsx), no column
+# holds a clear key, a key issued before the start still passes the backend's
+# ingest authentication (the real app, started against that database), the
+# stored hash is not accepted as a key, a second start changes nothing, and a
+# key migration that fails at its last statement leaves its clear keys untouched
+# while the earlier token migration stays applied.
+#
 # Needs a Postgres server and either psql or Docker with a running container to
-# exec into. Run from anywhere:
+# exec into, and in backend/ npm ci plus npx prisma generate (the key proof runs
+# the backend's TypeScript through tsx). Run from anywhere:
 #   MIGRATE_TEST_PG            server URL without a database name, with the role
 #                              that may create databases (default
 #                              postgresql://postgres:postgres@127.0.0.1:5432);
@@ -283,6 +296,140 @@ run_migrate "${FXF}"
 check "token hashing, last statement fails: the start stops with exit 1" test "${RC}" -eq 1
 check "token hashing, last statement fails: nothing of the migration persisted (clear rows intact, column still named token)" \
   test "$(sql "${DB}" "SELECT token FROM \"Session\"")|$(sql "${DB}" "SELECT token FROM \"TeamInvite\"")" = "${SESS_CLEAR}|${INV_CLEAR}"
+
+# --- ingest keys are hashed in the same start as the tokens -------------------
+KEY_MIGRATION=20261219160000_hash_log_source_keys
+# Keys of different shape: a generated key, a short one, a long prefix, no
+# underscore, exactly 8 hidden characters, 8 shown plus tail leaving 4 hidden,
+# and the empty key.
+KEYS=(lf_0123456789abcdef01234567 lf_short telerithm_0123456789abcdef 0123456789abcdef lf_0123456789ab abcdefg_hijklmno "")
+# A throwaway script outside the repository: `hint <key>...` prints what the
+# backend's sourceKeyHint returns, `ingest <id>=<key>...` starts the real app
+# against $DATABASE_URL and prints the status POST /api/v1/ingest/<id> answers
+# with the key (an empty JSON body is refused with 400 after the key was
+# accepted, so 400 means authenticated, 403 means refused); the app's own log
+# lines share stdout, so the caller keeps only the three-digit lines.
+cat > "${WORK_DIR}/keys.mts" <<'TS'
+const [mode, ...args] = process.argv.slice(2);
+const backend = process.env.BACKEND_DIR;
+if (mode === "hint") {
+  const { sourceKeyHint } = await import(`${backend}/src/services/team/team-service.ts`);
+  for (const key of args) console.log(sourceKeyHint(key));
+} else if (mode === "ingest") {
+  const { createApp } = await import(`${backend}/src/app.ts`);
+  const server = createApp().listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const port = (server.address() as { port: number }).port;
+  for (const pair of args) {
+    const at = pair.indexOf("=");
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/ingest/${pair.slice(0, at)}`, {
+      method: "POST",
+      headers: { "x-api-key": pair.slice(at + 1), "content-type": "application/json" },
+      body: "{}",
+    });
+    console.log(response.status);
+  }
+  server.close();
+}
+process.exit(0);
+TS
+TSX="${BACKEND}/node_modules/.bin/tsx"
+# keys_tool <mode> <args...>: runs the script with a configuration that only
+# needs to be valid (ClickHouse and Redis are never contacted by these modes).
+keys_tool() {
+  DATABASE_URL="${KEYS_DB_URL:-${PG}/postgres}" CLICKHOUSE_URL=http://127.0.0.1:1 REDIS_URL=redis://127.0.0.1:1 \
+    BACKEND_DIR="${BACKEND}" "${TSX}" "${WORK_DIR}/keys.mts" "$@"
+}
+HINTS=()
+while IFS= read -r line; do HINTS+=("${line}"); done < <(keys_tool hint "${KEYS[@]}")
+# insert_clear_sources: one source per key at the baseline schema (column
+# "apiKey" still holds the clear key), in the team t1 of insert_clear_rows.
+insert_clear_sources() {
+  local i
+  for i in "${!KEYS[@]}"; do
+    sql "${DB}" "INSERT INTO \"LogSource\" (id, \"teamId\", name, type, config, \"apiKey\") VALUES ('src_${i}', 't1', 'source ${i}', 'HTTP', '{}', '${KEYS[$i]}')" >/dev/null
+  done
+}
+source_rows() { sql "${DB}" "SELECT id || '|' || \"apiKeyHash\" || '|' || \"keyHint\" FROM \"LogSource\" ORDER BY id"; }
+# expected_source_rows: the digest the backend stores and the hint the backend
+# computes, for every key.
+expected_source_rows() {
+  local i
+  for i in "${!KEYS[@]}"; do echo "src_${i}|$(node_hash "${KEYS[$i]}")|${HINTS[$i]}"; done
+}
+# holds_no_clear_key: no key (the empty one excepted) appears in any column of the table.
+holds_no_clear_key() {
+  local i
+  for i in "${!KEYS[@]}"; do
+    [ -n "${KEYS[$i]}" ] || continue
+    test "$(sql "${DB}" "SELECT count(*) FROM \"LogSource\" s WHERE s::text LIKE '%${KEYS[$i]}%'")" = 0 || return 1
+  done
+}
+source_index_names() { sql "${DB}" "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'LogSource' AND indexname LIKE '%apiKey%'"; }
+# ingest_statuses: the status of an ingest request for each key (non-empty ones), then
+# the stored hash of the first key, the first key against another source and an unknown key.
+ingest_statuses() {
+  local pairs=() i
+  for i in "${!KEYS[@]}"; do [ -n "${KEYS[$i]}" ] && pairs+=("src_${i}=${KEYS[$i]}"); done
+  pairs+=("src_0=$(node_hash "${KEYS[0]}")" "src_1=${KEYS[0]}" "src_0=lf_unknown")
+  KEYS_DB_URL="${URL}" keys_tool ingest "${pairs[@]}" | grep -E '^[0-9]{3}$' | tr '\n' ' '
+}
+
+check "key hashing: the hints come from the backend's sourceKeyHint (generated, short, long prefix, no underscore, empty)" \
+  test "${HINTS[0]}|${HINTS[1]}|${HINTS[2]}|${HINTS[3]}|${HINTS[4]}|${HINTS[5]}|${HINTS[6]}" = "lf_****4567|****|telerith****cdef|****cdef|lf_****89ab|****|****"
+
+legacy_db both_hashes "${BACKEND}" "${BASELINE_SCHEMA}"
+insert_clear_rows
+insert_clear_sources
+run_migrate
+check "key hashing: one start on a database with clear tokens and clear keys applies both hashing migrations: exit 0" test "${RC}" -eq 0
+check "key hashing: the token migration and the key migration both finished" \
+  test "$(sql "${DB}" "SELECT count(*) FROM _prisma_migrations WHERE migration_name IN ('${TOKEN_MIGRATION}', '${KEY_MIGRATION}') AND finished_at IS NOT NULL")" = 2
+check "key hashing: the session and the invite hold the backend's SHA-256 of their tokens" \
+  test "$(session_row)|$(invite_row)" = "s1|u1|${SESS_HASH}|2031-01-02 03:04:05.678|i1|t1|new@example.test|${INV_HASH}|ADMIN|2031-02-03 04:05:06.789"
+check "key hashing: every source holds the backend's SHA-256 of its key and the hint sourceKeyHint returns for it" \
+  test "$(source_rows)" = "$(expected_source_rows)"
+check "key hashing: the sources keep id, team, name, type, config and retention" \
+  test "$(sql "${DB}" "SELECT count(*) FROM \"LogSource\" WHERE \"teamId\" = 't1' AND name = 'source ' || substr(id, 5) AND type = 'HTTP' AND config = '{}' AND \"retentionDays\" = 7")" = "${#KEYS[@]}"
+check "key hashing: no column named apiKey is left and keyHint is NOT NULL" \
+  test "$(sql "${DB}" "SELECT count(*) FROM information_schema.columns WHERE table_name = 'LogSource' AND column_name = 'apiKey'")$(sql "${DB}" "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'LogSource' AND column_name = 'keyHint'")" = 0NO
+check "key hashing: the clear keys are in no column of the table" holds_no_clear_key
+check "key hashing: the unique index carries the new column name" test "$(source_index_names)" = "LogSource_apiKeyHash_key"
+check "key hashing: the hash is unique (a second source with the same hash is refused)" \
+  test "$(sql "${DB}" "INSERT INTO \"LogSource\" (id, \"teamId\", name, type, config, \"apiKeyHash\", \"keyHint\") VALUES ('dup', 't1', 'dup', 'HTTP', '{}', '$(node_hash "${KEYS[0]}")', '****')" 2>&1 | grep -c 'LogSource_apiKeyHash_key')" = 1
+check "key hashing: the database equals schema.prisma" schema_matches "${BACKEND}" "${SCHEMA}"
+# 400 is "key accepted, empty body refused": the key passed the backend's authentication.
+check "key hashing: a key issued before the start still passes ingest authentication; the stored hash, a foreign source's key and an unknown key do not" \
+  test "$(ingest_statuses)" = "400 400 400 400 400 400 403 403 403 "
+BEFORE_SECOND="$(source_rows)|$(session_row)|$(invite_row)"
+run_migrate
+check "key hashing: second start: exit 0, applies no migration, hashes nothing again" \
+  test "${RC}$(finished_rows)$(source_rows)|$(session_row)|$(invite_row)" = "0${COMMITTED}${BEFORE_SECOND}"
+check "key hashing: the migration file has no BEGIN or COMMIT of its own" \
+  test "$(grep -ciE '^[[:space:]]*(BEGIN|COMMIT|START TRANSACTION)' "${BACKEND}/prisma/migrations/${KEY_MIGRATION}/migration.sql")" = 0
+
+# All or nothing: the key migration followed by a failing statement leaves the
+# clear keys, the old column and no hint column; the token migration before it
+# stays applied (each migration is its own transaction).
+FXK="${WORK_DIR}/fxkeyfail/backend"
+mkdir -p "${FXK}/scripts" "${FXK}/prisma/migrations"
+cp "${BACKEND}/scripts/migrate.sh" "${FXK}/scripts/migrate.sh"
+cp "${BACKEND}/${BASELINE_SCHEMA}" "${FXK}/${BASELINE_SCHEMA}"
+cp "${BACKEND}/${SCHEMA}" "${FXK}/${SCHEMA}"
+cp "${BACKEND}/prisma/migrations/migration_lock.toml" "${FXK}/prisma/migrations/"
+for d in "${BACKEND}/prisma/migrations"/*/; do
+  cp -R "${d%/}" "${FXK}/prisma/migrations/"
+done
+echo 'SELECT 1 / 0;' >> "${FXK}/prisma/migrations/${KEY_MIGRATION}/migration.sql"
+ln -s "${BACKEND}/node_modules" "${FXK}/node_modules"
+legacy_db key_hash_fails "${FXK}" "${BASELINE_SCHEMA}"
+insert_clear_rows
+insert_clear_sources
+run_migrate "${FXK}"
+check "key hashing, last statement fails: the start stops with exit 1" test "${RC}" -eq 1
+check "key hashing, last statement fails: the keys are still clear, the column is still named apiKey and there is no keyHint" \
+  test "$(sql "${DB}" "SELECT string_agg(\"apiKey\", ',' ORDER BY id) FROM \"LogSource\"")|$(sql "${DB}" "SELECT count(*) FROM information_schema.columns WHERE table_name = 'LogSource' AND column_name = 'keyHint'")" = "$(IFS=,; echo "${KEYS[*]}")|0"
+check "key hashing, last statement fails: the earlier token migration stays applied" test "$(session_row)" = "s1|u1|${SESS_HASH}|2031-01-02 03:04:05.678"
 
 # --- the baseline schema file matches the baseline migration -------------------
 # `prisma migrate diff --from-empty --script` prints a leading `CREATE SCHEMA IF

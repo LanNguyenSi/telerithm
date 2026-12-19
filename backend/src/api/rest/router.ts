@@ -441,7 +441,9 @@ async function authenticateApiKey(req: Request, res: Response, next: NextFunctio
     return;
   }
 
-  const source = await prisma.logSource.findUnique({ where: { apiKey } });
+  // Only the SHA-256 of a key is stored, so the presented key is hashed before
+  // the lookup. The stored hash itself is therefore not a working key.
+  const source = await prisma.logSource.findUnique({ where: { apiKeyHash: hashValue(apiKey) } });
   if (!source) {
     res.status(403).json({ error: "Invalid API key" });
     return;
@@ -795,8 +797,8 @@ writeRoute(
 
 // Hard cutover: the new key replaces the old one in place, so the next ingest
 // request with the old key is a 403. The response is the only place the new
-// key is returned to this caller besides the audited reveal below. Like the
-// reveal, every answer of the handler is marked no-store.
+// key is ever returned and nothing can read it again: a lost key is replaced by
+// another rotation. Every answer of the handler is marked no-store.
 writeRoute(
   "post",
   "/sources/:id/rotate-key",
@@ -814,35 +816,6 @@ writeRoute(
       if (handlePrismaError(error, res, { notFound: "Source not found" })) return;
       throw error;
     }
-  },
-);
-
-// The only read path to a stored ingest key: lists and renames carry the
-// masked hint, never the key. OWNER and ADMIN only (canSeeSourceKeys); writeRoute
-// has already refused a VIEWER and answered a non-member of the owning team
-// like an unknown id, and a MEMBER passes the write gate, so the handler
-// answers 403 before the key is read. No answer of the handler is cached, error
-// answers included (the header is set before anything else). Every
-// successful reveal leaves one audit line with who looked at which source; the
-// line never carries the key.
-writeRoute(
-  "post",
-  "/sources/:id/reveal",
-  teamFromResource(loadSourceTeamId, "Source not found"),
-  async ({ req, res, userId, teamId, role }) => {
-    res.set("Cache-Control", "no-store");
-    if (!canSeeSourceKeys(role)) {
-      res.status(403).json({ error: "Forbidden" });
-      return;
-    }
-    const sourceId = String(req.params.id);
-    const apiKey = await teamService.revealSourceKey(teamId, sourceId);
-    if (apiKey === null) {
-      res.status(404).json({ error: "Source not found" });
-      return;
-    }
-    log.info({ sourceId, teamId, userId }, "Source key revealed");
-    res.json({ apiKey });
   },
 );
 
@@ -1648,10 +1621,10 @@ export function canWrite(role: TeamRoleName): boolean {
 
 // Who may see anything of a source's ingest key (the credential senders
 // authenticate with): OWNER and ADMIN only, the masked hint in list and rename
-// responses and the full key through POST /sources/:id/reveal. Written as an
-// allow list so a role added later cannot see keys until someone opts it in
-// here. A MEMBER who creates a source still gets the key once in the create
-// response, because a new source is unusable without it.
+// responses; no role can read a stored key. Written as an allow list so a role
+// added later cannot see the hint until someone opts it in here. A MEMBER who
+// creates a source still gets the key once in the create response, because a
+// new source is unusable without it.
 export function canSeeSourceKeys(role: TeamRoleName): boolean {
   return role === "OWNER" || role === "ADMIN";
 }

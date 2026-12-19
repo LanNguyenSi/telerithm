@@ -1,10 +1,12 @@
-// Unit tests for backend/src/seed.ts: the SEED_DEMO_DATA gate and the masked
-// API key line. Prisma, bcrypt and node:crypto are mocked, so no database,
-// hash or real uuid is touched. The module runs main() at import, so each
+// Unit tests for backend/src/seed.ts: the SEED_DEMO_DATA gate, the stored key
+// hash and hint, and the masked API key line. Prisma and bcrypt are mocked and
+// node:crypto keeps everything but randomUUID, so no database, password hash
+// or real uuid is touched. The module runs main() at import, so each
 // case sets the env vars, resets the module registry and imports the module
 // fresh; $disconnect (the finally() of main()) is the signal that the run is
 // over. Precedence: SEED_DEMO_DATA === "true" alone decides, NODE_ENV never
 // seeds and never overrides.
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { prismaMock, randomUUIDMock } = vi.hoisted(() => {
@@ -27,15 +29,19 @@ vi.mock("@prisma/client", () => ({
 
 vi.mock("bcrypt", () => ({ hashSync: vi.fn(() => "hash") }));
 
-vi.mock("node:crypto", () => ({ randomUUID: randomUUIDMock }));
+vi.mock("node:crypto", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:crypto")>()),
+  randomUUID: randomUUIDMock,
+}));
 
 // The uuid the seed masks: after the seed's own processing the generated key
 // is FIXED_KEY, so a leaked key is detectable in the printed output.
 const FIXED_UUID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 const FIXED_KEY = `lf_${FIXED_UUID.replace(/-/g, "").slice(0, 24)}`;
-// seed.ts masks with apiKey.slice(0, 7): the "lf_" prefix plus the first 4
-// characters, then "...".
-const MASKED_KEY = "lf_0f1e...";
+// The stored hint of the generated key (prefix, ****, last four characters)
+// and the SHA-256 the seed stores for it.
+const MASKED_KEY = "lf_****a5b4";
+const KEY_HASH = createHash("sha256").update(FIXED_KEY).digest("hex");
 
 async function runSeed(seedValue: string | undefined, nodeEnv: string | undefined): Promise<string[]> {
   vi.resetModules();
@@ -141,14 +147,23 @@ describe("seed API key output", () => {
     vi.resetModules();
   });
 
-  it("prints the masked key and where to read the full one, never the generated key itself", async () => {
+  it("prints the masked key and tells the reader to rotate it, never the generated key or its hash", async () => {
     const logs = await runSeed("true", "production");
     const all = logs.join("\n");
     expect(all).not.toContain(FIXED_KEY);
     expect(all).not.toContain(FIXED_UUID.replace(/-/g, ""));
+    expect(all).not.toContain(KEY_HASH);
     const keyLine = logs.find((line) => line.includes("API Key:"));
     expect(keyLine).toBeDefined();
     expect(keyLine).toContain(MASKED_KEY);
-    expect(keyLine).toContain("(full key: the source's page in the UI or the API)");
+    expect(keyLine).toContain("rotate the key in Settings");
+  });
+
+  it("stores the key's SHA-256 and its hint on the source and the clear key in no column", async () => {
+    await runSeed("true", "production");
+    const data = prismaMock.logSource.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ apiKeyHash: KEY_HASH, keyHint: MASKED_KEY });
+    expect(JSON.stringify(data)).not.toContain(FIXED_KEY);
+    expect("apiKey" in data).toBe(false);
   });
 });

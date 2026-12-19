@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
@@ -5424,6 +5425,19 @@ describe("API Routes", () => {
       ...overrides,
     });
 
+    // The digest the backend stores for an ingest key (lowercase hex SHA-256).
+    const sha256Hex = (value: string) => createHash("sha256").update(value).digest("hex");
+
+    // What the create and rotate writes put into the row, echoed back like the
+    // database returns it. The clear key is not part of the row.
+    const rowFromWrite = (data: Record<string, unknown>) => makeSourceRow({ ...data });
+
+    // True when no captured log call of any level carries one of the values.
+    const logsCarryNone = (...values: string[]) =>
+      (["info", "warn", "error", "debug"] as const).every((level) =>
+        childLog[level].mock.calls.every((call) => values.every((v) => !JSON.stringify(call).includes(v))),
+      );
+
     const makeSourceRow = (overrides: Record<string, unknown> = {}) => ({
       id: "src-1",
       teamId: "t1",
@@ -5431,7 +5445,8 @@ describe("API Routes", () => {
       type: "HTTP",
       config: {},
       retentionDays: 7,
-      apiKey: "lf_key",
+      apiKeyHash: sha256Hex("lf_key"),
+      keyHint: "****",
       createdAt: new Date("2026-03-23T00:00:00.000Z"),
       ...overrides,
     });
@@ -5450,7 +5465,8 @@ describe("API Routes", () => {
             type: "HTTP",
             config: {},
             retentionDays: 7,
-            apiKey: "lf_key",
+            apiKeyHash: sha256Hex("lf_key"),
+            keyHint: "****",
             createdAt: new Date("2026-03-23T00:00:00.000Z"),
           });
         },
@@ -5850,7 +5866,7 @@ describe("API Routes", () => {
         async (role, sees) => {
           asRole(role);
           mockedPrisma.logSource.findMany.mockResolvedValueOnce([
-            makeSourceRow({ apiKey: "lf_0123456789abcdef01234567" }),
+            makeSourceRow({ apiKeyHash: sha256Hex("lf_0123456789abcdef01234567"), keyHint: "lf_****4567" }),
           ]);
 
           const res = await authed(writeApp.get("/api/v1/sources?teamId=t1"));
@@ -5858,9 +5874,10 @@ describe("API Routes", () => {
           expect(res.status).toBe(200);
           expect(res.body.sources).toHaveLength(1);
           expect(res.body.sources[0]).toMatchObject({ id: "src-1", name: "web", type: "HTTP" });
-          // The full key is in no role's list response.
+          // Neither the key nor its stored hash is in any role's list response.
           expect(res.body.sources[0]).not.toHaveProperty("apiKey");
-          expect(res.text).not.toContain("0123456789abcdef");
+          expect(res.body.sources[0]).not.toHaveProperty("apiKeyHash");
+          expect(res.text).not.toContain(sha256Hex("lf_0123456789abcdef01234567"));
           if (sees) {
             expect(res.body.sources[0].keyHint).toBe("lf_****4567");
           } else {
@@ -5891,7 +5908,11 @@ describe("API Routes", () => {
           asRole(role);
           mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
           mockedPrisma.logSource.update.mockResolvedValueOnce(
-            makeSourceRow({ name: "renamed", apiKey: "lf_0123456789abcdef01234567" }),
+            makeSourceRow({
+              name: "renamed",
+              apiKeyHash: sha256Hex("lf_0123456789abcdef01234567"),
+              keyHint: "lf_****4567",
+            }),
           );
 
           const res = await authed(writeApp.put("/api/v1/sources/src-1")).send({ name: "renamed" });
@@ -5903,7 +5924,8 @@ describe("API Routes", () => {
             data: { name: "renamed" },
           });
           expect(res.body.source).not.toHaveProperty("apiKey");
-          expect(res.text).not.toContain("0123456789abcdef");
+          expect(res.body.source).not.toHaveProperty("apiKeyHash");
+          expect(res.text).not.toContain(sha256Hex("lf_0123456789abcdef01234567"));
           if (sees) {
             expect(res.body.source.keyHint).toBe("lf_****4567");
           } else {
@@ -5988,10 +6010,10 @@ describe("API Routes", () => {
         });
       });
 
-      it("POST /sources: the response carries the full key and is never cached", async () => {
+      it("POST /sources: the response carries the clear key once, never cached, and the row gets only its hash and hint", async () => {
         asRole("OWNER");
-        mockedPrisma.logSource.create.mockResolvedValueOnce(
-          makeSourceRow({ apiKey: "lf_0123456789abcdef01234567" }),
+        mockedPrisma.logSource.create.mockImplementationOnce(
+          async (args: { data: Record<string, unknown> }) => rowFromWrite(args.data),
         );
 
         const res = await authed(writeApp.post("/api/v1/sources")).send({
@@ -6001,8 +6023,23 @@ describe("API Routes", () => {
         });
 
         expect(res.status).toBe(201);
-        expect(res.body.source.apiKey).toBe("lf_0123456789abcdef01234567");
         expect(res.headers["cache-control"]).toBe("no-store");
+        const key = res.body.source.apiKey as string;
+        expect(key).toMatch(/^lf_[0-9a-f]{24}$/);
+        const data = mockedPrisma.logSource.create.mock.calls[0][0].data;
+        expect(data).toEqual({
+          teamId: "t1",
+          name: "prod",
+          type: "HTTP",
+          config: {},
+          retentionDays: 7,
+          apiKeyHash: sha256Hex(key),
+          keyHint: `lf_****${key.slice(-4)}`,
+        });
+        // Nothing but the hash and hint is written, and the answer holds no hash.
+        expect(JSON.stringify(data)).not.toContain(key);
+        expect(res.text).not.toContain(data.apiKeyHash as string);
+        expect(logsCarryNone(key, data.apiKeyHash as string)).toBe(true);
       });
 
       it("PUT /sources/:id: stores the trimmed name", async () => {
@@ -6034,22 +6071,28 @@ describe("API Routes", () => {
 
       it("a MEMBER gets the key in the POST response, and no later GET returns it", async () => {
         asRole("MEMBER");
-        mockedPrisma.logSource.create.mockResolvedValueOnce(makeSourceRow());
+        mockedPrisma.logSource.create.mockImplementationOnce(
+          async (args: { data: Record<string, unknown> }) => rowFromWrite(args.data),
+        );
         const created = await authed(writeApp.post("/api/v1/sources")).send({
           teamId: "t1",
           name: "web",
           type: "HTTP",
         });
         expect(created.status).toBe(201);
-        expect(created.body.source.apiKey).toBe("lf_key");
+        const key = created.body.source.apiKey as string;
+        expect(key).toMatch(/^lf_[0-9a-f]{24}$/);
 
         asRole("MEMBER");
-        mockedPrisma.logSource.findMany.mockResolvedValueOnce([makeSourceRow()]);
+        mockedPrisma.logSource.findMany.mockResolvedValueOnce([
+          rowFromWrite(mockedPrisma.logSource.create.mock.calls[0][0].data),
+        ]);
         const listed = await authed(writeApp.get("/api/v1/sources?teamId=t1"));
         expect(listed.status).toBe(200);
         expect(listed.body.sources[0]).not.toHaveProperty("apiKey");
         expect(listed.body.sources[0]).not.toHaveProperty("keyHint");
-        expect(listed.text).not.toContain("lf_key");
+        expect(listed.text).not.toContain(key);
+        expect(listed.text).not.toContain(sha256Hex(key));
       });
     });
 
@@ -6240,22 +6283,25 @@ describe("API Routes", () => {
         async (role) => {
           asRole(role);
           mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
-          mockedPrisma.logSource.update.mockImplementationOnce(async (args: { data: { apiKey: string } }) =>
-            makeSourceRow({ apiKey: args.data.apiKey }),
+          mockedPrisma.logSource.update.mockImplementationOnce(
+            async (args: { data: Record<string, unknown> }) => rowFromWrite(args.data),
           );
 
           const res = await authed(writeApp.post("/api/v1/sources/src-1/rotate-key"));
 
           expect(res.status).toBe(200);
+          const key = res.body.source.apiKey as string;
+          expect(key).toMatch(KEY_FORMAT);
+          // Hash and hint are replaced together, in one write scoped by id and team.
           expect(mockedPrisma.logSource.update).toHaveBeenCalledExactlyOnceWith({
             where: { id: "src-1", teamId: "t1" },
-            data: { apiKey: expect.stringMatching(KEY_FORMAT) },
+            data: { apiKeyHash: sha256Hex(key), keyHint: `lf_****${key.slice(-4)}` },
           });
-          const written = mockedPrisma.logSource.update.mock.calls[0][0].data.apiKey as string;
-          expect(written).not.toBe("lf_key");
+          expect(key).not.toBe("lf_key");
           expect(res.body.source).toMatchObject({ id: "src-1", teamId: "t1", name: "web" });
-          expect(res.body.source.apiKey).toBe(written);
           expect(res.headers["cache-control"]).toBe("no-store");
+          expect(res.text).not.toContain(sha256Hex(key));
+          expect(logsCarryNone(key, sha256Hex(key))).toBe(true);
           expect(clickhouseCalls()).toEqual([]);
         },
       );
@@ -6299,132 +6345,34 @@ describe("API Routes", () => {
         expect(res.headers["cache-control"]).toBe("no-store");
       });
 
-      describe("POST /sources/:id/reveal", () => {
-        const SECRET = "lf_0123456789abcdef01234567";
-
-        const reveal = () => authed(writeApp.post("/api/v1/sources/src-1/reveal"));
-
-        // The router resolves the owning team first (findUnique by id), then the
-        // service reads the key (findUnique by id and team).
-        const arrangeFound = () => {
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ apiKey: SECRET });
-        };
-
-        it.each(["OWNER", "ADMIN"] as const)(
-          "%s gets the full key as { apiKey }, scoped by id and team, never cached",
-          async (role) => {
-            asRole(role);
-            arrangeFound();
-
-            const res = await reveal();
-
-            expect(res.status).toBe(200);
-            expect(res.body).toEqual({ apiKey: SECRET });
-            expect(res.headers["cache-control"]).toBe("no-store");
-            expect(mockedPrisma.logSource.findUnique).toHaveBeenLastCalledWith({
-              where: { id: "src-1", teamId: "t1" },
-              select: { apiKey: true },
-            });
-            expect(mockedPrisma.logSource.update).not.toHaveBeenCalled();
-          },
-        );
-
-        it.each(["MEMBER", "VIEWER"] as const)("%s gets 403 and the key is never read", async (role) => {
+      // The reveal route is gone: every role gets the router's 404, and no
+      // source row is read.
+      it.each(["OWNER", "ADMIN", "MEMBER", "VIEWER"] as const)(
+        "POST /sources/:id/reveal: %s gets 404 and no source is read",
+        async (role) => {
           asRole(role);
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
 
-          const res = await reveal();
-
-          expect(res.status).toBe(403);
-          expect(res.body).toEqual({ error: "Forbidden" });
-          expect(res.text).not.toContain("lf_");
-          // Only the team lookup ran; the key lookup did not.
-          expect(mockedPrisma.logSource.findUnique).toHaveBeenCalledTimes(1);
-          expect(childLog.info).not.toHaveBeenCalledWith(expect.anything(), "Source key revealed");
-        });
-
-        // A VIEWER is refused by the write gate before the handler runs, so only
-        // the handler's own 403 (a MEMBER) is covered by the handler's header.
-        it("the handler's 403 for a MEMBER is marked no-store too", async () => {
-          asRole("MEMBER");
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
-
-          const res = await reveal();
-
-          expect(res.status).toBe(403);
-          expect(res.headers["cache-control"]).toBe("no-store");
-        });
-
-        it("a member of another team gets the same 404 as an unknown id, and no key lookup runs", async () => {
-          mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "other-team" });
-          mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
-          const foreign = await reveal();
-
-          mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce(null);
-          const unknown = await authed(writeApp.post("/api/v1/sources/nope/reveal"));
-
-          expect(foreign.status).toBe(404);
-          expect(unknown.status).toBe(404);
-          expect(foreign.text).toBe(unknown.text);
-          expect(mockedPrisma.logSource.findUnique).toHaveBeenCalledTimes(2);
-          expect(childLog.info).not.toHaveBeenCalledWith(expect.anything(), "Source key revealed");
-        });
-
-        it("answers 404 when the source vanishes between the team lookup and the key read", async () => {
-          asRole("OWNER");
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId: "t1" });
-          mockedPrisma.logSource.findUnique.mockResolvedValueOnce(null);
-
-          const res = await reveal();
+          const res = await authed(writeApp.post("/api/v1/sources/src-1/reveal"));
 
           expect(res.status).toBe(404);
-          expect(res.body).toEqual({ error: "Source not found" });
-          // The header is set before the handler's first branch, so error
-          // answers are marked too, not only the one that carries the key.
-          expect(res.headers["cache-control"]).toBe("no-store");
-          expect(childLog.info).not.toHaveBeenCalledWith(expect.anything(), "Source key revealed");
-        });
-
-        it("an unauthenticated caller gets 401", async () => {
-          const res = await writeApp.post("/api/v1/sources/src-1/reveal");
-
-          expect(res.status).toBe(401);
           expect(mockedPrisma.logSource.findUnique).not.toHaveBeenCalled();
-        });
-
-        it("logs exactly one audit line with source, team and user, and never the key", async () => {
-          asRole("ADMIN");
-          arrangeFound();
-
-          await reveal();
-
-          const revealLines = childLog.info.mock.calls.filter((call) => call[1] === "Source key revealed");
-          expect(revealLines).toEqual([
-            [{ sourceId: "src-1", teamId: "t1", userId: "user-1" }, "Source key revealed"],
-          ]);
-          for (const level of ["info", "warn", "error", "debug"] as const) {
-            for (const call of childLog[level].mock.calls) {
-              expect(JSON.stringify(call)).not.toContain("0123456789abcdef");
-            }
-          }
-        });
-      });
+        },
+      );
 
       // The two routes run against one in-memory source table that answers the
-      // lookups the router makes (by id for the team, by apiKey for ingest), so
+      // lookups the router makes (by id for the team, by apiKeyHash for ingest), so
       // the ingest key check sees the effect of the delete and the rotation.
       describe("against a stateful source table", () => {
         let rows: Array<ReturnType<typeof makeSourceRow>>;
 
         beforeEach(() => {
-          rows = [makeSourceRow({ apiKey: "lf_oldkey" })];
+          rows = [makeSourceRow({ apiKeyHash: sha256Hex("lf_oldkey"), keyHint: "****" })];
           mockedPrisma.logSource.findUnique.mockImplementation(
-            async (args: { where: { id?: string; apiKey?: string } }) =>
+            async (args: { where: { id?: string; apiKeyHash?: string } }) =>
               rows.find((row) =>
-                args.where.id !== undefined ? row.id === args.where.id : row.apiKey === args.where.apiKey,
+                args.where.id !== undefined
+                  ? row.id === args.where.id
+                  : row.apiKeyHash === args.where.apiKeyHash,
               ) ?? null,
           );
           mockedPrisma.logSource.findMany.mockImplementation(async () => [...rows]);
@@ -6433,9 +6381,10 @@ describe("API Routes", () => {
             return rows.splice(index, 1)[0];
           });
           mockedPrisma.logSource.update.mockImplementation(
-            async (args: { where: { id: string }; data: { apiKey: string } }) => {
+            async (args: { where: { id: string }; data: { apiKeyHash: string; keyHint: string } }) => {
               const row = rows.find((candidate) => candidate.id === args.where.id)!;
-              row.apiKey = args.data.apiKey;
+              row.apiKeyHash = args.data.apiKeyHash;
+              row.keyHint = args.data.keyHint;
               return row;
             },
           );
@@ -6484,6 +6433,12 @@ describe("API Routes", () => {
           const newKeyResponse = await ingest(newKey);
           expect(newKeyResponse.status).toBe(202);
 
+          // The stored hash is not a key: presenting it is refused like any unknown key.
+          const hashResponse = await ingest(sha256Hex(newKey));
+          expect(hashResponse.status).toBe(403);
+          expect(hashResponse.body).toEqual({ error: "Invalid API key" });
+          expect(logsCarryNone(newKey, sha256Hex(newKey), "lf_oldkey")).toBe(true);
+
           for (const role of ["MEMBER", "VIEWER"] as const) {
             asRole(role);
             const listed = await authed(writeApp.get("/api/v1/sources?teamId=t1"));
@@ -6492,19 +6447,15 @@ describe("API Routes", () => {
             expect(listed.body.sources[0], role).not.toHaveProperty("apiKey");
             expect(listed.body.sources[0], role).not.toHaveProperty("keyHint");
             expect(listed.text, role).not.toContain(newKey);
+            expect(listed.text, role).not.toContain(sha256Hex(newKey));
           }
 
           asRole("OWNER");
           const ownerList = await authed(writeApp.get("/api/v1/sources?teamId=t1"));
           expect(ownerList.body.sources[0]).not.toHaveProperty("apiKey");
           expect(ownerList.text).not.toContain(newKey);
+          expect(ownerList.text).not.toContain(sha256Hex(newKey));
           expect(ownerList.body.sources[0].keyHint).toBe(`lf_****${newKey.slice(-4)}`);
-
-          // The audited reveal hands the owner the same key the sender uses.
-          asRole("OWNER");
-          const revealed = await authed(writeApp.post("/api/v1/sources/src-1/reveal"));
-          expect(revealed.status).toBe(200);
-          expect(revealed.body).toEqual({ apiKey: newKey });
         });
 
         it("a refused rotation (MEMBER) leaves the old key working", async () => {
@@ -6529,7 +6480,8 @@ describe("API Routes", () => {
           type: "HTTP",
           config: {},
           retentionDays: 7,
-          apiKey: "lf_key",
+          apiKeyHash: sha256Hex("lf_key"),
+          keyHint: "****",
           createdAt: new Date("2026-03-23T00:00:00.000Z"),
         });
 
@@ -6584,16 +6536,6 @@ describe("API Routes", () => {
           found: (teamId) => mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId }),
           missing: () => mockedPrisma.logSource.findUnique.mockResolvedValueOnce(null),
           notFoundMessage: "Source not found",
-          mutations: () => [mockedPrisma.logSource.update],
-        },
-        {
-          name: "POST /sources/:id/reveal",
-          send: () => authed(writeApp.post("/api/v1/sources/src-1/reveal")),
-          found: (teamId) => mockedPrisma.logSource.findUnique.mockResolvedValueOnce({ teamId }),
-          missing: () => mockedPrisma.logSource.findUnique.mockResolvedValueOnce(null),
-          notFoundMessage: "Source not found",
-          // Read-only: it changes no row (the key-lookup count is pinned in
-          // the reveal tests above).
           mutations: () => [mockedPrisma.logSource.update],
         },
         {
@@ -6668,7 +6610,6 @@ describe("API Routes", () => {
             "POST /alerts/incidents/:id/resolve",
             "POST /alerts/rules/:id/mute",
             "POST /alerts/rules/:id/unmute",
-            "POST /sources/:id/reveal",
             "POST /sources/:id/rotate-key",
             "PUT /alerts/rules/:id",
             "PUT /issues/:id",

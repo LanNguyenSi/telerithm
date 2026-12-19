@@ -197,8 +197,8 @@ export interface LogSource {
   retentionDays: number;
   createdAt: string;
   // The full ingest credential. Present only in the create and rotate-key
-  // responses (once); list and rename responses never carry it. The reveal
-  // route returns it separately, to OWNER and ADMIN, with an audit log line.
+  // responses (once); list and rename responses never carry it, and the server
+  // keeps only its SHA-256, so a lost key is replaced by a rotation.
   apiKey?: string;
   // The masked ingest key (`lf_****a7c1`) for OWNER and ADMIN in list and rename
   // responses; absent, not masked, for MEMBER and VIEWER.
