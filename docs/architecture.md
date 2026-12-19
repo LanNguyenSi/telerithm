@@ -73,7 +73,7 @@ flowchart TD
   DISP -.->|log only| EM[Email]
 ```
 
-The Email branch only serves subscriptions that already exist: creating or switching to an `EMAIL` subscription is rejected until a mail transport exists. Alerting does not run on ingest: `AlertEvaluationWorker` polls every 60 seconds. Postgres also holds teams, users, sources, saved views and the other tenancy state; Redis also backs the health check.
+The Email branch only serves subscriptions that already exist: creating or switching to an `EMAIL` subscription is rejected until a mail transport exists. Alerting does not run on ingest: `AlertEvaluationWorker` polls every 60 seconds. Postgres also holds teams, users, sources, saved views and the other tenancy state; Redis is one of the three dependencies the `/api/v1/health` check pings, and the check keeps its cached result in process memory, not in Redis (see [docs/api.md](api.md), "Health check freshness").
 
 ## Ingestion pipeline
 
@@ -132,7 +132,7 @@ Key design choices:
 
 - **ClickHouse** holds log rows. Append-only, columnar, partitioned by day. Search and histogram queries hit ClickHouse directly. Log rows expire after 30 days through the table TTL in `backend/clickhouse/init.sql`. That file only runs on an empty ClickHouse data directory; change the TTL on a running instance with `ALTER TABLE logs MODIFY TTL toDateTime(timestamp) + INTERVAL <n> DAY`. The per-source `retentionDays` value is stored but not enforced.
 - **Postgres** holds tenancy state: teams, users, sources, alert rules, incidents, saved views, invites, escalation policies (schema only, see Alerting). Managed by Prisma.
-- **Redis** caches dashboard-overview summaries (`CacheService`, invalidated on ingest) and backs the `/api/v1/health` check. It does not hold SSE subscriber state: `StreamingService` is an in-process `EventEmitter`, so subscriber state does not survive past a single backend process.
+- **Redis** caches dashboard-overview summaries (`CacheService`, invalidated on ingest) and is one of the three dependencies the `/api/v1/health` check pings; the check keeps its cached result in process memory, not in Redis (Redis health must not depend on Redis; see [docs/api.md](api.md), "Health check freshness"). It does not hold SSE subscriber state: `StreamingService` is an in-process `EventEmitter`, so subscriber state does not survive past a single backend process.
 
 ## Alerting
 

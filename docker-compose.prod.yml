@@ -11,6 +11,19 @@
 # or empty instead of falling back to a default. Keep it that way
 # (scripts/compose-required-password.test.sh, a CI step, fails when a default
 # comes back).
+#
+# Published ports are bound to the loopback interface only (backend
+# "127.0.0.1:4000:4000", frontend "127.0.0.1:3000:3000"): this variant serves
+# plain HTTP reachable only from the host itself, never from the rest of the
+# network. To publish it you have to put a TLS-terminating reverse proxy on the
+# same host in front of it; that proxy reaches the services over 127.0.0.1. A
+# reverse proxy running in its own container cannot reach the host's loopback
+# ports, so it has to share a Docker network with these services and route to
+# the container addresses (backend:4000, frontend:3000) instead. The
+# container-side listen address stays 0.0.0.0 (HOST: 0.0.0.0) and the
+# healthchecks still probe 127.0.0.1 inside each container; only the published
+# host:port mappings are loopback-bound. scripts/dev-compose-loopback.test.sh
+# (a CI step) fails when a published port of this file loses its 127.0.0.1.
 name: telerithm-standalone
 
 # Bounded container logs: without this the json-file driver grows unbounded
@@ -138,7 +151,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     deploy:
       resources:
         limits:
@@ -196,7 +209,7 @@ services:
       retries: 3
       start_period: 30s
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     deploy:
       resources:
         limits:
