@@ -248,6 +248,8 @@ describe("dashboard load errors are readable", () => {
     renderInLogAuth(<TodayScreen />);
     expect(await screen.findByText("Could not load logs: Connection lost")).toBeInTheDocument();
     expect(screen.queryByText("Connection lost")).toBeNull();
+    // The page reloads every 30 s: an alert region would announce the same failure each time.
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("shows a generic retry text for a network failure on the logs today page", async () => {
@@ -255,6 +257,7 @@ describe("dashboard load errors are readable", () => {
     renderInLogAuth(<TodayScreen />);
     expect(await screen.findByText("Could not load logs. Please try again.")).toBeInTheDocument();
     expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("announces a failed log entry load as an alert naming the action", async () => {
