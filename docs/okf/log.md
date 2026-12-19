@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-19T15:05:07Z, ingest keys stored as SHA-256 plus hint: `api-authz-and-team-scoping.md` describes the hashed key, the hint and the removed reveal route; the docs whose sources moved were re-read and re-pointed, their claims hold
 - 2026-12-19T14:17:24Z, Re-stamp after session and invite tokens are stored as SHA-256: caller model and invite management rewritten in `api-authz-and-team-scoping.md`, line citations moved in the other docs.
 - 2026-12-19T14:12:28Z, Re-stamp after the readable load errors: `CHANGELOG.md` gained one Fixed entry; the statements of the two docs that cite it are unchanged.
 - 2026-12-19T08:37:38Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after the logger began to reduce every top-level error field to the allowlist of the central error handler (`backend/src/logger.ts`, `backend/src/repositories/prisma.ts`; `CHANGELOG.md` gained one `[Unreleased]` Changed bullet). Both docs cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged. No claim changed.
