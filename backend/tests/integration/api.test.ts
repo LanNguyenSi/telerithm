@@ -209,6 +209,7 @@ import { config } from "../../src/config/index.js";
 import { clickhouse } from "../../src/repositories/clickhouse.js";
 import { prisma } from "../../src/repositories/prisma.js";
 import { redis } from "../../src/repositories/redis.js";
+import { hashValue } from "../../src/utils/id.js";
 import { QueryService } from "../../src/services/query/query-service.js";
 // Test seams of the /health dependency-check cache (router.ts): the cache must
 // not carry a result across tests, and the TTL test swaps the clock instead of
@@ -346,7 +347,7 @@ function makeSession(overrides: Record<string, unknown> = {}) {
   return {
     id: "session-1",
     userId: "admin-1",
-    token: "sess_admin",
+    tokenHash: hashValue("sess_admin"),
     expiresAt: new Date("2099-01-01T00:00:00.000Z"),
     user: { status: "ACTIVE" },
     ...overrides,
@@ -680,6 +681,10 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(201);
       expect(res.body).toHaveProperty("token");
+      expect(res.body.token).toMatch(/^sess_[0-9a-f]{24}$/);
+      const written = mockedPrisma.session.create.mock.calls[0][0].data;
+      expect(written.tokenHash).toBe(hashValue(res.body.token));
+      expect(Object.values(written)).not.toContain(res.body.token);
       expect(res.body.user.status).toBe("ACTIVE");
       expect(mockedPrisma.user.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -992,7 +997,7 @@ describe("API Routes", () => {
     });
 
     it("does not inherit the previous test's unconsumed once-value", async () => {
-      const session = await mockedPrisma.session.findUnique({ where: { token: "anything" } });
+      const session = await mockedPrisma.session.findUnique({ where: { tokenHash: "anything" } });
       expect(session).toBeNull();
     });
   });
@@ -1679,12 +1684,12 @@ describe("API Routes", () => {
       // Two distinct tokens that resolve to two distinct users, proving
       // the limiter keys on the resolved user id rather than the raw
       // token (which would also separate these, masking a keying bug).
-      mockedPrisma.session.findUnique.mockImplementation(async (args: { where: { token: string } }) => {
-        if (args.where.token === "sess_rate_limit_probe_userA") {
-          return makeSession({ userId: "rl-user-a", token: args.where.token });
+      mockedPrisma.session.findUnique.mockImplementation(async (args: { where: { tokenHash: string } }) => {
+        if (args.where.tokenHash === hashValue("sess_rate_limit_probe_userA")) {
+          return makeSession({ userId: "rl-user-a", tokenHash: args.where.tokenHash });
         }
-        if (args.where.token === "sess_rate_limit_probe_userB") {
-          return makeSession({ userId: "rl-user-b", token: args.where.token });
+        if (args.where.tokenHash === hashValue("sess_rate_limit_probe_userB")) {
+          return makeSession({ userId: "rl-user-b", tokenHash: args.where.tokenHash });
         }
         return null;
       });
@@ -1708,12 +1713,12 @@ describe("API Routes", () => {
       // Two distinct tokens ("two logged-in devices") that both resolve to
       // the same user id: per decision, the limiter keys on the user, not
       // the session, so logging in again must not grant a fresh budget.
-      mockedPrisma.session.findUnique.mockImplementation(async (args: { where: { token: string } }) => {
+      mockedPrisma.session.findUnique.mockImplementation(async (args: { where: { tokenHash: string } }) => {
         if (
-          args.where.token === "sess_rate_limit_probe_deviceA" ||
-          args.where.token === "sess_rate_limit_probe_deviceB"
+          args.where.tokenHash === hashValue("sess_rate_limit_probe_deviceA") ||
+          args.where.tokenHash === hashValue("sess_rate_limit_probe_deviceB")
         ) {
-          return makeSession({ userId: "rl-user-shared", token: args.where.token });
+          return makeSession({ userId: "rl-user-shared", tokenHash: args.where.tokenHash });
         }
         return null;
       });
@@ -3843,7 +3848,7 @@ describe("API Routes", () => {
         id: "inv-logcheck-1",
         teamId: "t1",
         email: null,
-        token: TOKEN,
+        tokenHash: hashValue(TOKEN),
         role: "MEMBER",
         createdBy: "admin-1",
         expiresAt: new Date("2099-01-01T00:00:00.000Z"),
@@ -4185,7 +4190,7 @@ describe("API Routes", () => {
         id: "inv-1",
         teamId: "t1",
         email: null,
-        token: "inv_abcdef0123456789abcdef01",
+        tokenHash: hashValue("inv_abcdef0123456789abcdef01"),
         role: "MEMBER",
         createdBy: "admin-1",
         expiresAt: new Date("2099-01-01T00:00:00.000Z"),
@@ -4237,6 +4242,10 @@ describe("API Routes", () => {
 
         expect(res.status).toBe(200);
         expect(res.body.invites).toHaveLength(1);
+        // Neither the join token nor its stored hash is in the list.
+        expect(res.body.invites[0]).not.toHaveProperty("token");
+        expect(res.body.invites[0]).not.toHaveProperty("tokenHash");
+        expect(res.text).not.toContain(hashValue("inv_abcdef0123456789abcdef01"));
         expect(mockedPrisma.teamInvite.findMany).toHaveBeenCalledWith(
           expect.objectContaining({ where: expect.objectContaining({ teamId: "t1" }) }),
         );
@@ -4282,6 +4291,40 @@ describe("API Routes", () => {
 
         expect(res.status).toBe(201);
         expect(res.body.invite.teamId).toBe("t1");
+      });
+
+      it("returns the clear token once with Cache-Control: no-store, and stores only its SHA-256", async () => {
+        mockedConfig.multiTenant = true;
+        authAs("owner-1", { teamId: "t1", role: "OWNER" });
+        // The row the database hands back is the one that was written, so a log
+        // field built from it carries the real stored hash.
+        mockedPrisma.teamInvite.create.mockImplementationOnce(
+          async ({ data }: { data: Record<string, unknown> }) => makeTeamInvite(data),
+        );
+        for (const level of [childLog.info, childLog.warn, childLog.error, childLog.debug]) level.mockClear();
+
+        const res = await app
+          .post("/api/v1/teams/t1/invites")
+          .set("Authorization", "Bearer sess_admin")
+          .send({ role: "MEMBER" });
+
+        expect(res.status).toBe(201);
+        expect(res.headers["cache-control"]).toBe("no-store");
+        const token = res.body.invite.token as string;
+        expect(token).toMatch(/^inv_[0-9a-f]{24}$/);
+        const stored = mockedPrisma.teamInvite.create.mock.calls[0][0].data;
+        expect(stored.tokenHash).toBe(hashValue(token));
+        expect(Object.values(stored)).not.toContain(token);
+        // The stored hash is not echoed back either.
+        expect(res.body.invite).not.toHaveProperty("tokenHash");
+        expect(res.text).not.toContain(stored.tokenHash);
+        // No log line, at any level, carries the clear token or its hash.
+        const logged = JSON.stringify(
+          [childLog.info, childLog.warn, childLog.error, childLog.debug].map((level) => level.mock.calls),
+        );
+        expect(logged).toContain("Invite created");
+        expect(logged).not.toContain(token);
+        expect(logged).not.toContain(stored.tokenHash);
       });
     });
 
@@ -4416,7 +4459,7 @@ describe("API Routes", () => {
         id: "inv-accept-1",
         teamId: "t1",
         email: null,
-        token: TOKEN,
+        tokenHash: hashValue(TOKEN),
         role: "MEMBER",
         createdBy: "admin-1",
         expiresAt: new Date("2099-01-01T00:00:00.000Z"),
@@ -4462,6 +4505,33 @@ describe("API Routes", () => {
       error.code = "P2002";
       return error;
     }
+
+    it("finds the invite by the hash of the presented token, and answers 400 for the stored hash itself", async () => {
+      mockedPrisma.session.findUnique.mockResolvedValue(makeSession({ userId: "user-9" }));
+      mockedPrisma.teamMember.findUnique.mockResolvedValue(null);
+      openTransaction();
+      mockedPrisma.team.findUniqueOrThrow.mockResolvedValue({
+        id: "t1",
+        name: "Team",
+        slug: "team",
+        createdAt: new Date("2026-03-23T00:00:00.000Z"),
+      });
+      mockedPrisma.teamInvite.findUnique.mockImplementation(async (args: { where: { tokenHash: string } }) =>
+        args.where.tokenHash === hashValue(TOKEN) ? makeAcceptInvite() : null,
+      );
+
+      const bad = await app
+        .post(`/api/v1/invites/${hashValue(TOKEN)}/accept`)
+        .set("Authorization", "Bearer sess_admin");
+      expect(bad.status).toBe(400);
+      expect(bad.body).toEqual({ error: "Invalid invite token" });
+
+      const good = await postAccept();
+      expect(good.status).toBe(200);
+      expect(mockedPrisma.teamInvite.findUnique).toHaveBeenLastCalledWith({
+        where: { tokenHash: hashValue(TOKEN) },
+      });
+    });
 
     it("answers a P2002 from the membership create with 400 Already a member, without any Prisma text", async () => {
       authAsAccepter();
@@ -6723,7 +6793,7 @@ describe("API Routes", () => {
               id: "inv-1",
               teamId,
               email: null,
-              token: "inv_abcdef0123456789abcdef01",
+              tokenHash: hashValue("inv_abcdef0123456789abcdef01"),
               role: "MEMBER",
               createdBy: "admin-1",
               expiresAt: new Date("2099-01-01T00:00:00.000Z"),

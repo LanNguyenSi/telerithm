@@ -28,7 +28,8 @@ model User {
 model Session {
   id        String   @id @default(uuid())
   userId    String
-  token     String   @unique
+  // SHA-256 (hex) of the bearer token; the token itself is never stored.
+  tokenHash String   @unique
   expiresAt DateTime
   createdAt DateTime @default(now())
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -288,7 +289,8 @@ model TeamInvite {
   teamId    String
   team      Team      @relation(fields: [teamId], references: [id], onDelete: Cascade)
   email     String?
-  token     String    @unique
+  // SHA-256 (hex) of the join token; the token itself is never stored.
+  tokenHash String    @unique
   role      TeamRole  @default(MEMBER)
   createdBy String
   expiresAt DateTime

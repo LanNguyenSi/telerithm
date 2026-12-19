@@ -13,11 +13,15 @@ import {
   isSessionIdAuthorizedForTeam,
 } from "../../src/services/team/active-session.js";
 
+// SHA-256 (lowercase hex) of "sess_a", written out so the test pins the stored
+// form and does not recompute it with the code under test.
+const SESS_A_HASH = "06e9c2077fd90ef8c2c5bda58c89ae1118449b7405b958ab65b993ce3e5b67db";
+
 function row(overrides: Record<string, unknown> = {}) {
   return {
     id: "s1",
     userId: "u1",
-    token: "sess_a",
+    tokenHash: SESS_A_HASH,
     expiresAt: new Date(Date.now() + 60_000),
     user: { status: "ACTIVE" },
     ...overrides,
@@ -29,15 +33,26 @@ describe("findActiveSession", () => {
     findUnique.mockReset();
   });
 
-  it("looks the token up together with the user's status", async () => {
+  it("looks the token's SHA-256 up together with the user's status, never the token itself", async () => {
     findUnique.mockResolvedValue(row());
 
     await findActiveSession("sess_a");
 
     expect(findUnique).toHaveBeenCalledExactlyOnceWith({
-      where: { token: "sess_a" },
+      where: { tokenHash: SESS_A_HASH },
       include: { user: { select: { status: true } } },
     });
+  });
+
+  it("does not accept the stored hash as a token: the presented value is hashed once more and finds no row", async () => {
+    // A database that holds only digests: a row exists for the digest of
+    // "sess_a" and for nothing else.
+    findUnique.mockImplementation(async ({ where }: { where: { tokenHash: string } }) =>
+      where.tokenHash === SESS_A_HASH ? row() : null,
+    );
+
+    await expect(findActiveSession("sess_a")).resolves.not.toBeNull();
+    await expect(findActiveSession(SESS_A_HASH)).resolves.toBeNull();
   });
 
   it("returns the session of an ACTIVE user whose token has not expired", async () => {

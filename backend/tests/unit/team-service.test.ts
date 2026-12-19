@@ -123,6 +123,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
 
 import { TeamService, sourceKeyHint } from "../../src/services/team/team-service.js";
 import { InviteRejectedError } from "../../src/errors.js";
+import { hashValue } from "../../src/utils/id.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -133,12 +134,15 @@ const TEAM_B = "team-bbb";
 const USER_ID = "user-1";
 const ACTOR_ID = "actor-1";
 
+// The join token the caller holds; the database row holds only its SHA-256.
+const INVITE_TOKEN = "inv_abcdef0123456789abcdef01";
+
 function makeInvite(overrides: Record<string, unknown> = {}) {
   return {
     id: "invite-1",
     teamId: TEAM_A,
     email: null,
-    token: "inv_abcdef0123456789abcdef01",
+    tokenHash: hashValue(INVITE_TOKEN),
     role: "MEMBER",
     createdBy: ACTOR_ID,
     expiresAt: new Date(Date.now() + 60_000),
@@ -182,7 +186,7 @@ describe("TeamService.createInvite", () => {
       data: {
         teamId: TEAM_A,
         email: "x@y.com",
-        token: expect.stringMatching(/^inv_[0-9a-f]{24}$/),
+        tokenHash: expect.stringMatching(/^[0-9a-f]{64}$/),
         role: "ADMIN",
         createdBy: ACTOR_ID,
         expiresAt: expect.any(Date),
@@ -190,6 +194,18 @@ describe("TeamService.createInvite", () => {
     });
     expect(result.teamId).toBe(TEAM_A);
     expect(result.role).toBe("ADMIN");
+  });
+
+  it("returns the clear token once and writes only its SHA-256 to the row", async () => {
+    mockTeamInviteCreate.mockResolvedValue(makeInvite());
+
+    const result = await service.createInvite(TEAM_A, ACTOR_ID);
+
+    expect(result.token).toMatch(/^inv_[0-9a-f]{24}$/);
+    const data = mockTeamInviteCreate.mock.calls[0][0].data;
+    expect(data.tokenHash).toBe(hashValue(result.token));
+    expect(data).not.toHaveProperty("token");
+    expect(Object.values(data)).not.toContain(result.token);
   });
 
   it("defaults role to MEMBER and email to null when omitted", async () => {
@@ -249,9 +265,9 @@ describe("TeamService.acceptInvite", () => {
       createdAt: new Date("2024-01-15T10:00:00.000Z"),
     });
 
-    const result = await service.acceptInvite(invite.token, USER_ID);
+    const result = await service.acceptInvite(INVITE_TOKEN, USER_ID);
 
-    expect(mockTeamInviteFindUnique).toHaveBeenCalledWith({ where: { token: invite.token } });
+    expect(mockTeamInviteFindUnique).toHaveBeenCalledWith({ where: { tokenHash: hashValue(INVITE_TOKEN) } });
     expect(mockTeamMemberFindUnique).toHaveBeenCalledWith({
       where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
     });
@@ -275,6 +291,17 @@ describe("TeamService.acceptInvite", () => {
     });
   });
 
+  it("does not accept the stored hash as the token: the presented value is hashed before the lookup", async () => {
+    const invite = makeInvite();
+    mockTeamInviteFindUnique.mockImplementation(async ({ where }: { where: { tokenHash: string } }) =>
+      where.tokenHash === invite.tokenHash ? invite : null,
+    );
+
+    await expect(service.acceptInvite(invite.tokenHash, USER_ID)).rejects.toThrow("Invalid invite token");
+    expect(mockTeamMemberFindUnique).not.toHaveBeenCalled();
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
   it("rejects an invalid (unknown) token before touching membership state", async () => {
     mockTeamInviteFindUnique.mockResolvedValue(null);
 
@@ -292,10 +319,10 @@ describe("TeamService.acceptInvite", () => {
     const invite = makeInvite({ usedAt: new Date("2026-06-01T00:00:00.000Z") });
     mockTeamInviteFindUnique.mockResolvedValue(invite);
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow(
       "Invite already used",
     );
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamMemberFindUnique).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
   });
@@ -304,8 +331,8 @@ describe("TeamService.acceptInvite", () => {
     const invite = makeInvite({ expiresAt: new Date(Date.now() - 1000) });
     mockTeamInviteFindUnique.mockResolvedValue(invite);
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow("Invite expired");
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow("Invite expired");
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTransaction).not.toHaveBeenCalled();
   });
 
@@ -314,10 +341,10 @@ describe("TeamService.acceptInvite", () => {
     mockTeamInviteFindUnique.mockResolvedValue(invite);
     mockUserFindUnique.mockResolvedValue(makeUser({ id: USER_ID, email: "someone-else@x.com" }));
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow(
       "Invite is for a different email",
     );
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockUserFindUnique).toHaveBeenCalledWith({ where: { id: USER_ID } });
     expect(mockTransaction).not.toHaveBeenCalled();
   });
@@ -327,10 +354,10 @@ describe("TeamService.acceptInvite", () => {
     mockTeamInviteFindUnique.mockResolvedValue(invite);
     mockTeamMemberFindUnique.mockResolvedValue({ id: "existing-membership" });
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow(
       "Already a member of this team",
     );
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamMemberFindUnique).toHaveBeenCalledWith({
       where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
     });
@@ -352,10 +379,10 @@ describe("TeamService.acceptInvite", () => {
       createdAt: new Date("2024-01-15T10:00:00.000Z"),
     });
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow(
       "Invite already used",
     );
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
     expect(mockTeamInviteUpdateMany).toHaveBeenCalledWith({
       where: { id: invite.id, usedAt: null, expiresAt: { gt: expect.any(Date) } },
       data: { usedAt: expect.any(Date) },
@@ -392,8 +419,8 @@ describe("TeamService.acceptInvite", () => {
     // passes the pre-transaction checks because the mocked findUnique keeps
     // handing out the pre-consume snapshot; only the guarded updateMany
     // against the shared row decides.
-    await service.acceptInvite(invite.token, USER_ID);
-    await expect(service.acceptInvite(invite.token, "user-2")).rejects.toThrow(
+    await service.acceptInvite(INVITE_TOKEN, USER_ID);
+    await expect(service.acceptInvite(INVITE_TOKEN, "user-2")).rejects.toThrow(
       "Invite already used",
     );
     expect(mockTeamMemberCreate).toHaveBeenCalledTimes(1);
@@ -437,7 +464,7 @@ describe("TeamService.acceptInvite", () => {
     );
     mockTeamMemberCreate.mockRejectedValueOnce(new Error("membership insert failed"));
 
-    await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow(
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow(
       "membership insert failed",
     );
     expect(mockTeamInviteUpdateMany).toHaveBeenCalledOnce();
@@ -445,7 +472,7 @@ describe("TeamService.acceptInvite", () => {
 
     // The invite stayed unused, so a later accept can still consume it.
     mockTeamMemberCreate.mockResolvedValue({ id: "tm-1" });
-    await expect(service.acceptInvite(invite.token, "user-2")).resolves.toMatchObject({ id: TEAM_A });
+    await expect(service.acceptInvite(INVITE_TOKEN, "user-2")).resolves.toMatchObject({ id: TEAM_A });
     expect(row.usedAt).not.toBeNull();
     expect(mockTeamMemberCreate).toHaveBeenCalledTimes(2);
   });
@@ -464,11 +491,11 @@ describe("TeamService.acceptInvite", () => {
       });
       mockTeamInviteUpdateMany.mockResolvedValue({ count: 0 });
 
-      await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toThrow("Invite expired");
+      await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow("Invite expired");
       // Same rejection through the race branch is typed as well: reset the
       // clock so the repeat call runs the same path as the first one.
       vi.setSystemTime(base);
-      await expect(service.acceptInvite(invite.token, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+      await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
       expect(mockTeamMemberCreate).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
@@ -489,7 +516,7 @@ describe("TeamService.acceptInvite", () => {
       createdAt: new Date("2024-01-15T10:00:00.000Z"),
     });
 
-    await service.acceptInvite(invite.token, USER_ID);
+    await service.acceptInvite(INVITE_TOKEN, USER_ID);
 
     expect(mockUserFindUnique).toHaveBeenCalledWith({ where: { id: USER_ID } });
     expect(mockTeamInviteUpdateMany).toHaveBeenCalledWith({
@@ -525,6 +552,16 @@ describe("TeamService.listInvites", () => {
     });
     expect(result).toHaveLength(1);
     expect(result[0].teamId).toBe(TEAM_A);
+  });
+
+  it("lists an invite without its token and without the stored hash", async () => {
+    mockTeamInviteFindMany.mockResolvedValue([makeInvite()]);
+
+    const [listed] = await service.listInvites(TEAM_A);
+
+    expect(Object.keys(listed).sort()).toEqual(
+      ["createdAt", "createdBy", "email", "expiresAt", "id", "role", "teamId", "usedAt"],
+    );
   });
 
   it("never leaks another team's invites — a different teamId produces a differently-scoped query", async () => {
@@ -654,7 +691,7 @@ describe("TeamService.createTeam session check", () => {
   it("rejects a token whose user is DISABLED and creates nothing", async () => {
     mockSessionFindUnique.mockResolvedValue({
       userId: USER_ID,
-      token: "sess_x",
+      tokenHash: hashValue("sess_x"),
       expiresAt: new Date(Date.now() + 60_000),
       user: { status: "DISABLED" },
     });
@@ -666,7 +703,7 @@ describe("TeamService.createTeam session check", () => {
   it("creates the team for a token whose user is ACTIVE, with that user as OWNER", async () => {
     mockSessionFindUnique.mockResolvedValue({
       userId: USER_ID,
-      token: "sess_x",
+      tokenHash: hashValue("sess_x"),
       expiresAt: new Date(Date.now() + 60_000),
       user: { status: "ACTIVE" },
     });

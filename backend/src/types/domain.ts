@@ -169,16 +169,23 @@ export interface TeamWithRole extends Team {
   role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
 }
 
+// An invite as listed: the join token is not part of it. Postgres keeps only
+// the token's hash, so the token exists in exactly one place, the response to
+// the create call (CreatedTeamInvite).
 export interface TeamInvite {
   id: string;
   teamId: string;
   email?: string | null;
-  token: string;
   role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
   createdBy: string;
   expiresAt: string;
   usedAt?: string | null;
   createdAt: string;
+}
+
+/** The create response: the invite plus its join token, shown once and never stored in clear. */
+export interface CreatedTeamInvite extends TeamInvite {
+  token: string;
 }
 
 export interface LogSource {

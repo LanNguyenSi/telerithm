@@ -110,6 +110,7 @@ vi.mock("../../src/repositories/redis.js", () => ({
 
 import { prisma } from "../../src/repositories/prisma.js";
 import { redis } from "../../src/repositories/redis.js";
+import { hashValue } from "../../src/utils/id.js";
 
 type Mock = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
@@ -146,7 +147,7 @@ function sessionFor(token: string, userId: string, status: Status) {
   return {
     id: `row-${token}`,
     userId,
-    token,
+    tokenHash: hashValue(token),
     expiresAt: new Date("2099-01-01T00:00:00.000Z"),
     user: { status },
   };
@@ -155,8 +156,8 @@ function sessionFor(token: string, userId: string, status: Status) {
 // Looks a row up by token (bearer) or by id (a stream opened with a ticket).
 function mockSessions(...rows: Array<ReturnType<typeof sessionFor>>) {
   db.session.findUnique.mockImplementation(
-    async ({ where }: { where: { token?: string; id?: string } }) =>
-      rows.find((row) => (where.token !== undefined ? row.token === where.token : row.id === where.id)) ?? null,
+    async ({ where }: { where: { tokenHash?: string; id?: string } }) =>
+      rows.find((row) => (where.tokenHash !== undefined ? row.tokenHash === where.tokenHash : row.id === where.id)) ?? null,
   );
 }
 
@@ -233,7 +234,14 @@ describe("a session whose user is not ACTIVE", () => {
 
     expect(login.status).toBe(200);
     const token = login.body.token as string;
-    expect(token).toMatch(/^sess_/);
+    expect(token).toMatch(/^sess_[0-9a-f]{24}$/);
+    // The row written carries the SHA-256 of the token the caller got, and the
+    // clear token in no column.
+    expect(db.session.create).toHaveBeenCalledOnce();
+    const written = db.session.create.mock.calls[0][0].data;
+    expect(written.tokenHash).toBe(hashValue(token));
+    expect(written.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(Object.values(written)).not.toContain(token);
     mockSessions(sessionFor(token, "u1", "ACTIVE"));
     const res = await app.get("/api/v1/teams").set(bearer(token));
     expect(res.status).toBe(200);
@@ -280,6 +288,15 @@ describe("GET /api/v1/stream/logs re-validation", () => {
     const revalidate = await openStream("ticket");
 
     await expect(revalidate()).resolves.toBe(true);
+  });
+
+  it("refuses a stream whose bearer is the stored hash of a live session", async () => {
+    mockSessions(sessionFor("sess_a", "u1", "ACTIVE"));
+
+    const res = await app.get("/api/v1/stream/logs?teamId=t1").set(bearer(hashValue("sess_a")));
+
+    expect(res.status).toBe(401);
+    expect(subscribeCalls).toHaveLength(0);
   });
 
   it("fails the ticket stream's check once the user is disabled after the stream opened", async () => {
@@ -401,7 +418,7 @@ describe("POST /api/v1/auth/logout", () => {
     const res = await app.post("/api/v1/auth/logout").set(bearer("sess_phone"));
 
     expect(res.status).toBe(204);
-    expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { token: "sess_phone" } });
+    expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { tokenHash: hashValue("sess_phone") } });
   });
 
   it("leaves the user's other sessions alone: the delete is keyed on the token, not on the user", async () => {
@@ -411,11 +428,20 @@ describe("POST /api/v1/auth/logout", () => {
 
     const where = db.session.deleteMany.mock.calls[0][0].where;
     expect(where).not.toHaveProperty("userId");
-    expect(where.token).not.toBe("sess_laptop");
+    expect(where.tokenHash).not.toBe(hashValue("sess_laptop"));
   });
 
   it("answers 401 without a token and deletes nothing", async () => {
     const res = await app.post("/api/v1/auth/logout");
+
+    expect(res.status).toBe(401);
+    expect(db.session.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("answers 401 when the stored hash is presented as the token, and deletes nothing", async () => {
+    mockSessions(sessionFor("sess_phone", "u1", "ACTIVE"));
+
+    const res = await app.post("/api/v1/auth/logout").set(bearer(hashValue("sess_phone")));
 
     expect(res.status).toBe(401);
     expect(db.session.deleteMany).not.toHaveBeenCalled();

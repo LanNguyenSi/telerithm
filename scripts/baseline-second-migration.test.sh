@@ -24,6 +24,13 @@
 # the baseline, and the byte check that baseline.prisma reproduces the baseline
 # migration (the CI job Backend runs the same comparison as its own step).
 #
+# The migration that replaces the clear session and invite tokens by their
+# SHA-256 is proved on rows inserted at the baseline schema: each clear token
+# becomes the digest the backend computes for it (Node's SHA-256), ids, expiry
+# and uniqueness stay, no column holds the clear token, a second start hashes
+# nothing again, and a migration that fails after the hashing statements leaves
+# the clear rows untouched.
+#
 # Needs a Postgres server and either psql or Docker with a running container to
 # exec into. Run from anywhere:
 #   MIGRATE_TEST_PG            server URL without a database name, with the role
@@ -206,6 +213,76 @@ check "repository, database at the baseline: exit 0" test "${RC}" -eq 0
 check "repository, database at the baseline: baseline recorded as applied" has_text "recording the baseline migration ${BASELINE} as applied"
 check "repository, database at the baseline: the committed migrations finished, data kept" test "$(finished_rows)$(user_rows)" = "${COMMITTED}1"
 check "repository, database at the baseline: equals schema.prisma" schema_matches "${BACKEND}" "${SCHEMA}"
+
+# --- session and invite tokens are hashed in place ----------------------------
+TOKEN_MIGRATION=20261219150000_hash_session_and_invite_tokens
+SESS_CLEAR=sess_0123456789abcdef01234567
+INV_CLEAR=inv_89abcdef0123456789abcdef
+# The digest the backend stores for a token: SHA-256 of the UTF-8 bytes, hex
+# (hashValue in backend/src/utils/id.ts).
+node_hash() { node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "$1"; }
+SESS_HASH="$(node_hash "${SESS_CLEAR}")"
+INV_HASH="$(node_hash "${INV_CLEAR}")"
+# insert_clear_rows: one live session and one open invite at the baseline schema
+# (column "token" still holds the clear value), for the user u1 of legacy_db.
+insert_clear_rows() {
+  sql "${DB}" "INSERT INTO \"Session\" (id, \"userId\", token, \"expiresAt\") VALUES ('s1', 'u1', '${SESS_CLEAR}', '2031-01-02 03:04:05.678')" >/dev/null
+  sql "${DB}" "INSERT INTO \"Team\" (id, name, slug) VALUES ('t1', 'Ops', 'ops')" >/dev/null
+  sql "${DB}" "INSERT INTO \"TeamInvite\" (id, \"teamId\", email, token, role, \"createdBy\", \"expiresAt\") VALUES ('i1', 't1', 'new@example.test', '${INV_CLEAR}', 'ADMIN', 'u1', '2031-02-03 04:05:06.789')" >/dev/null
+}
+session_row() { sql "${DB}" "SELECT id || '|' || \"userId\" || '|' || \"tokenHash\" || '|' || \"expiresAt\" FROM \"Session\""; }
+invite_row() { sql "${DB}" "SELECT id || '|' || \"teamId\" || '|' || email || '|' || \"tokenHash\" || '|' || role || '|' || \"expiresAt\" FROM \"TeamInvite\""; }
+# no_token_column: neither table has a column named token any more.
+no_token_column() { test "$(sql "${DB}" "SELECT count(*) FROM information_schema.columns WHERE table_name IN ('Session', 'TeamInvite') AND column_name = 'token'")" = 0; }
+# holds_no_clear_token: the clear values appear in no column of either table.
+holds_no_clear_token() {
+  test "$(sql "${DB}" "SELECT (SELECT count(*) FROM \"Session\" s WHERE s::text LIKE '%${SESS_CLEAR}%') + (SELECT count(*) FROM \"TeamInvite\" i WHERE i::text LIKE '%${INV_CLEAR}%')")" = 0
+}
+unique_index_names() { sql "${DB}" "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename IN ('Session', 'TeamInvite') AND indexname LIKE '%token%'"; }
+
+legacy_db token_hash "${BACKEND}" "${BASELINE_SCHEMA}"
+insert_clear_rows
+run_migrate
+check "token hashing: start on a database holding clear tokens: exit 0" test "${RC}" -eq 0
+check "token hashing: the migration finished" test "$(sql "${DB}" "SELECT count(*) FROM _prisma_migrations WHERE migration_name = '${TOKEN_MIGRATION}' AND finished_at IS NOT NULL")" = 1
+check "token hashing: the session keeps id, user and expiry and holds the backend's SHA-256 of its token" \
+  test "$(session_row)" = "s1|u1|${SESS_HASH}|2031-01-02 03:04:05.678"
+check "token hashing: the invite keeps id, team, email, role and expiry and holds the backend's SHA-256 of its token" \
+  test "$(invite_row)" = "i1|t1|new@example.test|${INV_HASH}|ADMIN|2031-02-03 04:05:06.789"
+check "token hashing: no column named token is left" no_token_column
+check "token hashing: the clear tokens are in no column" holds_no_clear_token
+check "token hashing: both unique indexes carry the new column name" \
+  test "$(unique_index_names)" = "Session_tokenHash_key,TeamInvite_tokenHash_key"
+check "token hashing: the hash is unique (a second row with the same hash is refused)" \
+  test "$(sql "${DB}" "INSERT INTO \"Session\" (id, \"userId\", \"tokenHash\", \"expiresAt\") VALUES ('s2', 'u1', '${SESS_HASH}', now())" 2>&1 | grep -c 'Session_tokenHash_key')" = 1
+check "token hashing: the database equals schema.prisma" schema_matches "${BACKEND}" "${SCHEMA}"
+run_migrate
+check "token hashing: second start: exit 0" test "${RC}" -eq 0
+check "token hashing: second start takes the migration-history path" has_text "migration history found"
+check "token hashing: second start does not hash again" test "$(session_row)|$(invite_row)" = "s1|u1|${SESS_HASH}|2031-01-02 03:04:05.678|i1|t1|new@example.test|${INV_HASH}|ADMIN|2031-02-03 04:05:06.789"
+check "token hashing: second start applies no migration again" test "$(finished_rows)" = "${COMMITTED}"
+check "token hashing: the migration file has no BEGIN or COMMIT of its own" \
+  test "$(grep -ciE '^[[:space:]]*(BEGIN|COMMIT|START TRANSACTION)' "${BACKEND}/prisma/migrations/${TOKEN_MIGRATION}/migration.sql")" = 0
+
+# All or nothing: the same migration followed by a failing statement leaves the
+# clear rows as they were. The scratch copy replaces only that migration's SQL.
+FXF="${WORK_DIR}/fxfail/backend"
+mkdir -p "${FXF}/scripts" "${FXF}/prisma/migrations"
+cp "${BACKEND}/scripts/migrate.sh" "${FXF}/scripts/migrate.sh"
+cp "${BACKEND}/${BASELINE_SCHEMA}" "${FXF}/${BASELINE_SCHEMA}"
+cp "${BACKEND}/${SCHEMA}" "${FXF}/${SCHEMA}"
+cp "${BACKEND}/prisma/migrations/migration_lock.toml" "${FXF}/prisma/migrations/"
+for d in "${BACKEND}/prisma/migrations"/*/; do
+  cp -R "${d%/}" "${FXF}/prisma/migrations/"
+done
+echo 'SELECT 1 / 0;' >> "${FXF}/prisma/migrations/${TOKEN_MIGRATION}/migration.sql"
+ln -s "${BACKEND}/node_modules" "${FXF}/node_modules"
+legacy_db token_hash_fails "${FXF}" "${BASELINE_SCHEMA}"
+insert_clear_rows
+run_migrate "${FXF}"
+check "token hashing, last statement fails: the start stops with exit 1" test "${RC}" -eq 1
+check "token hashing, last statement fails: nothing of the migration persisted (clear rows intact, column still named token)" \
+  test "$(sql "${DB}" "SELECT token FROM \"Session\"")|$(sql "${DB}" "SELECT token FROM \"TeamInvite\"")" = "${SESS_CLEAR}|${INV_CLEAR}"
 
 # --- the baseline schema file matches the baseline migration -------------------
 # `prisma migrate diff --from-empty --script` prints a leading `CREATE SCHEMA IF

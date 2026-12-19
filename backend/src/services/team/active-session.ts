@@ -1,13 +1,16 @@
 import { prisma } from "../../repositories/prisma.js";
+import { hashValue } from "../../utils/id.js";
 
 // The one place a bearer token turns into a session. A token is live only
 // while its row exists, it has not expired and its user is ACTIVE. The status
 // check reads the user on every request, so disabling an account locks out
 // its tokens at once, even for a session row that was not deleted (login
 // refuses a user who is not ACTIVE, so a session of such a user is stale).
+// The table holds only the SHA-256 of a token, so the presented value is
+// hashed before the lookup; the stored hash itself does not authenticate.
 export async function findActiveSession(token: string) {
   const session = await prisma.session.findUnique({
-    where: { token },
+    where: { tokenHash: hashValue(token) },
     include: { user: { select: { status: true } } },
   });
   return liveSessionOrNull(session);
