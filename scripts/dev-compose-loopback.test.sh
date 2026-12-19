@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Regression check for the dev stack's published ports: every entry of every
-# service's "ports:" list in docker-compose.yml must be bound to the loopback
-# interface, that is start with "127.0.0.1:" (or, in the long syntax, set
-# host_ip: 127.0.0.1). The dev stack runs with open signup and default or no
+# Regression check for the published ports of docker-compose.yml (dev) and
+# docker-compose.prod.yml (the standalone non-Traefik reference variant): every
+# entry of every service's "ports:" list in both files must be bound to the
+# loopback interface, that is start with "127.0.0.1:" (or, in the long syntax,
+# set host_ip: 127.0.0.1). The dev stack runs with open signup and default or no
 # datastore credentials, so a published port without a host IP ("4000:4000",
 # "4000", or long syntax without host_ip) or with 0.0.0.0: is reachable, and
-# on the open-signup stack registerable, from the whole local network.
+# on the open-signup stack registerable, from the whole local network. The
+# standalone prod variant is checked for the same reason: it is plain HTTP, so
+# an unbound port would expose it to the local network with no TLS in front.
 #
 # One more thing in the same file gets checked, because it is easy to break
 # silently: the host the backend healthcheck probes must be 127.0.0.1, because
@@ -20,12 +23,20 @@
 # non-loopback port.
 #
 # Usage: bash scripts/dev-compose-loopback.test.sh [path to docker-compose.yml]
-# With no argument the repository's docker-compose.yml is checked; the named
-# file is the subject of the positive control and of every mutated copy.
+# With no argument (how CI calls it) the repository's docker-compose.yml is
+# checked, and docker-compose.prod.yml is checked in addition (its positive and
+# one negative control, at the end). With a file argument, that file is the
+# subject of the positive control and of every mutated copy, and the prod
+# controls are skipped (so the child of control k, which passes an argument,
+# does not run or recurse into them).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${1:-${SCRIPT_DIR}/../docker-compose.yml}"
+# The standalone prod compose, checked in addition in the no-argument run only.
+# SCRIPT_DIR is absolute, so this path is too (no need to resolve it like the
+# file argument, which may be relative).
+PROD_COMPOSE_FILE="${SCRIPT_DIR}/../docker-compose.prod.yml"
 
 if [ ! -f "${COMPOSE_FILE}" ]; then
   echo "FAIL - ${COMPOSE_FILE} not found"
@@ -299,6 +310,31 @@ services:
 YML
 expect_fail "${SCRATCH}/no-backend-healthcheck.yml" "backend without a healthcheck is rejected by the probe check" \
   "no backend healthcheck test parsed" check_probe
+
+# n. the standalone prod compose gets the same published-port rule (its ports
+#    are plain HTTP, so an unbound port would expose it to the local network).
+#    Only in the no-argument run (how CI calls the script): the file argument
+#    names the subject of the controls above, so the prod checks are not driven
+#    from it, and the child of control k (which passes an argument) skips them
+#    and cannot recurse. The parser and its rejected forms are already covered
+#    by controls a-h on the dev copy, so the prod file gets only its positive
+#    control and one negative control here, not a copy of the whole table.
+if [ "$#" -eq 0 ]; then
+  if [ ! -f "${PROD_COMPOSE_FILE}" ]; then
+    bad "prod compose ${PROD_COMPOSE_FILE} not found"
+  else
+    check "${PROD_COMPOSE_FILE}"
+    if [ "${RC}" -eq 0 ] && grep -q "all published ports" <<< "${OUT}"; then
+      ok "shipped docker-compose.prod.yml passes the loopback check"
+    else bad "shipped docker-compose.prod.yml: rc=${RC} out=${OUT}"; fi
+    # one negative control on a mutated copy: an unbound backend entry must be
+    # rejected and named with its service and entry (the sed target is the
+    # quoted port mapping, not the healthcheck's http://127.0.0.1:4000/... URL)
+    sed 's|"127\.0\.0\.1:4000:4000"|"4000:4000"|' "${PROD_COMPOSE_FILE}" > "${SCRATCH}/prod-no-host-ip.yml"
+    expect_fail "${SCRATCH}/prod-no-host-ip.yml" "prod entry without host IP is rejected" 'service "backend"'
+    expect_fail "${SCRATCH}/prod-no-host-ip.yml" "prod entry without host IP names the entry" "4000:4000"
+  fi
+fi
 
 echo
 echo "passed: ${PASS}, failed: ${FAIL}"
