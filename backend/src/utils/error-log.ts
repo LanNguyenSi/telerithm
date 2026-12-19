@@ -1,7 +1,18 @@
-// What the central error handler may put into the log line of an unhandled
-// error. The invariant: the line never carries argument values of a Prisma
-// call, nor anything that follows a literal `://` in a message. The handler
-// in app.ts is the one place that enforces it, for every route.
+// What the backend may put into the log line of an error. The invariant: no log
+// line carries an own field of a top-level error object (headers, request data,
+// a response body), nor argument values of a Prisma call, nor anything that
+// follows a literal `://` in a message.
+//
+// The logger in logger.ts is the enforcing place: its `formatters.log` runs
+// describeUnhandledError over every top-level error field of every line, in the
+// root logger and in children, so every present and future log call gets it
+// without editing each one. The central handler in app.ts uses the same helper
+// for its "Unhandled error" line, and repositories/prisma.ts uses it for the
+// Prisma error event (a plain object the logger cannot tell from an error).
+// Limits of the logger's reach, not of this helper: an error nested deeper than
+// one level, a message a caller builds itself before the call, and an error
+// logged with no message (pino then uses the raw error text as the line's
+// message) are not reduced here.
 //
 // Why a message is not enough to scrub: a PrismaClientValidationError prints
 // the complete call arguments (a subscription's webhook URL with its path and
