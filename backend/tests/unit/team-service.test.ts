@@ -121,7 +121,8 @@ vi.mock("../../src/repositories/prisma.js", () => ({
   },
 }));
 
-import { TeamService, sourceKeyHint } from "../../src/services/team/team-service.js";
+import { TeamService } from "../../src/services/team/team-service.js";
+import { sourceKeyHint } from "../../src/utils/source-key-hint.js";
 import { InviteRejectedError } from "../../src/errors.js";
 import { hashValue } from "../../src/utils/id.js";
 

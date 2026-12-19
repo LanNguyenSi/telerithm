@@ -2,6 +2,7 @@ import { PrismaClient } from "@prisma/client";
 import { hashSync } from "bcrypt";
 import { randomUUID } from "node:crypto";
 import { hashValue } from "./utils/id.js";
+import { sourceKeyHint } from "./utils/source-key-hint.js";
 
 const prisma = new PrismaClient();
 
@@ -39,10 +40,7 @@ async function main() {
   });
 
   const apiKey = `lf_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-  // The masked form the Settings list shows (`lf_****a7c1`, what sourceKeyHint
-  // returns for a key of this shape). Not imported from the team service so the
-  // seed does not load the server configuration.
-  const keyHint = `lf_****${apiKey.slice(-4)}`;
+  const keyHint = sourceKeyHint(apiKey);
   const source = await prisma.logSource.create({
     data: {
       teamId: team.id,

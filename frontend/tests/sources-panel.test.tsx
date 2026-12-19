@@ -100,7 +100,7 @@ describe("SourcesPanel", () => {
     }));
     expect(await screen.findByTestId("new-source-api-key")).toHaveTextContent("lf_newkey");
     expect(screen.getByRole("dialog")).toHaveTextContent(/shown only now and cannot be shown again/);
-    expect(screen.getByRole("dialog")).toHaveTextContent(/rotate the key of the source/);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/an owner or admin can rotate the key of the source/);
     expect(mocks.refresh).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Done" }));

@@ -33,8 +33,8 @@
 #
 # The migration that replaces the clear ingest keys of the log sources by their
 # SHA-256 and a stored display hint is proved in the SAME start: the database
-# at the baseline holds sessions, invites and sources with six keys of
-# different shape, and one start applies both hashing migrations. Each key
+# at the baseline holds sessions, invites and sources with seven keys
+# of different shape (an empty one included), and one start applies both hashing migrations. Each key
 # becomes the digest the backend computes, its hint is what sourceKeyHint
 # returns for the clear key (the real function, run through tsx), no column
 # holds a clear key, a key issued before the start still passes the backend's
@@ -313,7 +313,7 @@ cat > "${WORK_DIR}/keys.mts" <<'TS'
 const [mode, ...args] = process.argv.slice(2);
 const backend = process.env.BACKEND_DIR;
 if (mode === "hint") {
-  const { sourceKeyHint } = await import(`${backend}/src/services/team/team-service.ts`);
+  const { sourceKeyHint } = await import(`${backend}/src/utils/source-key-hint.ts`);
   for (const key of args) console.log(sourceKeyHint(key));
 } else if (mode === "ingest") {
   const { createApp } = await import(`${backend}/src/app.ts`);

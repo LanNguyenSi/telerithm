@@ -328,8 +328,8 @@ export function SourcesPanel({
                 intro={
                   <>
                     Copy the API key for <span className="font-medium text-ink">{created.name}</span> now.
-                    It is shown only now and cannot be shown again. If you lose it, rotate the key of the
-                    source to get a new one. Send logs with it as the source credential.
+                    It is shown only now and cannot be shown again. If you lose it, an owner or admin can
+                    rotate the key of the source to get a new one. Send logs with it as the source credential.
                   </>
                 }
                 apiKey={created.apiKey}
