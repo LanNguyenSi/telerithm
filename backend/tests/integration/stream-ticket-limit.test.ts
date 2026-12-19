@@ -92,6 +92,7 @@ vi.mock("../../src/repositories/redis.js", () => ({
 }));
 
 import { prisma } from "../../src/repositories/prisma.js";
+import { hashValue } from "../../src/utils/id.js";
 
 type Mock = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
@@ -123,13 +124,14 @@ beforeEach(() => {
   sessions.clear();
   db.session.findUnique.mockReset();
   db.teamMember.findUnique.mockReset();
-  db.session.findUnique.mockImplementation(async ({ where }: { where: { token?: string } }) => {
-    const userId = where.token === undefined ? undefined : sessions.get(where.token);
+  db.session.findUnique.mockImplementation(async ({ where }: { where: { tokenHash?: string } }) => {
+    const token = [...sessions.keys()].find((t) => hashValue(t) === where.tokenHash);
+    const userId = token === undefined ? undefined : sessions.get(token);
     if (userId === undefined) return null;
     return {
-      id: `row-${where.token}`,
+      id: `row-${token}`,
       userId,
-      token: where.token,
+      tokenHash: where.tokenHash,
       expiresAt: new Date("2099-01-01T00:00:00.000Z"),
       user: { status: "ACTIVE" },
     };

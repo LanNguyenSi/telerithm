@@ -21,6 +21,7 @@ import {
 } from "../../services/team/active-session.js";
 import { consumeStreamTicket, issueStreamTicket } from "../../services/streaming/stream-ticket.js";
 import { ConflictError, ForbiddenError, InviteRejectedError, NotFoundError } from "../../errors.js";
+import { hashValue } from "../../utils/id.js";
 import { createWriteRoute, teamFromBody, teamFromResource, type TeamRoleName } from "./write-route.js";
 import {
   addUserToTeamSchema,
@@ -672,7 +673,9 @@ apiRouter.post(
   "/auth/logout",
   asyncHandler(async (req, res) => {
     if ((await requireAuth(req, res)) === null) return;
-    await prisma.session.deleteMany({ where: { token: parseToken(req.header("authorization")) } });
+    await prisma.session.deleteMany({
+      where: { tokenHash: hashValue(parseToken(req.header("authorization"))) },
+    });
     res.status(204).end();
   }),
 );
@@ -2195,9 +2198,10 @@ writeRoute(
 // --- Team Invites ---
 
 // Invite management is restricted to OWNER/ADMIN of the affected team: an
-// invite grants membership up to role ADMIN, and the list payload carries the
-// join token, so mere membership must not be enough (cross-tenant IDOR /
-// privilege escalation otherwise).
+// invite grants membership up to role ADMIN, and the list payload names the
+// invitee's email and role, so mere membership must not be enough
+// (cross-tenant IDOR / privilege escalation otherwise). The join token is in
+// no list: only the create response carries it.
 function canManageInvites(role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER"): boolean {
   return role === "OWNER" || role === "ADMIN";
 }
@@ -2232,6 +2236,9 @@ apiRouter.post(
     }
     try {
       const invite = await teamService.createInvite(teamId, userId, parsed.data.role, parsed.data.email);
+      // The only response that carries the join token (the table keeps its
+      // hash only), so no cache may keep it.
+      res.set("Cache-Control", "no-store");
       res.status(201).json({ invite });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });

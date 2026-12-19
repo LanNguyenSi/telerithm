@@ -4,13 +4,14 @@ import type {
   RegistrationResult,
   Team,
   TeamInvite,
+  CreatedTeamInvite,
   TeamWithRole,
   User,
 } from "../../types/domain.js";
 import { config } from "../../config/index.js";
 import { InviteRejectedError } from "../../errors.js";
 import { prisma } from "../../repositories/prisma.js";
-import { generateId } from "../../utils/id.js";
+import { generateId, hashValue } from "../../utils/id.js";
 import { hashPassword, verifyPassword } from "../../utils/password.js";
 import { createChildLogger } from "../../logger.js";
 import { findActiveSession } from "./active-session.js";
@@ -341,7 +342,7 @@ export class TeamService {
     createdByUserId: string,
     role: "ADMIN" | "MEMBER" | "VIEWER" = "MEMBER",
     email?: string,
-  ): Promise<TeamInvite> {
+  ): Promise<CreatedTeamInvite> {
     if (!config.multiTenant) {
       throw new Error("Invites are disabled in single-tenant mode");
     }
@@ -350,18 +351,21 @@ export class TeamService {
       data: {
         teamId,
         email: email ?? null,
-        token,
+        tokenHash: hashValue(token),
         role,
         createdBy: createdByUserId,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
       },
     });
     log.info({ teamId, inviteId: invite.id }, "Invite created");
-    return this.mapInvite(invite);
+    // The one place the clear token leaves the service: the row holds its hash.
+    return { ...this.mapInvite(invite), token };
   }
 
   async acceptInvite(inviteToken: string, userId: string): Promise<Team> {
-    const invite = await prisma.teamInvite.findUnique({ where: { token: inviteToken } });
+    const invite = await prisma.teamInvite.findUnique({
+      where: { tokenHash: hashValue(inviteToken) },
+    });
     if (!invite) throw new InviteRejectedError("Invalid invite token");
     if (invite.usedAt) throw new InviteRejectedError("Invite already used");
     if (invite.expiresAt < new Date()) throw new InviteRejectedError("Invite expired");
@@ -428,7 +432,6 @@ export class TeamService {
     id: string;
     teamId: string;
     email: string | null;
-    token: string;
     role: string;
     createdBy: string;
     expiresAt: Date;
@@ -439,7 +442,6 @@ export class TeamService {
       id: invite.id,
       teamId: invite.teamId,
       email: invite.email,
-      token: invite.token,
       role: invite.role as TeamInvite["role"],
       createdBy: invite.createdBy,
       expiresAt: invite.expiresAt.toISOString(),
@@ -468,7 +470,7 @@ export class TeamService {
     await prisma.session.create({
       data: {
         userId: user.id,
-        token,
+        tokenHash: hashValue(token),
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       },
     });

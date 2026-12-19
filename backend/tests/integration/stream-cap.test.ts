@@ -122,6 +122,7 @@ vi.mock("../../src/repositories/redis.js", () => ({
 }));
 
 import { prisma } from "../../src/repositories/prisma.js";
+import { hashValue } from "../../src/utils/id.js";
 
 type Mock = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
@@ -150,7 +151,7 @@ function sessionFor(token: string, userId: string) {
   return {
     id: `row-${token}`,
     userId,
-    token,
+    tokenHash: hashValue(token),
     expiresAt: new Date("2099-01-01T00:00:00.000Z"),
     user: { status: "ACTIVE" },
   };
@@ -160,8 +161,8 @@ const ROWS = [sessionFor("sess_a", "u1"), sessionFor("sess_b", "u2")];
 
 function mockSessions(...rows: Array<ReturnType<typeof sessionFor>>) {
   db.session.findUnique.mockImplementation(
-    async ({ where }: { where: { token?: string; id?: string } }) =>
-      rows.find((row) => (where.token !== undefined ? row.token === where.token : row.id === where.id)) ??
+    async ({ where }: { where: { tokenHash?: string; id?: string } }) =>
+      rows.find((row) => (where.tokenHash !== undefined ? row.tokenHash === where.tokenHash : row.id === where.id)) ??
       null,
   );
 }
