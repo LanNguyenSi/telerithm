@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Tests for the deploy targets in the Makefile: they must refuse to run when a
-# tracked file has local changes and must never stash or discard anything.
+# tracked file has local changes and must never stash or discard anything. They
+# must also refuse on any branch other than master, since each target runs
+# `git pull --rebase origin master` and builds that tree, so a run from a
+# feature branch would rebase and ship that branch; the branch is matched
+# exactly (a name fragment such as `master-fix` and a tag named `master` are
+# not enough) and the expected branch is written into the Makefile, with no
+# variable that sets it. The scratch repository therefore lives on `master`.
+# It also checks that a local `master` ahead of `origin/master` still deploys
+# and that under `make -j` the refusal still precedes every `docker` call.
 # They also cover deploy-preflight, the prerequisite they all run before any
 # build: it refuses when .env.production is missing, when
 # `docker compose ... config --quiet` exits non-zero, and when that command
@@ -93,9 +101,11 @@ cat > "${STUB_DIR}/pull-rewrite-preflight" <<'REWRITE'
 # deploy-preflight target is deleted (the name stays in .PHONY, as a
 # prerequisite and as a target line), with =true that recipe becomes `@true`.
 # Exits non-zero when the file holds no deploy-preflight target line, so a
-# rewrite that matches nothing cannot pass silently.
+# rewrite that matches nothing cannot pass silently. The target line may carry
+# prerequisites (it depends on require-clean-tree), so the match ignores what
+# follows the colon.
 awk '
-  /^deploy-preflight:$/ {
+  /^deploy-preflight:/ {
     found = 1
     print
     if (ENVIRON["STUB_PULL_REWRITES_PREFLIGHT"] == "true") print "\t@true"
@@ -133,12 +143,15 @@ echo "POSTGRES_PASSWORD=dummy" > "${REPO}/.env.production"
   git commit -q -m init
   echo "# second" >> docker-compose.traefik.yml
   git commit -q -am second
-  git branch -m trunk
+  git branch -m master
   # a side branch holding one empty commit: merging it with --no-commit leaves
   # MERGE_HEAD in place while the working tree stays clean
   git switch -q -c side
   git commit -q --allow-empty -m side
-  git switch -q trunk
+  git switch -q master
+  # branches other than master for the refusal cases; kept for the whole run
+  # (reset_repo only switches back to master and cleans, never deletes a branch)
+  for b in feature/x feature/master master-fix trunk; do git branch -q "$b"; done
 )
 
 PASS=0
@@ -158,7 +171,7 @@ reset_repo() {
     cd "${REPO}" || exit 1
     git rebase --abort >/dev/null 2>&1
     git merge --abort >/dev/null 2>&1
-    git switch -q trunk
+    git switch -q master
     git checkout -q -- . && git reset -q --hard && git clean -qfd -e .env.production
   )
 }
@@ -250,7 +263,71 @@ for target in deploy deploy-backend deploy-frontend; do
   if [ "${RC}" -ne 0 ] && grep -q "HEAD is detached" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
     ok "${target}: detached HEAD refused, nothing pulled"
   else bad "${target}: detached HEAD rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+
+  # a branch other than master is refused before anything is pulled; the match
+  # is exact, so a feature branch, a name that only contains master and the
+  # former scratch branch name trunk are all refused, and nothing is pulled
+  for b in feature/x feature/master master-fix trunk; do
+    reset_repo
+    (cd "${REPO}" && git switch -q "${b}")
+    run_make "${target}"
+    if [ "${RC}" -ne 0 ] \
+      && grep -q "refusing to deploy" <<< "${OUT}" \
+      && grep -q "branch '${b}' is checked out" <<< "${OUT}" \
+      && grep -q "'master' only" <<< "${OUT}" \
+      && grep -q "git switch master" <<< "${OUT}" \
+      && [ ! -s "${CALL_LOG}" ]; then
+      ok "${target}: branch ${b} refused, nothing pulled or built"
+    else bad "${target}: branch ${b} rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+  done
+
+  # the expected branch is written into the Makefile: a make command-line
+  # variable of the same kind a target might read does not set it, so a deploy
+  # from feature/x stays refused.
+  reset_repo
+  (cd "${REPO}" && git switch -q feature/x)
+  : > "${CALL_LOG}"; rm -f "${CALL_LOG}.pulled"
+  OUT="$(cd "${REPO}" && make "${target}" DEPLOY_BRANCH=feature/x 2>&1)"; RC=$?
+  if [ "${RC}" -ne 0 ] && grep -q "refusing to deploy" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
+    ok "${target}: a DEPLOY_BRANCH make variable does not switch off the branch guard"
+  else bad "${target}: DEPLOY_BRANCH override rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+
+  # a local master ahead of origin/master (the server holds a commit the
+  # upstream does not, e.g. the committed domain edit): the deploy still goes
+  # through. A guard that refused this state would fail this row.
+  reset_repo
+  (cd "${REPO}" && git update-ref refs/remotes/origin/master HEAD~1)
+  run_make "${target}"
+  if [ "${RC}" -eq 0 ] && grep -qx "git pull --rebase origin master" "${CALL_LOG}" \
+    && grep -q "^docker compose .* build " "${CALL_LOG}" && grep -q "^docker compose .* up -d" "${CALL_LOG}"; then
+    ok "${target}: local master ahead of origin/master deploys (pull, build, up)"
+  else bad "${target}: local master ahead of origin/master rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+  (cd "${REPO}" && git update-ref -d refs/remotes/origin/master)
+
+  # under make -j the refusal still comes before anything else: deploy-preflight
+  # depends on require-clean-tree, so a -j run on another branch leaves an
+  # empty call log (no pull, no docker call of any kind).
+  reset_repo
+  (cd "${REPO}" && git switch -q feature/x)
+  : > "${CALL_LOG}"; rm -f "${CALL_LOG}.pulled"
+  OUT="$(cd "${REPO}" && make -j4 "${target}" 2>&1)"; RC=$?
+  if [ "${RC}" -ne 0 ] && grep -q "refusing to deploy" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
+    ok "${target}: -j4 on feature/x refused, nothing pulled or built"
+  else bad "${target}: -j4 on feature/x rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+  reset_repo
 done
+
+# --- the branch check matches the branch, not a fragment or a tag ---
+# A tag named master next to the branch master is not a refusal: the guard
+# compares the full symbolic ref against refs/heads/master.
+reset_repo
+(cd "${REPO}" && git tag master)
+run_make deploy
+if [ "${RC}" -eq 0 ] && grep -qx "git pull --rebase origin master" "${CALL_LOG}"; then
+  ok "deploy: a tag named master next to the branch master deploys"
+else bad "deploy: tag master on branch master rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+(cd "${REPO}" && git tag -d master >/dev/null 2>&1)
+reset_repo
 
 # --- deploy-preflight: every deploy target renders the compose file first ---
 # The deploy targets depend on deploy-preflight (after require-clean-tree) and
