@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { config } from "../config/index.js";
 import { createChildLogger } from "../logger.js";
+import { describeUnhandledError } from "../utils/error-log.js";
 
 const log = createChildLogger("prisma");
 
@@ -15,8 +16,12 @@ export const prisma = new PrismaClient({
       : [{ emit: "event", level: "error" }],
 });
 
+// The Prisma client's error event is a plain object (message, target, timestamp,
+// attributes) with no `stack`, so the logger's error check leaves it alone.
+// Reduce it here with the same helper, so the line keeps only the named fields
+// and its message ends at its first `://`.
 prisma.$on("error" as never, (e: unknown) => {
-  log.error(e, "Prisma error");
+  log.error(describeUnhandledError(e), "Prisma error");
 });
 
 export async function connectDatabase(): Promise<void> {
