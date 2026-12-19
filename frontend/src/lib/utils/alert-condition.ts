@@ -9,6 +9,16 @@ const KNOWN_VERBS: Record<EditableAlertCondition, string> = {
 };
 
 /**
+ * Words for a stored condition that the edit form no longer offers, so its
+ * notice never prints the raw enum value. A value this build does not know is
+ * lowercased, with spaces for underscores.
+ */
+export function formatLegacyConditionLabel(condition: string): string {
+  if (condition === "ANOMALY_DETECTED") return "anomaly detection";
+  return condition.toLowerCase().replace(/_/g, " ");
+}
+
+/**
  * Readable condition of a rule, e.g. "more than 50 in 5 min". ANOMALY_DETECTED
  * rules (older rows) have no threshold to show. A value this build does not
  * know is lowercased with its underscores turned into spaces, never dropped.

@@ -6,6 +6,7 @@ import { useLogAuth } from "@/components/logs/log-auth-context";
 import { Card } from "@/components/ui/card";
 import { SkeletonCard } from "@/components/ui/skeleton";
 import { BROWSER_SESSION, getLogById, getLogContext } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { decodeHtml, formatDate, levelTone } from "@/lib/utils/format";
 import type { LogEntry } from "@/types";
 
@@ -34,7 +35,7 @@ export function LogDetailScreen({
         if (active) setLog(entry);
       })
       .catch((loadError) => {
-        if (active) setError(loadError instanceof Error ? loadError.message : "Could not load log");
+        if (active) setError(describeActionFailure(loadError, "load the log entry"));
       })
       .finally(() => { if (active) setLoading(false); });
 
@@ -73,7 +74,7 @@ export function LogDetailScreen({
   if (error || !log) {
     return (
       <Card>
-        <div className="flex flex-col items-center gap-3 py-12 text-center">
+        <div role="alert" className="flex flex-col items-center gap-3 py-12 text-center">
           <p className="text-base font-medium text-ink">Log not found</p>
           <p className="max-w-md text-sm text-muted">{error ?? "The requested log entry could not be loaded."}</p>
           <Link

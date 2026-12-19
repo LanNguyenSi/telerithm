@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { describeActionFailure } from "@/lib/utils/action-failure";
+import { formatLegacyConditionLabel } from "@/lib/utils/alert-condition";
 import { ALERT_CONDITIONS, type AlertRule, type AlertRuleInput, type EditableAlertCondition } from "@/types";
 
 const CONDITION_LABELS: Record<EditableAlertCondition, string> = {
@@ -83,7 +85,7 @@ export function AlertRuleForm({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Saving the rule failed.");
+      setError(describeActionFailure(err, "save the rule"));
     } finally {
       setPending(false);
     }
@@ -152,9 +154,9 @@ export function AlertRuleForm({
                 </option>
               ))}
             </select>
-            {legacyCondition ? (
+            {legacyCondition && rule ? (
               <p className="mt-1 text-xs text-muted">
-                This rule uses {rule?.condition}, which is no longer supported. Pick a condition to save it.
+                This rule uses {formatLegacyConditionLabel(rule.condition)}, which is no longer supported. Pick a condition to save it.
               </p>
             ) : null}
           </div>

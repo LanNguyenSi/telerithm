@@ -242,6 +242,41 @@ describe("dashboard page headings", () => {
   });
 });
 
+describe("dashboard load errors are readable", () => {
+  it("shows a readable load error on the logs today page (text only, no live alert region)", async () => {
+    mocks.getLogs.mockRejectedValue(new Error("Connection lost"));
+    renderInLogAuth(<TodayScreen />);
+    expect(await screen.findByText("Could not load logs: Connection lost")).toBeInTheDocument();
+    expect(screen.queryByText("Connection lost")).toBeNull();
+    // The page reloads every 30 s: an alert region would announce the same failure each time.
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a generic retry text for a network failure on the logs today page", async () => {
+    mocks.getLogs.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderInLogAuth(<TodayScreen />);
+    expect(await screen.findByText("Could not load logs. Please try again.")).toBeInTheDocument();
+    expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("announces a failed log entry load as an alert naming the action", async () => {
+    mocks.getLogById.mockRejectedValue(new Error("Log not found"));
+    await act(async () => {
+      renderInLogAuth(<LogDetailScreen paramsPromise={Promise.resolve({ id: "l1" })} />);
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load the log entry: Log not found");
+  });
+
+  it("announces a failed issues load as an alert, generic on a network failure", async () => {
+    mocks.getIssues.mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<IssueExplorer team={team} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load issues. Please try again.");
+  });
+});
+
 describe("select comboboxes are named", () => {
   it("names the Level combobox on the logs today page through its label", () => {
     renderInLogAuth(<TodayScreen />);
