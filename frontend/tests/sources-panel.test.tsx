@@ -1,21 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-  type RenderResult,
-} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const mocks = vi.hoisted(() => ({
   createSource: vi.fn(),
   renameSource: vi.fn(),
   deleteSource: vi.fn(),
   rotateSourceKey: vi.fn(),
-  revealSourceKey: vi.fn(),
   refresh: vi.fn(),
 }));
 
@@ -26,7 +16,6 @@ vi.mock("@/lib/api/client", () => ({
   renameSource: mocks.renameSource,
   deleteSource: mocks.deleteSource,
   rotateSourceKey: mocks.rotateSourceKey,
-  revealSourceKey: mocks.revealSourceKey,
 }));
 
 import { SourcesPanel } from "@/components/settings/sources-panel";
@@ -41,37 +30,16 @@ const source: Source = {
   keyHint: "lf_****_key",
 };
 
-/** What the list API sends for the fixture source, and the full key behind it. */
+/** What the list API sends for the fixture source. */
 const MASKED = "lf_****_key";
-const FULL_KEY = "lf_existing_key";
 
 function renderPanel(role: TeamRole, sources: Source[] = [source]) {
   return render(<SourcesPanel sources={sources} teamId="team-1" role={role} />);
 }
 
-function renderWithHint(keyHint: string): RenderResult {
-  return renderPanel("OWNER", [{ ...source, keyHint }]);
-}
-
-/** A promise the test settles by hand, to hold a request in flight. */
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-beforeEach(() => {
-  mocks.revealSourceKey.mockResolvedValue({ apiKey: FULL_KEY });
-});
-
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
-  vi.useRealTimers();
 });
 
 describe("SourcesPanel", () => {
@@ -93,17 +61,14 @@ describe("SourcesPanel", () => {
       expect(container.querySelector("span.font-mono")).toBeNull();
       expect(screen.queryByRole("button", { name: /API key of/ })).toBeNull();
       expect(container.textContent).not.toMatch(/undefined/);
-      expect(mocks.revealSourceKey).not.toHaveBeenCalled();
     },
   );
 
   it.each(["OWNER", "ADMIN"] as const)(
-    "shows the key hint of a listed source to %s without asking the API for the key",
+    "shows the key hint of a listed source to %s",
     (role) => {
-      const { container } = renderPanel(role);
+      renderPanel(role);
       expect(screen.getByText(MASKED)).toBeInTheDocument();
-      expect(container.textContent).not.toMatch(/lf_existing_key/);
-      expect(mocks.revealSourceKey).not.toHaveBeenCalled();
     },
   );
 
@@ -134,6 +99,8 @@ describe("SourcesPanel", () => {
       type: "DOCKER",
     }));
     expect(await screen.findByTestId("new-source-api-key")).toHaveTextContent("lf_newkey");
+    expect(screen.getByRole("dialog")).toHaveTextContent(/shown only now and cannot be shown again/);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/an owner or admin can rotate the key of the source/);
     expect(mocks.refresh).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -205,507 +172,25 @@ describe("SourcesPanel", () => {
   });
 });
 
-describe("SourcesPanel: key hint and reveal in the list", () => {
-  it("shows the hint exactly as the API sent it, whatever its shape", () => {
-    const { container } = renderPanel("OWNER", [{ ...source, keyHint: "****" }]);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(/^\*\*\*\*$/);
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
+describe("SourcesPanel: the listed key is a masked hint without reveal or copy", () => {
+  it.each(["lf_****_key", "****", "telerith****cdef"])("shows the hint %s exactly as the API sent it", (keyHint) => {
+    renderPanel("OWNER", [{ ...source, keyHint }]);
+    expect(screen.getByTestId("source-api-key").textContent).toBe(keyHint);
   });
 
-  it("reveals the full key on click through the API and hides it again", async () => {
-    const { container } = renderPanel("OWNER");
-    const reveal = screen.getByRole("button", { name: "Reveal API key of web" });
-    expect(reveal).toHaveAttribute("aria-pressed", "false");
-    expect(mocks.revealSourceKey).not.toHaveBeenCalled();
+  it.each(["OWNER", "ADMIN"] as const)("offers %s no Reveal, Hide or Copy control for a listed key", (role) => {
+    renderPanel(role);
+    expect(screen.getByTestId("source-api-key")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reveal|Hide|Copy/ })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
 
-    fireEvent.click(reveal);
-
-    expect(await screen.findByRole("button", { name: "Hide API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(mocks.revealSourceKey).toHaveBeenCalledExactlyOnceWith("src-1", { via: "proxy" });
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-
-    fireEvent.click(screen.getByRole("button", { name: "Hide API key of web" }));
-
+  it("shows the new hint after the list refreshes with a rotated key", () => {
+    const { rerender } = renderPanel("OWNER");
     expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-    expect(mocks.revealSourceKey).toHaveBeenCalledTimes(1);
-
-    // The hidden key was dropped, so the next reveal asks the API again.
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    expect(await screen.findByRole("button", { name: "Hide API key of web" })).toBeInTheDocument();
-    expect(mocks.revealSourceKey).toHaveBeenCalledTimes(2);
-  });
-
-  it("shows a loading state while the reveal is in flight and keeps the hint until it answers", async () => {
-    const pending = deferred<{ apiKey: string }>();
-    mocks.revealSourceKey.mockReturnValueOnce(pending.promise);
-    const { container } = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-
-    const busy = screen.getByRole("button", { name: "Reveal API key of web" });
-    expect(busy).toBeDisabled();
-    expect(busy).toHaveTextContent("Loading...");
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeDisabled();
-    expect(screen.getByTestId("source-key-status")).toHaveTextContent("Loading the key");
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-
-    await act(async () => {
-      pending.resolve({ apiKey: FULL_KEY });
-    });
-
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-    expect(screen.getByRole("button", { name: "Hide API key of web" })).toBeEnabled();
-    expect(screen.getByTestId("source-key-status")).toBeEmptyDOMElement();
-  });
-
-  it.each([
-    ["403", new Error("Forbidden")],
-    ["404", new Error("Source not found")],
-    ["a network failure", new TypeError("Failed to fetch")],
-  ])("shows an error and keeps the hint when the reveal fails with %s", async (_case, failure) => {
-    mocks.revealSourceKey.mockRejectedValueOnce(failure);
-    const { container } = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Could not reveal the key/);
-    expect(alert).toHaveTextContent((failure as Error).message);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toBeEnabled();
-
-    // A retry clears the stale error and succeeds.
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    expect(await screen.findByRole("button", { name: "Hide API key of web" })).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-
-  it("copies the full key to the clipboard without revealing it or keeping it", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    const { container } = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(FULL_KEY));
-    expect(mocks.revealSourceKey).toHaveBeenCalledExactlyOnceWith("src-1", { via: "proxy" });
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-    expect(await screen.findByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    // Nothing was kept: another copy asks the API again.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Copied API key of web" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
-    expect(mocks.revealSourceKey).toHaveBeenCalledTimes(2);
-  });
-
-  it("copies the held key without another API call while the row is revealed", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(FULL_KEY));
-    expect(mocks.revealSourceKey).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-  });
-
-  it("does not touch the clipboard and shows an error when the key cannot be fetched for a copy", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    mocks.revealSourceKey.mockRejectedValueOnce(new Error("Forbidden"));
-    renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Could not copy the key/);
-    expect(alert).toHaveTextContent("Forbidden");
-    expect(writeText).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-  });
-
-  it("reports a failed copy of a listed key", async () => {
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
-      configurable: true,
-    });
-    renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Copy failed/);
-  });
-
-  it("drops the revealed key when the hint changes", async () => {
-    const view = renderPanel("OWNER");
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****_new" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_****_new");
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(view.container.textContent).not.toMatch(/lf_existing_key/);
-  });
-
-  it("never renders an unmasked key of a source whose hint changed, not even for one frame", async () => {
-    const view = renderPanel("OWNER");
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****_new" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-
-    // The same committed render that carries the new hint is already a fresh
-    // row: it shows the masked hint and never the unmasked old key.
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(/^lf_\*\*\*\*_new$/);
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(view.container.textContent).not.toMatch(/lf_existing_key/);
-    expect(view.container.textContent).not.toMatch(/lf_new_full/);
-
-    // The new key arrives only through a fresh reveal of the new row.
-    mocks.revealSourceKey.mockResolvedValueOnce({ apiKey: "lf_new_full" });
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_new_full");
-  });
-
-  it("does not mark the row Copied when a copy of the old key lands after the hint changed", async () => {
-    let resolveWrite!: () => void;
-    const writeText = vi.fn().mockImplementation(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveWrite = resolve;
-        }),
-    );
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    const view = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(FULL_KEY));
-
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****_new" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-    await act(async () => {
-      resolveWrite();
-      await Promise.resolve();
-    });
-
-    // The copy of the old key belonged to the previous row: the new row shows
-    // neither its "Copied" label nor its live-region announcement.
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Copied API key of web" })).toBeNull();
-    expect(screen.getByTestId("source-key-status")).toBeEmptyDOMElement();
-  });
-
-  it("drops the revealed key when the source's key is rotated, even before the list refreshes", async () => {
-    mocks.rotateSourceKey.mockResolvedValue({ source: { ...source, apiKey: "lf_rotated" } });
-    const { container } = renderPanel("OWNER");
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-
-    fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Rotate key" }));
-    await screen.findByTestId("rotated-source-api-key");
-
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-  });
-
-  it("ignores a reveal reply that arrives after the source's key was rotated", async () => {
-    const pending = deferred<{ apiKey: string }>();
-    mocks.revealSourceKey.mockReturnValueOnce(pending.promise);
-    mocks.rotateSourceKey.mockResolvedValue({ source: { ...source, apiKey: "lf_rotated" } });
-    const { container } = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Rotate key" }));
-    await screen.findByTestId("rotated-source-api-key");
-
-    await act(async () => {
-      pending.resolve({ apiKey: FULL_KEY });
-    });
-
-    expect(container.textContent).not.toMatch(/lf_existing_key/);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(MASKED);
-  });
-
-  it("ignores a reveal reply that arrives after the hint changed", async () => {
-    const pending = deferred<{ apiKey: string }>();
-    mocks.revealSourceKey.mockReturnValueOnce(pending.promise);
-    const view = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****_new" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-    await act(async () => {
-      pending.resolve({ apiKey: FULL_KEY });
-    });
-
-    expect(view.container.textContent).not.toMatch(/lf_existing_key/);
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_****_new");
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toBeEnabled();
-  });
-
-  it("clears the revealed key from the DOM on unmount and ignores a reply that arrives later", async () => {
-    const pending = deferred<{ apiKey: string }>();
-    mocks.revealSourceKey.mockReturnValueOnce(pending.promise);
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const view = renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    view.unmount();
-    await act(async () => {
-      pending.resolve({ apiKey: FULL_KEY });
-    });
-
-    expect(document.body.textContent).not.toMatch(/lf_existing_key/);
-    expect(errors).not.toHaveBeenCalled();
-    errors.mockRestore();
-
-    const second = renderPanel("OWNER");
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    second.unmount();
-    expect(document.body.textContent).not.toMatch(/lf_existing_key/);
-  });
-});
-
-describe("SourcesPanel: the copy feedback of a listed key is transient and single sided", () => {
-  const copyButton = () => screen.getByRole("button", { name: /Copy API key of web/ });
-  const status = () => screen.getByTestId("source-key-status");
-
-  function stubClipboard(...results: ("ok" | "denied")[]) {
-    const writeText = vi.fn();
-    for (const result of results) {
-      if (result === "ok") writeText.mockResolvedValueOnce(undefined);
-      else writeText.mockRejectedValueOnce(new Error("denied"));
-    }
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    return writeText;
-  }
-
-  /** Flushes the clipboard promise and the state it sets, for use with fake timers. */
-  async function settle() {
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-  }
-
-  it("reverts Copied on a timer and copies again on the next click", async () => {
-    vi.useFakeTimers();
-    const writeText = stubClipboard("ok", "ok");
-    renderPanel("OWNER");
-
-    fireEvent.click(copyButton());
-    await settle();
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-    expect(status()).toBeEmptyDOMElement();
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-    await settle();
-    expect(writeText).toHaveBeenCalledTimes(2);
-    expect(writeText).toHaveBeenNthCalledWith(2, FULL_KEY);
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-  });
-
-  it("restarts the full revert window when a revealed key is copied again within it", async () => {
-    vi.useFakeTimers();
-    stubClipboard("ok", "ok");
-    renderPanel("OWNER");
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await settle();
-    fireEvent.click(copyButton());
-    await settle();
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    // A revealed copy fetches nothing, so the label is already "Copied" and a
-    // plain setCopied(true) would not restart the revert: at 2.5 s from the
-    // first copy only a restarted timer can still show "Copied".
-    fireEvent.click(screen.getByRole("button", { name: "Copied API key of web" }));
-    await settle();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1001);
-    });
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-  });
-
-  it("clears the failure note when a later copy succeeds", async () => {
-    const writeText = stubClipboard("denied", "ok");
-    renderPanel("OWNER");
-
-    fireEvent.click(copyButton());
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Copy failed/);
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-  });
-
-  it("clears Copied when a later copy fails", async () => {
-    const writeText = stubClipboard("ok", "denied");
-    renderPanel("OWNER");
-    const button = screen.getByRole("button", { name: "Copy API key of web" });
-
-    fireEvent.click(button);
-    expect(await screen.findByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-
-    fireEvent.click(button);
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Copy failed/);
-    expect(screen.queryByRole("button", { name: "Copied API key of web" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-  });
-
-  it("clears its pending Copied timer when the row unmounts", async () => {
-    vi.useFakeTimers();
-    stubClipboard("ok");
-    const view = renderPanel("OWNER");
-    const timersAfterRender = vi.getTimerCount();
-
-    fireEvent.click(copyButton());
-    await settle();
-    expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument();
-    expect(vi.getTimerCount()).toBeGreaterThan(timersAfterRender);
-
-    view.unmount();
-    expect(vi.getTimerCount()).toBe(timersAfterRender);
-  });
-
-  it("resets a revealed row, its Copied label and its failure note when the hint changes", async () => {
-    const writeText = stubClipboard("ok", "denied");
-    const view = renderWithHint(MASKED);
-
-    fireEvent.click(screen.getByRole("button", { name: "Reveal API key of web" }));
-    await screen.findByRole("button", { name: "Hide API key of web" });
-    fireEvent.click(copyButton());
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Copied API key of web" })).toBeInTheDocument(),
-    );
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent(FULL_KEY);
-
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****_new" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_****_new");
-    expect(screen.getByRole("button", { name: "Reveal API key of web" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(screen.getByRole("button", { name: "Copy API key of web" })).toBeInTheDocument();
-    expect(screen.getByTestId("source-key-status")).toBeEmptyDOMElement();
-
-    fireEvent.click(copyButton());
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Copy failed/);
-
-    view.rerender(
-      <SourcesPanel
-        sources={[{ ...source, keyHint: "lf_****gain" }]}
-        teamId="team-1"
-       
-        role="OWNER"
-      />,
-    );
-
-    expect(writeText).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByTestId("source-key-status")).toBeEmptyDOMElement();
-    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_****gain");
-  });
-
-  it("announces the copy outcome in a visually hidden polite live region", async () => {
-    const writeText = stubClipboard("denied", "ok");
-    renderPanel("OWNER");
-
-    const region = status();
-    expect(screen.getByRole("status")).toBe(region);
-    expect(region).toHaveAttribute("aria-live", "polite");
-    expect(region).toHaveClass("sr-only");
-    expect(region).toBeEmptyDOMElement();
-
-    fireEvent.click(copyButton());
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Copy failed/);
-    expect(region).toHaveTextContent(/Copy failed/);
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy API key of web" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(region).toHaveTextContent("Copied"));
-    expect(screen.queryByRole("alert")).toBeNull();
+    rerender(<SourcesPanel sources={[{ ...source, keyHint: "lf_****a7c1" }]} teamId="team-1" role="OWNER" />);
+    expect(screen.getByTestId("source-api-key")).toHaveTextContent("lf_****a7c1");
+    expect(screen.queryByText(MASKED)).toBeNull();
   });
 });
 
@@ -801,14 +286,16 @@ describe("SourcesPanel: rename, rotate key and delete", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
     const confirm = screen.getByRole("dialog");
     expect(within(confirm).getByText(/stops working at once/)).toBeInTheDocument();
-    expect(within(confirm).getByText(/Owners and admins can reveal it again later/)).toBeInTheDocument();
-    expect(within(confirm).queryByText(/shown only once/)).toBeNull();
+    expect(within(confirm).getByText(/shown only once, right after the rotation/)).toBeInTheDocument();
+    expect(within(confirm).getByText(/has to be rotated again/)).toBeInTheDocument();
+    expect(within(confirm).queryByText(/reveal/i)).toBeNull();
     expect(mocks.rotateSourceKey).not.toHaveBeenCalled();
     fireEvent.click(within(confirm).getByRole("button", { name: "Rotate key" }));
 
     expect(await screen.findByTestId("rotated-source-api-key")).toHaveTextContent("lf_rotated");
     expect(mocks.rotateSourceKey).toHaveBeenCalledWith("src-1", { via: "proxy" });
-    expect(screen.getByText(/shows only a\s+masked hint of the key/)).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent(/shown only now and cannot be shown again/);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/a lost key has to be\s+rotated again/);
     expect(mocks.refresh).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Done" }));

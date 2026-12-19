@@ -184,20 +184,11 @@ export async function deleteSource(id: string, auth: ApiAuth) {
   return authedRequest<void>(`/sources/${encodeURIComponent(id)}`, auth, { method: "DELETE" });
 }
 
-// Hard cutover: the response carries the new key, shown to the caller once
-// (OWNER and ADMIN can read it again with revealSourceKey); the old key stops
+// Hard cutover: the response carries the new key, shown to the caller once and
+// not readable again (the server stores only its hash); the old key stops
 // working at once.
 export async function rotateSourceKey(id: string, auth: ApiAuth) {
   return authedRequest<{ source: Source }>(`/sources/${encodeURIComponent(id)}/rotate-key`, auth, {
-    method: "POST",
-  });
-}
-
-// The only read path to a stored ingest key (OWNER and ADMIN; others get 403,
-// an unknown or foreign id 404). The backend writes an audit line per call, so
-// call it on a click, never to prefetch.
-export async function revealSourceKey(id: string, auth: ApiAuth) {
-  return authedRequest<{ apiKey: string }>(`/sources/${encodeURIComponent(id)}/reveal`, auth, {
     method: "POST",
   });
 }

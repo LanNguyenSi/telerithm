@@ -74,7 +74,10 @@ model LogSource {
   config        Json
   schema        Json?
   retentionDays Int        @default(7)
-  apiKey        String     @unique
+  // SHA-256 (lowercase hex) of the ingest key; the clear key is shown once.
+  apiKeyHash    String     @unique
+  // Masked display form of the key (`lf_****a7c1`), written beside the hash.
+  keyHint       String
   createdAt     DateTime   @default(now())
   team          Team       @relation(fields: [teamId], references: [id], onDelete: Cascade)
 }

@@ -13,6 +13,7 @@ import { InviteRejectedError } from "../../errors.js";
 import { prisma } from "../../repositories/prisma.js";
 import { generateId, hashValue } from "../../utils/id.js";
 import { hashPassword, verifyPassword } from "../../utils/password.js";
+import { sourceKeyHint } from "../../utils/source-key-hint.js";
 import { createChildLogger } from "../../logger.js";
 import { findActiveSession } from "./active-session.js";
 
@@ -36,35 +37,16 @@ function sanitizeUser(user: {
   };
 }
 
-/** Characters of the key that must stay hidden beyond the shown prefix and tail. */
-const MIN_HIDDEN_KEY_CHARS = 8;
+// What a list or rename response carries of the ingest key: nothing (MEMBER,
+// VIEWER) or the stored masked hint (OWNER and ADMIN). The field is omitted
+// rather than masked when nothing is shown, so a response for a read-only or
+// ordinary member has neither `apiKey` nor `keyHint`. The create and rotate
+// answers instead pass the freshly generated key as `issuedKey`: it is the
+// only moment the clear key exists, because the database holds its SHA-256 and
+// its hint and nothing else.
+export type SourceKeyView = "none" | "hint";
 
-/** Upper bound on the visible prefix, so a long prefix cannot expose the key. */
-const MAX_HINT_PREFIX_LENGTH = 8;
-
-/**
- * The display hint for an ingest key: the prefix through the first underscore
- * (at most 8 characters), then `****`, then the last four characters (for a
- * generated key `lf_****a7c1`). That shape is used only while at least 8 key
- * characters stay hidden (key length minus the shown prefix minus the shown
- * tail); otherwise the hint is exactly `****`, which covers short keys, the
- * empty key and keys whose prefix would expose too much of the key.
- */
-export function sourceKeyHint(apiKey: string): string {
-  const underscore = apiKey.indexOf("_");
-  const prefix = underscore >= 0 ? apiKey.slice(0, Math.min(underscore + 1, MAX_HINT_PREFIX_LENGTH)) : "";
-  if (apiKey.length - prefix.length - 4 < MIN_HIDDEN_KEY_CHARS) return "****";
-  return `${prefix}****${apiKey.slice(-4)}`;
-}
-
-// What a source response carries of the ingest key: nothing (MEMBER, VIEWER),
-// the masked hint (OWNER and ADMIN lists and renames) or the full key (create
-// and rotate, once). The field is omitted rather than masked when nothing is
-// shown, so a response for a read-only or ordinary member has neither
-// `apiKey` nor `keyHint`.
-export type SourceKeyView = "none" | "hint" | "full";
-
-// Maps a logSource row to the API shape.
+// Maps a logSource row to the API shape. The row's hash is never part of it.
 function toLogSource(
   s: {
     id: string;
@@ -74,9 +56,9 @@ function toLogSource(
     config: unknown;
     retentionDays: number;
     createdAt: Date;
-    apiKey: string;
+    keyHint: string;
   },
-  keyView: SourceKeyView,
+  keyView: SourceKeyView | { issuedKey: string },
 ): LogSource {
   return {
     id: s.id,
@@ -86,8 +68,8 @@ function toLogSource(
     config: s.config as Record<string, unknown>,
     retentionDays: s.retentionDays,
     createdAt: s.createdAt.toISOString(),
-    ...(keyView === "full" ? { apiKey: s.apiKey } : {}),
-    ...(keyView === "hint" ? { keyHint: sourceKeyHint(s.apiKey) } : {}),
+    ...(typeof keyView === "object" ? { apiKey: keyView.issuedKey } : {}),
+    ...(keyView === "hint" ? { keyHint: s.keyHint } : {}),
   };
 }
 
@@ -223,19 +205,28 @@ export class TeamService {
     return toLogSource(source, options.keyView);
   }
 
-  // The create response is the one place a writer who may not reveal keys (a
-  // MEMBER) sees the new source's key, once, so it can start sending logs.
+  // The create response is the one place any role sees the new source's key,
+  // once, so it can start sending logs. Only the key's SHA-256 and its masked
+  // hint are stored.
   async createSource(teamId: string, name: string, type: LogSource["type"]): Promise<LogSource> {
     const apiKey = generateSourceApiKey();
     const source = await prisma.logSource.create({
-      data: { teamId, name, type, config: {}, retentionDays: 7, apiKey },
+      data: {
+        teamId,
+        name,
+        type,
+        config: {},
+        retentionDays: 7,
+        apiKeyHash: hashValue(apiKey),
+        keyHint: sourceKeyHint(apiKey),
+      },
     });
     log.info({ sourceId: source.id, teamId }, "Source created");
-    return toLogSource(source, "full");
+    return toLogSource(source, { issuedKey: apiKey });
   }
 
   // Deletes the source row and nothing else. Ingest authenticates by looking
-  // the key up on this table, so the key stops working at once. Logs already
+  // the key's hash up on this table, so the key stops working at once. Logs already
   // stored in ClickHouse are not touched; they age out with the table TTL. The
   // delete is scoped by id AND team (a missing row surfaces as Prisma's P2025
   // for the route to map to 404).
@@ -245,27 +236,18 @@ export class TeamService {
   }
 
   // Replaces the source's ingest key in place (hard cutover: the old key is
-  // rejected by the next ingest request, no grace window). The returned source
-  // carries the new key; the route sends it once and no list returns it, only
-  // the hint.
+  // rejected by the next ingest request, no grace window). Hash and hint are
+  // written in one statement. The returned source carries the new clear key;
+  // the route sends it once and nothing can read it again, a lost key is
+  // replaced by another rotation.
   async rotateSourceKey(teamId: string, sourceId: string): Promise<LogSource> {
+    const apiKey = generateSourceApiKey();
     const source = await prisma.logSource.update({
       where: { id: sourceId, teamId },
-      data: { apiKey: generateSourceApiKey() },
+      data: { apiKeyHash: hashValue(apiKey), keyHint: sourceKeyHint(apiKey) },
     });
     log.info({ sourceId, teamId }, "Source key rotated");
-    return toLogSource(source, "full");
-  }
-
-  // Reads one source's full ingest key for the audited reveal route. Scoped by
-  // id AND team so a guessed id of another team's source yields null (the route
-  // maps it to 404). The caller decides who may ask; this method does not log.
-  async revealSourceKey(teamId: string, sourceId: string): Promise<string | null> {
-    const source = await prisma.logSource.findUnique({
-      where: { id: sourceId, teamId },
-      select: { apiKey: true },
-    });
-    return source?.apiKey ?? null;
+    return toLogSource(source, { issuedKey: apiKey });
   }
 
   async findSourceById(sourceId: string) {

@@ -150,8 +150,7 @@ export interface Source {
   type: string;
   retentionDays: number;
   // The full ingest key. Only the create and rotate-key responses carry it, once;
-  // list and rename responses never do. OWNER and ADMIN read it on demand with
-  // revealSourceKey.
+  // list and rename responses never do, and the server cannot return it again.
   apiKey?: string;
   // Masked ingest key (`lf_****a7c1`) from the list and rename responses. Absent
   // for VIEWER and MEMBER: the API omits it unless the caller is OWNER or ADMIN.

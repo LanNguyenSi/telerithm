@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
-import { BROWSER_SESSION, createSource, deleteSource, renameSource, revealSourceKey, rotateSourceKey } from "@/lib/api/client";
+import { BROWSER_SESSION, createSource, deleteSource, renameSource, rotateSourceKey } from "@/lib/api/client";
 import { canManageSources, canWriteTeam } from "@/lib/auth/roles";
 import { SOURCE_TYPES, type Source, type SourceType, type TeamRole } from "@/types";
 
@@ -14,151 +14,23 @@ const inputClass =
 const rowButtonClass =
   "rounded-lg border border-line px-2.5 py-1 text-xs text-ink transition hover:border-slate-400 disabled:opacity-50";
 
-/** How long a row keeps the "Copied" label before it falls back to "Copy". */
-const COPIED_RESET_MS = 2000;
-
-function describeFailure(action: "reveal" | "copy", err: unknown): string {
-  const detail = err instanceof Error && err.message ? err.message : "request failed";
-  return `Could not ${action} the key (${detail}).`;
-}
-
 /**
- * A listed source's key: the masked hint from the list until the row's Reveal
- * button is pressed. Reveal asks the API for the full key (an audited call, so
- * only on click), keeps it in this component's state and shows it; Hide drops
- * it again. Copy fetches the key the same way and writes it to the clipboard
- * without showing it or keeping it, unless the row is already revealed. The
- * key is never stored anywhere else: a hide and an unmount clear it, and a
- * reply that arrives after either is dropped. A source whose key changed (a
- * rotation here or a new hint from the API) never reuses this instance: the
- * panel keys the row on the hint too, so the row remounts and starts fresh;
- * a render with the new hint can therefore not show an unmasked key of the
- * old one, and an in-flight copy of the old key cannot mark the new row
- * Copied (its component is already unmounted). Copy feedback is transient
- * ("Copied" reverts on a timer) and single sided (a failure clears "Copied"
- * and a new attempt clears the stale error); the timer lives in a ref so a
- * second copy restarts the full 2 s, and an unmount clears it.
+ * A listed source's key: only the masked hint the API returns (OWNER and ADMIN).
+ * The server keeps a hash of the key, so there is nothing to reveal or copy
+ * here; a key that was not saved when it was shown is replaced by rotating it.
  */
-function SourceKey({ id, name, keyHint }: { id: string; name: string; keyHint: string }) {
-  const [fullKey, setFullKey] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Bumped whenever an in-flight request must be ignored: a hide. (An unmount
-  // needs no bump: the state goes with the component. A key change remounts
-  // the row, so the in-flight request of the old row lands on nothing.)
-  const generation = useRef(0);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearCopiedTimer = () => {
-    if (copiedTimer.current !== null) {
-      clearTimeout(copiedTimer.current);
-      copiedTimer.current = null;
-    }
-  };
-
-  // The row is remounted whenever the hint changes (it is part of the row's
-  // React key), so there is nothing to reset on a keyHint change here; only
-  // the pending "Copied" revert must not outlive the row.
-  useEffect(
-    () => () => {
-      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
-    },
-    [],
-  );
-
-  /** Asks the API for the key; resolves null when the reply is stale or failed (error already set). */
-  const fetchKey = async (action: "reveal" | "copy"): Promise<string | null> => {
-    const ticket = generation.current;
-    setLoading(true);
-    setError(null);
-    setCopied(false);
-    clearCopiedTimer();
-    try {
-      const { apiKey } = await revealSourceKey(id, BROWSER_SESSION);
-      return ticket === generation.current ? apiKey : null;
-    } catch (err) {
-      if (ticket === generation.current) setError(describeFailure(action, err));
-      return null;
-    } finally {
-      if (ticket === generation.current) setLoading(false);
-    }
-  };
-
-  const toggleReveal = async () => {
-    if (fullKey !== null) {
-      generation.current += 1;
-      setFullKey(null);
-      return;
-    }
-    const apiKey = await fetchKey("reveal");
-    if (apiKey !== null) setFullKey(apiKey);
-  };
-
-  const copyKey = async () => {
-    const apiKey = fullKey ?? (await fetchKey("copy"));
-    if (apiKey === null) return;
-    setError(null);
-    try {
-      await navigator.clipboard.writeText(apiKey);
-      setCopied(true);
-      // A new copy restarts the full revert window, even while a previous
-      // "Copied" is still showing (setCopied(true) alone would not re-run
-      // an effect, so the timer is held in a ref and re-armed here).
-      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
-      copiedTimer.current = setTimeout(() => {
-        copiedTimer.current = null;
-        setCopied(false);
-      }, COPIED_RESET_MS);
-    } catch {
-      setCopied(false);
-      clearCopiedTimer();
-      setError("Copy failed. Reveal the key and copy it manually.");
-    }
-  };
-
-  const revealed = fullKey !== null;
-
+function SourceKey({ keyHint }: { keyHint: string }) {
   return (
-    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto" aria-busy={loading}>
-      <span
-        data-testid="source-api-key"
-        className="rounded-full bg-cyan-100 px-3 py-1 font-mono text-xs text-cyan-800 dark:bg-cyan-900/30 dark:text-cyan-300"
-      >
-        {fullKey ?? keyHint}
-      </span>
-      <button
-        type="button"
-        onClick={() => void toggleReveal()}
-        disabled={loading}
-        aria-pressed={revealed}
-        aria-label={`${revealed ? "Hide" : "Reveal"} API key of ${name}`}
-        className={rowButtonClass}
-      >
-        {loading ? "Loading..." : revealed ? "Hide" : "Reveal"}
-      </button>
-      <button
-        type="button"
-        onClick={() => void copyKey()}
-        disabled={loading}
-        aria-label={`${copied ? "Copied" : "Copy"} API key of ${name}`}
-        className={rowButtonClass}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-      <p role="status" aria-live="polite" data-testid="source-key-status" className="sr-only">
-        {error ?? (loading ? "Loading the key" : copied ? "Copied" : "")}
-      </p>
-      {error ? (
-        <p role="alert" className="w-full text-xs text-rose-700 dark:text-rose-400">
-          {error}
-        </p>
-      ) : null}
-    </div>
+    <span
+      data-testid="source-api-key"
+      className="self-start rounded-full bg-cyan-100 px-3 py-1 font-mono text-xs text-cyan-800 sm:self-auto dark:bg-cyan-900/30 dark:text-cyan-300"
+    >
+      {keyHint}
+    </span>
   );
 }
 
-/** A key shown exactly once, with a copy button. The page does not log or store it. */
+/** A key shown exactly once, with a copy button. The page does not log or store it, and nothing can show it again. */
 function ShowOnceKey({
   intro,
   apiKey,
@@ -221,12 +93,11 @@ function ShowOnceKey({
  * Log source list with a create dialog and, per source, rename, rotate key and
  * delete. The create dialog posts to the existing POST /sources and shows the
  * new source's API key once, with a copy button; a key rotation shows the new
- * key the same way. The key is not logged or stored by the page. The create
+ * key the same way. The key is not logged or stored by the page, and the server
+ * stores only its hash, so a lost key is replaced by a rotation. The create
  * control is rendered only for roles that may write; the per-source controls
  * only for OWNER and ADMIN (the API refuses everyone else with 403 either way).
- * A listed key is shown as the API's masked hint (see SourceKey); the full key
- * is fetched on a click, enters the DOM only while the row's Reveal toggle is
- * pressed, and Copy puts it on the clipboard without revealing it.
+ * A listed key is shown as the API's masked hint (see SourceKey).
  */
 export function SourcesPanel({
   sources,
@@ -251,10 +122,6 @@ export function SourcesPanel({
   const [rotating, setRotating] = useState<Source | null>(null);
   const [rotated, setRotated] = useState<Source | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  // Per source, how often its key was rotated here. Together with the hint it
-  // is part of the row's React key, so a rotation (or any new hint from the
-  // list) remounts the row and drops any key it had revealed or copied.
-  const [rotations, setRotations] = useState<Record<string, number>>({});
   const [actionError, setActionError] = useState<string | null>(null);
 
   const openDialog = () => {
@@ -333,7 +200,6 @@ export function SourcesPanel({
     setActionError(null);
     try {
       const { source } = await rotateSourceKey(target.id, BROWSER_SESSION);
-      setRotations((current) => ({ ...current, [target.id]: (current[target.id] ?? 0) + 1 }));
       setRotated(source);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Rotating the key failed.");
@@ -406,12 +272,7 @@ export function SourcesPanel({
                   <p className="mt-0.5 text-xs text-muted">{source.type}</p>
                 </div>
                 {source.keyHint ? (
-                  <SourceKey
-                    key={`${source.id}:${source.keyHint}:${rotations[source.id] ?? 0}`}
-                    id={source.id}
-                    name={source.name}
-                    keyHint={source.keyHint}
-                  />
+                  <SourceKey keyHint={source.keyHint} />
                 ) : null}
               </div>
               {manageable ? (
@@ -467,7 +328,8 @@ export function SourcesPanel({
                 intro={
                   <>
                     Copy the API key for <span className="font-medium text-ink">{created.name}</span> now.
-                    Send logs with it as the source credential.
+                    It is shown only now and cannot be shown again. If you lose it, an owner or admin can
+                    rotate the key of the source to get a new one. Send logs with it as the source credential.
                   </>
                 }
                 apiKey={created.apiKey}
@@ -562,7 +424,7 @@ export function SourcesPanel({
             open={rotating !== null}
             variant="confirm"
             title={`Rotate the key of "${rotating?.name ?? ""}"?`}
-            description="The current key stops working at once. Update every sender with the new key, which is shown right after the rotation. Owners and admins can reveal it again later in the source list."
+            description="The current key stops working at once. Update every sender with the new key, which is shown only once, right after the rotation. If you lose it, the key has to be rotated again."
             confirmLabel="Rotate key"
             cancelLabel="Cancel"
             onClose={() => setRotating(null)}
@@ -583,9 +445,9 @@ export function SourcesPanel({
                   intro={
                     <>
                       Copy the new API key for <span className="font-medium text-ink">{rotated.name}</span>{" "}
-                      now. The old key no longer works. After you close this dialog the source list shows only a
-                      masked hint of the key; owners and admins can reveal or copy the full key there on
-                      demand, and each reveal is logged.
+                      now. The old key no longer works. The key is shown only now and cannot be shown again: after
+                      you close this dialog the source list shows only a masked hint, and a lost key has to be
+                      rotated again.
                     </>
                   }
                   apiKey={rotated.apiKey}
