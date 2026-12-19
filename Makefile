@@ -58,6 +58,13 @@ PROD_ENV=.env.production
 # Untracked files such as .env.production do not count. They also refuse to
 # run in the middle of a rebase or merge, or on a detached HEAD (a rebase that
 # stopped on a conflict leaves both), where pulling again would pile up state.
+# They refuse on any branch other than master: each target runs git pull
+# --rebase origin master and builds that working tree, so a run from a feature
+# branch would rebase that branch onto master and ship it (migrations included).
+# The name is matched exactly against refs/heads/master, so feature/master or
+# master-fix are refused and a tag named master next to the branch is not. The
+# expected branch is not read from the environment or the make command line, so
+# it cannot be switched off or pointed at another branch.
 require-clean-tree:
 	@for state in rebase-merge rebase-apply MERGE_HEAD; do \
 		path=$$(git rev-parse --git-path $$state) || { echo "make: cannot read the git status; refusing to deploy." >&2; exit 1; }; \
@@ -67,6 +74,11 @@ require-clean-tree:
 		fi; \
 	done; \
 	git symbolic-ref -q HEAD >/dev/null || { echo "make: refusing to deploy, HEAD is detached. Check out a branch (git switch master), then run make again." >&2; exit 1; }; \
+	branch=$$(git symbolic-ref HEAD | sed "s|^refs/heads/||") || { echo "make: cannot read the current branch; refusing to deploy." >&2; exit 1; }; \
+	if [ "$$branch" != "master" ]; then \
+		echo "make: refusing to deploy, branch '$$branch' is checked out but these deploy targets run on 'master' only (they run git pull --rebase origin master and build that tree). Switch to it (git switch master), then run make again." >&2; \
+		exit 1; \
+	fi; \
 	status=$$(git status --porcelain --untracked-files=no) || { echo "make: cannot read the git status; refusing to deploy." >&2; exit 1; }; \
 	if [ -n "$$status" ]; then \
 		echo "make: refusing to deploy, tracked files have local changes:" >&2; \
