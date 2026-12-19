@@ -4296,7 +4296,12 @@ describe("API Routes", () => {
       it("returns the clear token once with Cache-Control: no-store, and stores only its SHA-256", async () => {
         mockedConfig.multiTenant = true;
         authAs("owner-1", { teamId: "t1", role: "OWNER" });
-        mockedPrisma.teamInvite.create.mockResolvedValueOnce(makeTeamInvite({ createdBy: "owner-1" }));
+        // The row the database hands back is the one that was written, so a log
+        // field built from it carries the real stored hash.
+        mockedPrisma.teamInvite.create.mockImplementationOnce(
+          async ({ data }: { data: Record<string, unknown> }) => makeTeamInvite(data),
+        );
+        for (const level of [childLog.info, childLog.warn, childLog.error, childLog.debug]) level.mockClear();
 
         const res = await app
           .post("/api/v1/teams/t1/invites")
@@ -4313,6 +4318,13 @@ describe("API Routes", () => {
         // The stored hash is not echoed back either.
         expect(res.body.invite).not.toHaveProperty("tokenHash");
         expect(res.text).not.toContain(stored.tokenHash);
+        // No log line, at any level, carries the clear token or its hash.
+        const logged = JSON.stringify(
+          [childLog.info, childLog.warn, childLog.error, childLog.debug].map((level) => level.mock.calls),
+        );
+        expect(logged).toContain("Invite created");
+        expect(logged).not.toContain(token);
+        expect(logged).not.toContain(stored.tokenHash);
       });
     });
 

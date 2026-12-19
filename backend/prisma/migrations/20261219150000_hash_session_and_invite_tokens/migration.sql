@@ -3,9 +3,14 @@
 -- the same digest as the backend's hashValue() (SHA-256 of the UTF-8 bytes), so
 -- a session or an invite created before this migration keeps working.
 --
--- ALTER COLUMN ... TYPE rewrites the table, so no row version that holds a clear
--- token stays in the data files (a plain UPDATE would leave them until a
--- vacuum). The statements are written by hand because Prisma would generate a
+-- ALTER COLUMN ... TYPE rewrites the table and rebuilds its indexes, so no row
+-- version that holds a clear token stays in the files of the two tables (a plain
+-- UPDATE would leave them until a vacuum). It does not reach pg_statistic: if
+-- the tables were analyzed, that catalog keeps sample values of the old token
+-- column in dead rows, and VACUUM cannot run inside this migration's
+-- transaction, so DEPLOYMENT.md has the operator run VACUUM FULL pg_statistic
+-- after the deploy; the write-ahead log can hold the clear values for a while
+-- too. The statements are written by hand because Prisma would generate a
 -- rename as DROP COLUMN plus ADD COLUMN and lose the data. There is no
 -- BEGIN/COMMIT of its own: Prisma runs the file as one script, and a failing
 -- statement undoes the whole migration.
