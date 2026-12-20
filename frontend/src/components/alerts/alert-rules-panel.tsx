@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createAlertRule, deleteAlertRule, updateAlertRule } from "@/lib/api/client";
 import { canWriteTeam } from "@/lib/auth/roles";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { formatAlertCondition } from "@/lib/utils/alert-condition";
 import type { AlertRule, TeamRole } from "@/types";
 
@@ -53,7 +54,7 @@ export function AlertRulesPanel({
       await updateAlertRule(rule.id, BROWSER_SESSION, { enabled: !rule.enabled });
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Updating the rule failed.");
+      setError(describeActionFailure(err, "update the rule"));
     } finally {
       setBusyId(null);
     }
@@ -69,7 +70,7 @@ export function AlertRulesPanel({
       await deleteAlertRule(target.id, BROWSER_SESSION);
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Deleting the rule failed.");
+      setError(describeActionFailure(err, "delete the rule"));
     } finally {
       setBusyId(null);
     }
@@ -91,7 +92,7 @@ export function AlertRulesPanel({
       </div>
 
       {error ? (
-        <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
+        <p role="alert" className="mt-3 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}

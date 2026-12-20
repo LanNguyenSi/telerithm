@@ -13,7 +13,20 @@ vi.mock("@/lib/api/client", () => ({
   approveAdminUser: mocks.approveAdminUser,
   removeAdminUserFromTeam: mocks.removeAdminUserFromTeam,
 }));
-vi.mock("@/components/admin/add-to-team-modal", () => ({ AddToTeamModal: () => null }));
+vi.mock("@/components/admin/add-to-team-modal", () => ({
+  AddToTeamModal: ({
+    open,
+    onSubmit,
+  }: {
+    open: boolean;
+    onSubmit: (payload: { teamId: string; role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER" }) => void;
+  }) =>
+    open ? (
+      <button type="button" onClick={() => onSubmit({ teamId: "t1", role: "MEMBER" })}>
+        Modal submit
+      </button>
+    ) : null,
+}));
 
 import { UserTable } from "@/components/admin/user-table";
 import type { AdminUser, Team } from "@/types";
@@ -96,5 +109,58 @@ describe("UserTable: removing a team member asks for confirmation first", () => 
 
     await waitFor(() => expect(mocks.removeAdminUserFromTeam).toHaveBeenCalledTimes(1));
     expect(mocks.removeAdminUserFromTeam).toHaveBeenCalledWith("u1", "t1", { via: "proxy" });
+  });
+});
+
+describe("UserTable: failed actions name the action", () => {
+  const flows: Record<string, (rejection: unknown) => void> = {
+    approve: (rejection) => {
+      mocks.approveAdminUser.mockRejectedValue(rejection);
+      render(
+        <UserTable
+          initialUsers={[{ ...user, status: "PENDING" }]}
+          teams={[{ ...team, memberCount: 1 }] as Array<Team & { memberCount: number }>}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    },
+    addToTeam: (rejection) => {
+      mocks.addAdminUserToTeam.mockRejectedValue(rejection);
+      renderTable();
+      fireEvent.click(screen.getByRole("button", { name: "Add to team" }));
+      fireEvent.click(screen.getByRole("button", { name: "Modal submit" }));
+    },
+    removeFromTeam: (rejection) => {
+      mocks.removeAdminUserFromTeam.mockRejectedValue(rejection);
+      renderTable();
+      fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+      const dialog = screen.getByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    },
+  };
+
+  it.each([
+    { name: "approve, server message", action: "approve", rejection: new Error("Only pending users can be approved"), expected: "Could not approve the user: Only pending users can be approved" },
+    { name: "approve, failed fetch", action: "approve", rejection: new TypeError("Failed to fetch"), expected: "Could not approve the user. Please try again." },
+    { name: "add to team, server message", action: "addToTeam", rejection: new Error("Team not found"), expected: "Could not add the user to the team: Team not found" },
+    { name: "add to team, failed fetch", action: "addToTeam", rejection: new TypeError("Failed to fetch"), expected: "Could not add the user to the team. Please try again." },
+    { name: "remove from team, server message", action: "removeFromTeam", rejection: new Error("Membership not found"), expected: "Could not remove the user from the team: Membership not found" },
+    { name: "remove from team, failed fetch", action: "removeFromTeam", rejection: new TypeError("Failed to fetch"), expected: "Could not remove the user from the team. Please try again." },
+  ] as const)("shows $name", async ({ action, rejection, expected }) => {
+    flows[action](rejection);
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+  });
+
+  it("shows the retry text and keeps the table when the approve answer carries no user", async () => {
+    mocks.approveAdminUser.mockResolvedValue({});
+    render(
+      <UserTable
+        initialUsers={[{ ...user, status: "PENDING" }]}
+        teams={[{ ...team, memberCount: 1 }] as Array<Team & { memberCount: number }>}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not approve the user. Please try again.");
+    expect(screen.getByText("Ada Lovelace")).toBeInTheDocument();
   });
 });

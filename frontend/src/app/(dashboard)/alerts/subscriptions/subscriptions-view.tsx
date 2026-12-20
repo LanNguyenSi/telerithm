@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Dialog, useDialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createSubscription, deleteSubscription, testSubscription, updateSubscription } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { formatAlertCondition } from "@/lib/utils/alert-condition";
 import { formatDate } from "@/lib/utils/format";
 import { RULE_GONE_NOTE, subscriptionRuleGone, subscriptionRuleLabel } from "@/lib/utils/subscription-rule-label";
@@ -83,10 +84,11 @@ export function SubscriptionsView({
     setError(null);
     try {
       const { subscription } = await updateSubscription(sub.id, BROWSER_SESSION, { enabled: !sub.enabled });
-      setItems((current) => current.map((s) => (s.id === sub.id ? { ...s, enabled: subscription.enabled } : s)));
+      const enabled = subscription.enabled;
+      setItems((current) => current.map((s) => (s.id === sub.id ? { ...s, enabled } : s)));
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Updating the subscription failed.");
+      setError(describeActionFailure(err, "update the subscription"));
     } finally {
       setBusyId(null);
     }
@@ -105,7 +107,7 @@ export function SubscriptionsView({
       setItems((current) => current.filter((s) => s.id !== sub.id));
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Deleting the subscription failed.");
+      setError(describeActionFailure(err, "delete the subscription"));
     } finally {
       setBusyId(null);
     }
@@ -120,7 +122,7 @@ export function SubscriptionsView({
     } catch (err) {
       setNotices((current) => ({
         ...current,
-        [sub.id]: { kind: "error", text: err instanceof Error ? err.message : "Sending the test failed." },
+        [sub.id]: { kind: "error", text: describeActionFailure(err, "test the subscription") },
       }));
     } finally {
       setBusyId(null);
@@ -142,7 +144,7 @@ export function SubscriptionsView({
         </div>
 
         {error ? (
-          <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
+          <p role="alert" className="mt-3 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
             {error}
           </p>
         ) : null}
@@ -211,7 +213,7 @@ export function SubscriptionsView({
                 <p
                   role={notices[sub.id].kind === "error" ? "alert" : "status"}
                   className={`mt-2 text-xs ${
-                    notices[sub.id].kind === "error" ? "text-rose-700 dark:text-rose-400" : "text-muted"
+                    notices[sub.id].kind === "error" ? "wrap-anywhere text-rose-700 dark:text-rose-400" : "text-muted"
                   }`}
                 >
                   {notices[sub.id].text}

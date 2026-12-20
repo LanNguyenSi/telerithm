@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createSource, deleteSource, renameSource, rotateSourceKey } from "@/lib/api/client";
 import { canManageSources, canWriteTeam } from "@/lib/auth/roles";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { SOURCE_TYPES, type Source, type SourceType, type TeamRole } from "@/types";
 
 const inputClass =
@@ -65,7 +66,7 @@ function ShowOnceKey({
         {apiKey}
       </code>
       {error ? (
-        <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">
+        <p role="alert" className="wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}
@@ -148,9 +149,10 @@ export function SourcesPanel({
     setError(null);
     try {
       const { source } = await createSource(BROWSER_SESSION, { teamId, name: name.trim(), type });
+      if (!source || typeof source.apiKey !== "string") throw new TypeError("Unexpected response shape");
       setCreated(source);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Creating the source failed.");
+      setError(describeActionFailure(err, "create the source"));
     } finally {
       setPending(false);
     }
@@ -170,7 +172,7 @@ export function SourcesPanel({
       await renameSource(target.id, BROWSER_SESSION, { name: value });
       router.refresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Renaming the source failed.");
+      setActionError(describeActionFailure(err, "rename the source"));
     } finally {
       setBusyId(null);
     }
@@ -186,7 +188,7 @@ export function SourcesPanel({
       await deleteSource(target.id, BROWSER_SESSION);
       router.refresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Deleting the source failed.");
+      setActionError(describeActionFailure(err, "delete the source"));
     } finally {
       setBusyId(null);
     }
@@ -200,9 +202,10 @@ export function SourcesPanel({
     setActionError(null);
     try {
       const { source } = await rotateSourceKey(target.id, BROWSER_SESSION);
+      if (!source || typeof source.apiKey !== "string") throw new TypeError("Unexpected response shape");
       setRotated(source);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Rotating the key failed.");
+      setActionError(describeActionFailure(err, "rotate the key"));
     } finally {
       setBusyId(null);
     }
@@ -229,7 +232,7 @@ export function SourcesPanel({
       </div>
 
       {actionError ? (
-        <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
+        <p role="alert" className="mt-3 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
           {actionError}
         </p>
       ) : null}
@@ -370,7 +373,7 @@ export function SourcesPanel({
                   </div>
                 </div>
                 {error ? (
-                  <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
+                  <p role="alert" className="mt-4 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
                     {error}
                   </p>
                 ) : null}

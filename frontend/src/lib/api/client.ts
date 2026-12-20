@@ -63,6 +63,20 @@ function describeValidationError(error: Record<string, unknown>, fallback: strin
   return messages.length > 0 ? messages.join("; ") : fallback;
 }
 
+/**
+ * Thrown when the answer carries no message written for a user: the message is
+ * only the status line (`API request failed: <status>`), meant for logs. Its
+ * name is not "Error", so `describeActionFailure` treats it as not written for
+ * users and shows a generic retry text instead. A message the server wrote is
+ * thrown as a plain `Error` and stays.
+ */
+export class ApiStatusError extends Error {
+  constructor(status: number) {
+    super(`API request failed: ${status}`);
+    this.name = "ApiStatusError";
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit, baseUrl: string = getApiBaseUrl()): Promise<T> {
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
@@ -74,14 +88,15 @@ async function request<T>(path: string, init?: RequestInit, baseUrl: string = ge
   });
 
   if (!response.ok) {
-    let detail = `API request failed: ${response.status}`;
+    let serverMessage: string | null = null;
     try {
       const body = await response.json() as Record<string, unknown>;
-      if (typeof body.error === "string") detail = body.error;
-      else if (body.error && typeof body.error === "object") detail = describeValidationError(body.error as Record<string, unknown>, detail);
-      else if (typeof body.message === "string") detail = body.message;
+      if (typeof body.error === "string") serverMessage = body.error;
+      else if (body.error && typeof body.error === "object") serverMessage = describeValidationError(body.error as Record<string, unknown>, "") || null;
+      else if (typeof body.message === "string") serverMessage = body.message;
     } catch { /* no parseable body */ }
-    throw new Error(detail);
+    if (serverMessage !== null) throw new Error(serverMessage);
+    throw new ApiStatusError(response.status);
   }
 
   if (response.status === 204) {

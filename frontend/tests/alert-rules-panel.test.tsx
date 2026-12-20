@@ -216,12 +216,26 @@ describe("AlertRulesPanel", () => {
     expect(screen.queryByText(/Delete rule/)).toBeNull();
   });
 
-  it("shows an error when the delete fails", async () => {
-    mocks.deleteAlertRule.mockRejectedValue(new Error("Alert rule not found"));
+  it.each([
+    { name: "delete, server message", rejection: new Error("Alert rule not found"), expected: "Could not delete the rule: Alert rule not found" },
+    { name: "delete, failed fetch", rejection: new TypeError("Failed to fetch"), expected: "Could not delete the rule. Please try again." },
+  ] as const)("shows an error naming the action when the delete fails: $name", async ({ rejection, expected }) => {
+    mocks.deleteAlertRule.mockRejectedValue(rejection);
     renderPanel("OWNER");
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Alert rule not found");
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "server message", rejection: new Error("Forbidden"), expected: "Could not update the rule: Forbidden" },
+    { name: "failed fetch", rejection: new TypeError("Failed to fetch"), expected: "Could not update the rule. Please try again." },
+  ] as const)("shows an error naming the action when the enabled toggle fails: $name", async ({ rejection, expected }) => {
+    mocks.updateAlertRule.mockRejectedValue(rejection);
+    renderPanel("OWNER");
+    fireEvent.click(screen.getByRole("checkbox", { name: /Enabled: Timeouts/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 

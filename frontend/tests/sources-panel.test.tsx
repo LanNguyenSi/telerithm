@@ -149,7 +149,32 @@ describe("SourcesPanel", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "api" } });
     fireEvent.click(screen.getByRole("button", { name: "Create source" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Forbidden");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not create the source: Forbidden");
+    expect(screen.queryByTestId("new-source-api-key")).toBeNull();
+    expect(screen.getByLabelText("Name")).toBeInTheDocument();
+  });
+
+  it("falls back to the retry text for a failed fetch on create", async () => {
+    mocks.createSource.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderPanel("MEMBER", []);
+
+    fireEvent.click(screen.getByRole("button", { name: "New source" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "api" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create source" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not create the source. Please try again.");
+    expect(screen.getByLabelText("Name")).toBeInTheDocument();
+  });
+
+  it("shows the retry text and keeps the form when the create answer carries no source", async () => {
+    mocks.createSource.mockResolvedValue({});
+    renderPanel("MEMBER", []);
+
+    fireEvent.click(screen.getByRole("button", { name: "New source" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "api" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create source" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not create the source. Please try again.");
     expect(screen.queryByTestId("new-source-api-key")).toBeNull();
     expect(screen.getByLabelText("Name")).toBeInTheDocument();
   });
@@ -237,6 +262,21 @@ describe("SourcesPanel: rename, rotate key and delete", () => {
     expect(mocks.renameSource).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { name: "server message", rejection: new Error("Source not found"), expected: "Could not rename the source: Source not found" },
+    { name: "failed fetch", rejection: new TypeError("Failed to fetch"), expected: "Could not rename the source. Please try again." },
+  ] as const)("shows an error naming the action when the rename fails: $name", async ({ rejection, expected }) => {
+    mocks.renameSource.mockRejectedValue(rejection);
+    renderPanel("OWNER");
+    fireEvent.click(screen.getByRole("button", { name: "Rename web" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "web-2" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
   it("does not rename when the prompt is cancelled", () => {
     renderPanel("OWNER");
     fireEvent.click(screen.getByRole("button", { name: "Rename web" }));
@@ -269,13 +309,18 @@ describe("SourcesPanel: rename, rotate key and delete", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("shows the API error and does not refresh when the delete fails", async () => {
-    mocks.deleteSource.mockRejectedValue(new Error("Source not found"));
+  it.each([
+    { name: "server message", rejection: new Error("Source not found"), expected: "Could not delete the source: Source not found" },
+    { name: "failed fetch", rejection: new TypeError("Failed to fetch"), expected: "Could not delete the source. Please try again." },
+  ] as const)("shows the error and does not refresh when the delete fails: $name", async ({ rejection, expected }) => {
+    mocks.deleteSource.mockRejectedValue(rejection);
     renderPanel("OWNER");
     fireEvent.click(screen.getByRole("button", { name: "Delete web" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Source not found");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(expected);
+    expect(alert.textContent).not.toContain("Failed to fetch");
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 
@@ -334,8 +379,28 @@ describe("SourcesPanel: rename, rotate key and delete", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Rotate key" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Forbidden");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not rotate the key: Forbidden");
     expect(screen.queryByTestId("rotated-source-api-key")).toBeNull();
     expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it("shows the retry text when the rotate answer carries no source", async () => {
+    mocks.rotateSourceKey.mockResolvedValue({});
+    renderPanel("OWNER");
+    fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Rotate key" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not rotate the key. Please try again.");
+    expect(screen.queryByTestId("rotated-source-api-key")).toBeNull();
+  });
+
+  it("falls back to the retry text for a failed fetch on rotate", async () => {
+    mocks.rotateSourceKey.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderPanel("OWNER");
+    fireEvent.click(screen.getByRole("button", { name: "Rotate key of web" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Rotate key" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not rotate the key. Please try again.");
+    expect(screen.queryByTestId("rotated-source-api-key")).toBeNull();
   });
 });

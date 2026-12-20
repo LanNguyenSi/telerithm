@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { BROWSER_SESSION, addAdminUserToTeam, approveAdminUser, removeAdminUserFromTeam } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { formatDate } from "@/lib/utils/format";
 import type { AdminUser, Team } from "@/types";
 import { AddToTeamModal } from "./add-to-team-modal";
@@ -33,11 +34,12 @@ export function UserTable({
     setError(null);
     try {
       const { user } = await approveAdminUser(userId, BROWSER_SESSION);
+      const status = user.status;
       setUsers((current) =>
-        current.map((entry) => (entry.id === userId ? { ...entry, status: user.status } : entry)),
+        current.map((entry) => (entry.id === userId ? { ...entry, status } : entry)),
       );
     } catch (actionError) {
-      setError(actionError instanceof Error ? actionError.message : "Could not approve user");
+      setError(describeActionFailure(actionError, "approve the user"));
     } finally {
       setPendingId(null);
     }
@@ -70,7 +72,7 @@ export function UserTable({
         }),
       );
     } catch (actionError) {
-      setError(actionError instanceof Error ? actionError.message : "Could not add user to team");
+      setError(describeActionFailure(actionError, "add the user to the team"));
     } finally {
       setPendingId(null);
     }
@@ -87,7 +89,7 @@ export function UserTable({
         ),
       );
     } catch (actionError) {
-      setError(actionError instanceof Error ? actionError.message : "Could not remove team access");
+      setError(describeActionFailure(actionError, "remove the user from the team"));
     } finally {
       setPendingId(null);
     }
@@ -107,7 +109,7 @@ export function UserTable({
     <>
       <Card>
         {error && (
-          <p className="mb-4 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:bg-rose-900/20 dark:text-rose-300">
+          <p role="alert" className="mb-4 wrap-anywhere rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:bg-rose-900/20 dark:text-rose-300">
             {error}
           </p>
         )}

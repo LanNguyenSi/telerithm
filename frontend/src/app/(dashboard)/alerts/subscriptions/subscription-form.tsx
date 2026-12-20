@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import type { AlertRule } from "@/types";
 import {
   buildSubscriptionPayload,
@@ -105,7 +106,7 @@ export function SubscriptionForm({
       setSecret("");
       onClose();
     } catch (err) {
-      setError({ field: null, message: err instanceof Error ? err.message : "Creating the subscription failed." });
+      setError({ field: null, message: describeActionFailure(err, "create the subscription") });
     } finally {
       setPending(false);
     }
@@ -246,7 +247,7 @@ export function SubscriptionForm({
           </div>
 
           {error ? (
-            <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
+            <p role="alert" className="mt-4 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
               {error.message}
             </p>
           ) : null}
