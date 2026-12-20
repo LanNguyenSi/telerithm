@@ -68,7 +68,7 @@ async function main() {
     const replacement = configuredPassword();
     if (replacement === undefined) {
       console.warn(
-        `WARNING: the demo user ${DEMO_EMAIL} (role ${existingUser.role}, status ${existingUser.status}) still has the old public password that is published in the repository, so ${legacyPasswordRisk(existingUser)}. Set SEED_DEMO_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) together with SEED_DEMO_DATA=true and restart the backend to replace it, or unset SEED_DEMO_DATA and have an administrator disable the user (PUT /admin/users/:id with {"disabled": true}). Nothing was changed.`,
+        `WARNING: the demo user ${DEMO_EMAIL} (role ${existingUser.role}, status ${existingUser.status}) still has the old public password that is published in the repository, so ${legacyPasswordRisk(existingUser)}. Set SEED_DEMO_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) together with SEED_DEMO_DATA=true and restart the backend to replace it, or unset SEED_DEMO_DATA and have an administrator disable the user (PUT /api/v1/admin/users/:id with {"disabled": true}). Nothing was changed.`,
       );
       return;
     }
