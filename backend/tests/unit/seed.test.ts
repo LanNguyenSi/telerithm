@@ -1,6 +1,6 @@
 // Unit tests for backend/src/seed.ts: the SEED_DEMO_DATA gate, the stored key
 // hash and hint, the masked API key line and the demo password rules. Prisma
-// is mocked, bcrypt is real at a low cost (so a stored hash can be verified)
+// is mocked, bcrypt is real (so a stored hash and its cost can be checked)
 // and node:crypto keeps everything but randomUUID, so no database or real uuid
 // is touched. The module runs main() at import, so each
 // case sets the env vars, resets the module registry and imports the module
@@ -31,13 +31,6 @@ vi.mock("@prisma/client", () => ({
   }),
 }));
 
-// Real bcrypt, only the cost is lowered so the tests stay fast.
-vi.mock("bcrypt", async (importOriginal) => {
-  const real = await importOriginal<typeof import("bcrypt")>();
-  const hashSync = (value: string) => real.hashSync(value, 4);
-  return { ...real, default: { ...real, hashSync }, hashSync };
-});
-
 vi.mock("node:crypto", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:crypto")>()),
   randomUUID: randomUUIDMock,
@@ -52,6 +45,20 @@ const FIXED_KEY = `lf_${FIXED_UUID.replace(/-/g, "").slice(0, 24)}`;
 const MASKED_KEY = "lf_****a5b4";
 const KEY_HASH = createHash("sha256").update(FIXED_KEY).digest("hex");
 
+// Prisma operations are lazy: they run when awaited on their own, or inside a
+// $transaction. The two ops below record which of the two happened.
+const writes = { standalone: [] as string[], inTransaction: [] as string[] };
+
+function lazyOp(name: string, result: unknown) {
+  return {
+    op: name,
+    then(resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) {
+      writes.standalone.push(name);
+      return Promise.resolve(result).then(resolve, reject);
+    },
+  };
+}
+
 interface SeedRun {
   logs: string[];
   errors: string[];
@@ -61,17 +68,28 @@ interface SeedRun {
 async function runSeedFull(
   seedValue: string | undefined,
   nodeEnv: string | undefined,
-  opts: { password?: string; existingHash?: string; failTeam?: boolean } = {},
+  opts: { password?: string; existingHash?: string; failTeam?: boolean; role?: string; status?: string } = {},
 ): Promise<SeedRun> {
   vi.resetModules();
   vi.clearAllMocks();
   prismaMock.user.findUnique.mockResolvedValue(
-    opts.existingHash === undefined ? null : { id: "u0", email: "demo@telerithm.dev", passwordHash: opts.existingHash },
+    opts.existingHash === undefined ? null : {
+          id: "u0",
+          email: "demo@telerithm.dev",
+          passwordHash: opts.existingHash,
+          role: opts.role ?? "ADMIN",
+          status: opts.status ?? "ACTIVE",
+        },
   );
   prismaMock.user.create.mockResolvedValue({ id: "u1", email: "demo@telerithm.dev" });
-  prismaMock.user.update.mockResolvedValue({});
-  prismaMock.session.deleteMany.mockResolvedValue({ count: 2 });
-  prismaMock.$transaction.mockImplementation((ops: unknown[]) => Promise.all(ops));
+  writes.standalone = [];
+  writes.inTransaction = [];
+  prismaMock.user.update.mockImplementation(() => lazyOp("update", {}));
+  prismaMock.session.deleteMany.mockImplementation(() => lazyOp("deleteMany", { count: 2 }));
+  prismaMock.$transaction.mockImplementation(async (ops: { op: string }[]) => {
+    writes.inTransaction.push(...ops.map((o) => o.op));
+    return [];
+  });
   if (opts.failTeam) prismaMock.team.create.mockRejectedValue(new Error("team step failed"));
   else prismaMock.team.create.mockResolvedValue({ id: "t1", slug: "demo-team" });
   prismaMock.logSource.create.mockResolvedValue({ id: "s1", name: "demo-api" });
@@ -267,13 +285,30 @@ describe("demo user password", () => {
     ["too short (5 characters)", "abcde"],
     ["longer than 72 bytes", "x".repeat(73)],
     ["the old public password", "demo123"],
+    ["37 two-byte characters (74 bytes)", "\u00e9".repeat(37)],
   ])("refuses a value that is %s before writing anything, names the variable and exits non-zero", async (_name, value) => {
     const run = await runSeedFull("true", "production", { password: value });
     expect(run.exitCode).toBe(1);
     expect(text(run)).toContain("SEED_DEMO_PASSWORD");
-    if (value !== "demo123") expect(text(run)).not.toContain(value);
+    expect(text(run)).not.toContain(value);
     expect(prismaMock.user.create).not.toHaveBeenCalled();
     expect(prismaMock.team.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["exactly 6 characters", "abcdef"],
+    ["exactly 72 bytes", "x".repeat(72)],
+  ])("accepts a value of %s and stores a hash of it", async (_name, value) => {
+    const run = await runSeedFull("true", "production", { password: value });
+    expect(run.exitCode).toBeUndefined();
+    expect(compareSync(value, storedHash())).toBe(true);
+  });
+
+  it("stores the generated and the configured password at bcrypt cost 12", async () => {
+    await runSeedFull("true", "production");
+    expect(storedHash()).toMatch(/^\$2[aby]\$12\$/);
+    await runSeedFull("true", "production", { password: SECRET });
+    expect(storedHash()).toMatch(/^\$2[aby]\$12\$/);
   });
 
   it("a gate that is not exactly true ignores even an unusable SEED_DEMO_PASSWORD", async () => {
@@ -310,6 +345,10 @@ describe("demo user password", () => {
     const update = prismaMock.user.update.mock.calls[0][0];
     expect(update.where).toEqual({ id: "u0" });
     expect(compareSync(SECRET, update.data.passwordHash)).toBe(true);
+    expect(update.data.passwordHash).toMatch(/^\$2[aby]\$12\$/);
+    // the password change and the session delete are one atomic write
+    expect(writes.inTransaction.sort()).toEqual(["deleteMany", "update"]);
+    expect(writes.standalone).toEqual([]);
     expect(prismaMock.session.deleteMany).toHaveBeenCalledWith({ where: { userId: "u0" } });
     expect(text(run)).not.toContain(SECRET);
     expect(run.logs.join("\n")).toContain("deleted its sessions");
@@ -327,8 +366,26 @@ describe("demo user password", () => {
     const run = await runSeedFull("true", "production", { existingHash: LEGACY_HASH, password: "demo123" });
     expect(run.exitCode).toBe(1);
     expect(text(run)).toContain("SEED_DEMO_PASSWORD");
+    expect(text(run)).not.toContain("demo123");
     expect(prismaMock.user.update).not.toHaveBeenCalled();
     expect(prismaMock.session.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ACTIVE", "ADMIN", "anyone can sign in as an administrator"],
+    ["ACTIVE", "USER", "anyone can sign in as this user (role USER)"],
+    ["DISABLED", "ADMIN", "the user is DISABLED and cannot sign in now"],
+    ["PENDING", "USER", "the user is PENDING and cannot sign in now"],
+  ])("the warning for a %s %s demo user with the old password says what is true", async (status, role, sentence) => {
+    const run = await runSeedFull("true", "production", { existingHash: LEGACY_HASH, role, status });
+    const warning = run.logs.find((line) => line.includes("WARNING")) as string;
+    expect(warning).toContain(`role ${role}, status ${status}`);
+    expect(warning).toContain(sentence);
+    if (status !== "ACTIVE") expect(warning).not.toContain("anyone can sign in as");
+    expect(warning).toContain("SEED_DEMO_DATA");
+    expect(warning).toContain("disable the user");
+    expect(warning).not.toContain("delete the user");
+    expect(prismaMock.user.update).not.toHaveBeenCalled();
   });
 
   it("an existing demo user with another password is never changed, whatever the variable says", async () => {

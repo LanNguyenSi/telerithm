@@ -1,7 +1,8 @@
 import { PrismaClient } from "@prisma/client";
-import { compareSync, hashSync } from "bcrypt";
+import { compareSync } from "bcrypt";
 import { randomBytes, randomUUID } from "node:crypto";
 import { hashValue } from "./utils/id.js";
+import { hashPasswordSync } from "./utils/password.js";
 import { sourceKeyHint } from "./utils/source-key-hint.js";
 
 const prisma = new PrismaClient();
@@ -40,12 +41,14 @@ function assertUsablePassword(value: string): void {
   }
 }
 
-function hasLegacyPassword(passwordHash: string): boolean {
-  try {
-    return compareSync(LEGACY_DEMO_PASSWORD, passwordHash);
-  } catch {
-    return false;
+// What the old public password lets a stranger do, built from the stored row.
+function legacyPasswordRisk(user: { role: string; status: string }): string {
+  if (user.status !== "ACTIVE") {
+    return `the user is ${user.status} and cannot sign in now, but anyone could sign in as soon as it is activated again`;
   }
+  return user.role === "ADMIN"
+    ? "anyone can sign in as an administrator"
+    : `anyone can sign in as this user (role ${user.role})`;
 }
 
 async function main() {
@@ -58,14 +61,14 @@ async function main() {
 
   const existingUser = await prisma.user.findUnique({ where: { email: DEMO_EMAIL } });
   if (existingUser) {
-    if (!hasLegacyPassword(existingUser.passwordHash)) {
+    if (!compareSync(LEGACY_DEMO_PASSWORD, existingUser.passwordHash)) {
       console.log("Seed data already exists, skipping.");
       return;
     }
     const replacement = configuredPassword();
     if (replacement === undefined) {
       console.warn(
-        `WARNING: the demo user ${DEMO_EMAIL} (role ADMIN) still has the old public password that is published in the repository, so anyone can sign in as an administrator. Set SEED_DEMO_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) together with SEED_DEMO_DATA=true and restart the backend to replace it, or delete the user. Nothing was changed.`,
+        `WARNING: the demo user ${DEMO_EMAIL} (role ${existingUser.role}, status ${existingUser.status}) still has the old public password that is published in the repository, so ${legacyPasswordRisk(existingUser)}. Set SEED_DEMO_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) together with SEED_DEMO_DATA=true and restart the backend to replace it, or unset SEED_DEMO_DATA and have an administrator disable the user (PUT /admin/users/:id with {"disabled": true}). Nothing was changed.`,
       );
       return;
     }
@@ -73,7 +76,7 @@ async function main() {
     await prisma.$transaction([
       prisma.user.update({
         where: { id: existingUser.id },
-        data: { passwordHash: hashSync(replacement, 12) },
+        data: { passwordHash: hashPasswordSync(replacement) },
       }),
       prisma.session.deleteMany({ where: { userId: existingUser.id } }),
     ]);
@@ -90,7 +93,7 @@ async function main() {
   const user = await prisma.user.create({
     data: {
       email: DEMO_EMAIL,
-      passwordHash: hashSync(password, 12),
+      passwordHash: hashPasswordSync(password),
       name: "Demo User",
       role: "ADMIN",
     },
