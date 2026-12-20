@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-20T14:36:59Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a CHANGELOG entry on the new `workflow-guard` check; both cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged.
 - 2026-12-20T10:38:01Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a CHANGELOG entry on the Retry button of the error pages; both cite `CHANGELOG.md` for other entries, which are unchanged.
 - 2026-12-20T10:04:15Z, re-stamp of `alert-evaluation-and-incident-lifecycle.md` after the demo seed takes its password from `SEED_DEMO_PASSWORD` or generates one (`backend/src/seed.ts`); the seed paragraph was updated in the same change and its line citations moved. Re-stamp of `ingestion-pipeline.md`, `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md`: they cite `docs/configuration.md`, `DEPLOYMENT.md` and `CHANGELOG.md` for other sections, which are unchanged.
 - 2026-12-20T09:52:13Z, re-stamp of `alert-evaluation-and-incident-lifecycle.md` after the incident timeline query got an inclusive `createdAt` bound next to its keyset condition (`backend/src/services/alert/alert-service.ts`): route, limit, cursor and `nextCursor` are unchanged. Re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md`, which cite `CHANGELOG.md` only for its `[0.1.1]` section.
