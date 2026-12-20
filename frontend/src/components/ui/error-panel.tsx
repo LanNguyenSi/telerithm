@@ -1,5 +1,7 @@
 "use client";
 
+import { useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import { Card } from "@/components/ui/card";
 
 /**
@@ -10,6 +12,17 @@ import { Card } from "@/components/ui/card";
  * own fixed explanation instead. When the error carries a `digest` (set for
  * errors thrown on the server), it is shown as a short reference so an
  * operator can find the matching line in the server log.
+ *
+ * Retry does not only call the boundary's `reset`: that clears the boundary
+ * state but re-renders the segment from the cache, so a failed server render
+ * comes back unchanged even once the server is healthy again. The retry
+ * therefore calls `reset` and `router.refresh()` inside one transition, which
+ * requests the route from the server again; a browser-rendered error is
+ * recovered by the same `reset`. While the retry is in flight the button is
+ * disabled and says so; a segment with a `loading.tsx` shows its skeleton
+ * instead. React mounts a fresh panel whenever the boundary catches an error
+ * again, so after a failed retry the button is enabled and can be clicked once
+ * more.
  */
 export function ErrorPanel({
   title,
@@ -24,6 +37,18 @@ export function ErrorPanel({
   reset: () => void;
   buttonLabel?: string;
 }) {
+  const router = useRouter();
+  const [, startRetry] = useTransition();
+  const [retryRequested, setRetryRequested] = useState(false);
+
+  const retry = () => {
+    setRetryRequested(true);
+    startRetry(() => {
+      reset();
+      router.refresh();
+    });
+  };
+
   return (
     <Card>
       <div role="alert" className="flex flex-col items-center gap-4 py-12 text-center">
@@ -50,10 +75,12 @@ export function ErrorPanel({
         ) : null}
         <button
           type="button"
-          onClick={reset}
-          className="mt-2 rounded-2xl bg-slate-950 px-5 py-2 text-sm font-medium text-white transition hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
+          onClick={retry}
+          disabled={retryRequested}
+          aria-busy={retryRequested || undefined}
+          className="mt-2 rounded-2xl bg-slate-950 px-5 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
         >
-          {buttonLabel}
+          {retryRequested ? "Loading..." : buttonLabel}
         </button>
       </div>
     </Card>

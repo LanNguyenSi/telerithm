@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
+const mocks = vi.hoisted(() => ({ refresh: vi.fn() }));
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
+
 // New file: no existing test renders the route error boundaries.
 import GlobalError from "@/app/(dashboard)/error";
 import AlertsError from "@/app/(dashboard)/alerts/error";
@@ -55,10 +59,22 @@ describe.each(boundaries)("$label error boundary", ({ ErrorComponent, title, mes
     expect(screen.queryByText(/Reference:/)).toBeNull();
   });
 
-  it("calls reset from the button", () => {
+  it("clicking the button resets the boundary and re-requests the route from the server", () => {
     const reset = vi.fn();
     render(<ErrorComponent error={new Error(SERVER_NOTICE)} reset={reset} />);
     fireEvent.click(screen.getByRole("button", { name: button }));
     expect(reset).toHaveBeenCalledTimes(1);
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a disabled loading button while the retry is in flight and a second click starts no second request", () => {
+    const reset = vi.fn();
+    render(<ErrorComponent error={new Error(SERVER_NOTICE)} reset={reset} />);
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    fireEvent.click(screen.getByRole("button", { name: "Loading..." }));
+    fireEvent.click(screen.getByRole("button", { name: "Loading..." }));
+    expect(screen.getByRole("button", { name: "Loading..." })).toBeDisabled();
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
   });
 });
