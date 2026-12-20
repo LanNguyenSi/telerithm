@@ -4946,6 +4946,7 @@ describe("API Routes", () => {
         where: {
           incidentId: "inc-1",
           incident: { rule: { teamId: "t1" } },
+          createdAt: { gte: createdAt },
           OR: [
             { createdAt: { gt: createdAt } },
             { AND: [{ createdAt }, { id: { gt: id } }] },

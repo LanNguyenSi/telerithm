@@ -753,6 +753,9 @@ describe("AlertService.getIncidentTimeline", () => {
         where: {
           incidentId: "inc-1",
           incident: { rule: { teamId: TEAM_ID } },
+          // Inclusive lower bound: the index bound for the late pages, and
+          // the rest of a group that shares the cursor's createdAt.
+          createdAt: { gte: after.createdAt },
           OR: [
             { createdAt: { gt: after.createdAt } },
             { AND: [{ createdAt: after.createdAt }, { id: { gt: "ev-5" } }] },

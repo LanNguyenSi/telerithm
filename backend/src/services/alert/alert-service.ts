@@ -252,6 +252,11 @@ export class AlertService {
   // also refuses a cursor issued for another incident). The where clause keeps
   // the incident and team scope anyway, so the keyset can only ever filter
   // this incident's events, never another team's.
+  // The OR alone is only a filter for Postgres, so a late page would read every
+  // earlier row of the incident. The inclusive `createdAt >= after.createdAt`
+  // next to it is implied by the OR and gives the planner an index bound on
+  // (incidentId, createdAt, id). It must stay inclusive: rows that share the
+  // cursor's createdAt and sort after its id belong to the next page.
   async getIncidentTimeline(
     incidentId: string,
     teamId: string,
@@ -263,6 +268,7 @@ export class AlertService {
         incident: { rule: { teamId } },
         ...(options.after
           ? {
+              createdAt: { gte: options.after.createdAt },
               OR: [
                 { createdAt: { gt: options.after.createdAt } },
                 { AND: [{ createdAt: options.after.createdAt }, { id: { gt: options.after.id } }] },
