@@ -1,10 +1,47 @@
 import { PrismaClient } from "@prisma/client";
-import { hashSync } from "bcrypt";
-import { randomUUID } from "node:crypto";
+import { compareSync, hashSync } from "bcrypt";
+import { randomBytes, randomUUID } from "node:crypto";
 import { hashValue } from "./utils/id.js";
 import { sourceKeyHint } from "./utils/source-key-hint.js";
 
 const prisma = new PrismaClient();
+
+const DEMO_EMAIL = "demo@telerithm.dev";
+// The password every installation that seeded the demo user before the
+// password became configurable carries; it is public in the repository.
+const LEGACY_DEMO_PASSWORD = "demo123";
+// Login and registration both require at least 6 characters; bcrypt reads
+// only the first 72 bytes, so a longer value would silently be cut.
+const MIN_PASSWORD_LENGTH = 6;
+const MAX_PASSWORD_BYTES = 72;
+
+// Compose passes an unset ${VAR:-} as an empty string, so empty means unset.
+function configuredPassword(): string | undefined {
+  const value = process.env.SEED_DEMO_PASSWORD;
+  return value === undefined || value === "" ? undefined : value;
+}
+
+// Throws a message that names the variable and never the value.
+function assertUsablePassword(value: string): void {
+  if (value.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `SEED_DEMO_PASSWORD is shorter than ${MIN_PASSWORD_LENGTH} characters, the minimum the login accepts. Nothing was written. Set a longer value or unset it to get a generated password.`,
+    );
+  }
+  if (Buffer.byteLength(value, "utf8") > MAX_PASSWORD_BYTES) {
+    throw new Error(
+      `SEED_DEMO_PASSWORD is longer than ${MAX_PASSWORD_BYTES} bytes, which bcrypt would silently cut. Nothing was written. Set a shorter value or unset it to get a generated password.`,
+    );
+  }
+}
+
+function hasLegacyPassword(passwordHash: string): boolean {
+  try {
+    return compareSync(LEGACY_DEMO_PASSWORD, passwordHash);
+  } catch {
+    return false;
+  }
+}
 
 async function main() {
   if (process.env.SEED_DEMO_DATA !== "true") {
@@ -14,20 +51,54 @@ async function main() {
     return;
   }
 
-  const existingUser = await prisma.user.findUnique({ where: { email: "demo@telerithm.dev" } });
+  const existingUser = await prisma.user.findUnique({ where: { email: DEMO_EMAIL } });
   if (existingUser) {
-    console.log("Seed data already exists, skipping.");
+    if (!hasLegacyPassword(existingUser.passwordHash)) {
+      console.log("Seed data already exists, skipping.");
+      return;
+    }
+    const replacement = configuredPassword();
+    if (replacement === undefined) {
+      console.warn(
+        `WARNING: the demo user ${DEMO_EMAIL} (role ADMIN) still has the old public password that is published in the repository, so anyone can sign in as an administrator. Set SEED_DEMO_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) together with SEED_DEMO_DATA=true and restart the backend to replace it, or delete the user. Nothing was changed.`,
+      );
+      return;
+    }
+    assertUsablePassword(replacement);
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: existingUser.id },
+        data: { passwordHash: hashSync(replacement, 12) },
+      }),
+      prisma.session.deleteMany({ where: { userId: existingUser.id } }),
+    ]);
+    console.log(
+      `Replaced the old public password of ${DEMO_EMAIL} with the value of SEED_DEMO_PASSWORD and deleted its sessions.`,
+    );
     return;
   }
 
+  const fromEnv = configuredPassword();
+  if (fromEnv !== undefined) assertUsablePassword(fromEnv);
+  const password = fromEnv ?? randomBytes(18).toString("base64url");
+
   const user = await prisma.user.create({
     data: {
-      email: "demo@telerithm.dev",
-      passwordHash: hashSync("demo123", 12),
+      email: DEMO_EMAIL,
+      passwordHash: hashSync(password, 12),
       name: "Demo User",
       role: "ADMIN",
     },
   });
+  // Printed as soon as the row exists: a later failing step must not leave an
+  // account whose password nobody saw. A value from the environment is never printed.
+  if (fromEnv === undefined) {
+    console.log(
+      `Demo user ${user.email} password (generated, shown only now, also in the container log): ${password}`,
+    );
+  } else {
+    console.log(`Demo user ${user.email} password: taken from SEED_DEMO_PASSWORD`);
+  }
 
   const team = await prisma.team.create({
     data: {
