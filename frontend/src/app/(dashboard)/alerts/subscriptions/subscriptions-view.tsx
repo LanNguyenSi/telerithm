@@ -84,7 +84,8 @@ export function SubscriptionsView({
     setError(null);
     try {
       const { subscription } = await updateSubscription(sub.id, BROWSER_SESSION, { enabled: !sub.enabled });
-      setItems((current) => current.map((s) => (s.id === sub.id ? { ...s, enabled: subscription.enabled } : s)));
+      const enabled = subscription.enabled;
+      setItems((current) => current.map((s) => (s.id === sub.id ? { ...s, enabled } : s)));
       router.refresh();
     } catch (err) {
       setError(describeActionFailure(err, "update the subscription"));
@@ -143,7 +144,7 @@ export function SubscriptionsView({
         </div>
 
         {error ? (
-          <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
+          <p role="alert" className="mt-3 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
             {error}
           </p>
         ) : null}
@@ -212,7 +213,7 @@ export function SubscriptionsView({
                 <p
                   role={notices[sub.id].kind === "error" ? "alert" : "status"}
                   className={`mt-2 text-xs ${
-                    notices[sub.id].kind === "error" ? "text-rose-700 dark:text-rose-400" : "text-muted"
+                    notices[sub.id].kind === "error" ? "wrap-anywhere text-rose-700 dark:text-rose-400" : "text-muted"
                   }`}
                 >
                   {notices[sub.id].text}

@@ -66,7 +66,7 @@ function ShowOnceKey({
         {apiKey}
       </code>
       {error ? (
-        <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">
+        <p role="alert" className="wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
           {error}
         </p>
       ) : null}
@@ -149,6 +149,7 @@ export function SourcesPanel({
     setError(null);
     try {
       const { source } = await createSource(BROWSER_SESSION, { teamId, name: name.trim(), type });
+      if (!source || typeof source.apiKey !== "string") throw new TypeError("Unexpected response shape");
       setCreated(source);
     } catch (err) {
       setError(describeActionFailure(err, "create the source"));
@@ -201,6 +202,7 @@ export function SourcesPanel({
     setActionError(null);
     try {
       const { source } = await rotateSourceKey(target.id, BROWSER_SESSION);
+      if (!source || typeof source.apiKey !== "string") throw new TypeError("Unexpected response shape");
       setRotated(source);
     } catch (err) {
       setActionError(describeActionFailure(err, "rotate the key"));
@@ -230,7 +232,7 @@ export function SourcesPanel({
       </div>
 
       {actionError ? (
-        <p role="alert" className="mt-3 text-sm text-rose-700 dark:text-rose-400">
+        <p role="alert" className="mt-3 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
           {actionError}
         </p>
       ) : null}
@@ -371,7 +373,7 @@ export function SourcesPanel({
                   </div>
                 </div>
                 {error ? (
-                  <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
+                  <p role="alert" className="mt-4 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
                     {error}
                   </p>
                 ) : null}

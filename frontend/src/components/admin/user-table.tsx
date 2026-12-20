@@ -34,8 +34,9 @@ export function UserTable({
     setError(null);
     try {
       const { user } = await approveAdminUser(userId, BROWSER_SESSION);
+      const status = user.status;
       setUsers((current) =>
-        current.map((entry) => (entry.id === userId ? { ...entry, status: user.status } : entry)),
+        current.map((entry) => (entry.id === userId ? { ...entry, status } : entry)),
       );
     } catch (actionError) {
       setError(describeActionFailure(actionError, "approve the user"));
@@ -108,7 +109,7 @@ export function UserTable({
     <>
       <Card>
         {error && (
-          <p role="alert" className="mb-4 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:bg-rose-900/20 dark:text-rose-300">
+          <p role="alert" className="mb-4 wrap-anywhere rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:bg-rose-900/20 dark:text-rose-300">
             {error}
           </p>
         )}

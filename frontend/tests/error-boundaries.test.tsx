@@ -33,14 +33,17 @@ afterEach(() => {
 });
 
 describe.each(boundaries)("$label error boundary", ({ ErrorComponent, title, message, button }) => {
-  it("shows the fixed text, not the replaced server message, and the digest reference", () => {
-    const error = Object.assign(new Error(SERVER_NOTICE), { digest: "3f8a1c9d2e4b6a0f7c5d8e1a" });
+  it.each([
+    { name: "a decimal digest", digest: "2446578293", reference: "Reference: 2446578293" },
+    { name: "a digest with an @ suffix", digest: "2446578293@E394", reference: "Reference: 2446578293" },
+  ])("shows the fixed text, not the replaced server message, and the digest reference for $name", ({ digest, reference }) => {
+    const error = Object.assign(new Error(SERVER_NOTICE), { digest });
     render(<ErrorComponent error={error} reset={vi.fn()} />);
     expect(screen.getByRole("alert")).toHaveTextContent(message);
     expect(screen.getByRole("heading", { name: title })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: button })).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("Server Components render");
-    expect(screen.getByText("Reference: 3f8a1c9d2e4b")).toBeInTheDocument();
+    expect(screen.getByText(reference)).toBeInTheDocument();
   });
 
   it("shows the fixed text, not the raw browser message, and no reference without a digest", () => {

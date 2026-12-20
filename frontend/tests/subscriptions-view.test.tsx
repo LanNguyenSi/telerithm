@@ -285,6 +285,15 @@ describe("enable, disable and test", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(expected);
   });
 
+  it("shows the retry text and keeps the list when the update answer carries no subscription", async () => {
+    mocks.updateSubscription.mockResolvedValue({});
+    renderView();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^Enabled: SLACK subscription/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not update the subscription. Please try again.");
+    expect(screen.getByRole("checkbox", { name: /^Enabled: SLACK subscription/ })).toBeInTheDocument();
+    expect(screen.queryByText("DISABLED")).toBeNull();
+  });
+
   it("sends a test and shows the result on that row", async () => {
     mocks.testSubscription.mockResolvedValue({ ok: true, message: "Test notification sent" });
     renderView();
@@ -300,8 +309,11 @@ describe("enable, disable and test", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not test the subscription: The channel could not be reached");
   });
 
-  it("keeps the create form's retry text for a failed fetch and leaves the field checks untouched", async () => {
-    mocks.createSubscription.mockRejectedValue(new TypeError("Failed to fetch"));
+  it.each([
+    { name: "a failed fetch", setup: () => mocks.createSubscription.mockRejectedValue(new TypeError("Failed to fetch")) },
+    { name: "an answer without the subscription", setup: () => mocks.createSubscription.mockResolvedValue({}) },
+  ] as const)("keeps the create form's retry text for $name and leaves the field checks untouched", async ({ setup }) => {
+    setup();
     renderView([]);
     openForm();
     fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://hooks.example.com/pager" } });

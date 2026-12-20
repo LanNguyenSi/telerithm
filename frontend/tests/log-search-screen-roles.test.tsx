@@ -267,6 +267,7 @@ describe("SearchScreen failed saved-view actions", () => {
     { name: "save, failed fetch", action: "save", setup: sav(mocks.createSavedLogView, new TypeError("Failed to fetch")), expected: generic("save the view") },
     { name: "save, non-JSON answer", action: "save", setup: sav(mocks.createSavedLogView, new SyntaxError("Unexpected token < in JSON")), expected: generic("save the view") },
     { name: "save, empty message", action: "save", setup: sav(mocks.createSavedLogView, new Error("")), expected: generic("save the view") },
+    { name: "save, whitespace-only message", action: "save", setup: sav(mocks.createSavedLogView, new Error("  \n ")), expected: generic("save the view") },
     { name: "overwrite, status-only answer", action: "overwrite", setup: sav(mocks.updateSavedLogView, new ApiStatusError(403)), expected: generic("overwrite the view") },
     { name: "overwrite, TypeError", action: "overwrite", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("overwrite the view") },
     { name: "duplicate, TypeError", action: "duplicate", setup: sav(mocks.duplicateSavedLogView, TYPE), expected: generic("duplicate the view") },

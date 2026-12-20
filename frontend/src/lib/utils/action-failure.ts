@@ -8,8 +8,9 @@
  * no message at all (its name is not "Error").
  */
 export function describeActionFailure(error: unknown, action: string): string {
-  if (error instanceof Error && error.name === "Error" && error.message) {
-    return `Could not ${action}: ${error.message}`;
+  const message = error instanceof Error && error.name === "Error" ? error.message.trim() : "";
+  if (message) {
+    return `Could not ${action}: ${message}`;
   }
   return `Could not ${action}. Please try again.`;
 }

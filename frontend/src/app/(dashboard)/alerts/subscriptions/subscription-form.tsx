@@ -247,7 +247,7 @@ export function SubscriptionForm({
           </div>
 
           {error ? (
-            <p role="alert" className="mt-4 text-sm text-rose-700 dark:text-rose-400">
+            <p role="alert" className="mt-4 wrap-anywhere text-sm text-rose-700 dark:text-rose-400">
               {error.message}
             </p>
           ) : null}

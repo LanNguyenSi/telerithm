@@ -37,6 +37,13 @@ describe("request() error messages", () => {
     await expect(deleteAlertRule("r1", "tok")).rejects.toThrow("Alert rule not found");
   });
 
+  it("keeps the message of an answer whose body carries only `message`", async () => {
+    failWith(502, { message: "Backend unreachable" });
+    const error = await deleteAlertRule("r1", "tok").catch((e: Error) => e);
+    expect((error as Error).message).toBe("Backend unreachable");
+    expect((error as Error).name).toBe("Error");
+  });
+
   it("turns a flattened validation error into a readable message", async () => {
     failWith(400, {
       error: {

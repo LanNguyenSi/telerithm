@@ -150,4 +150,17 @@ describe("UserTable: failed actions name the action", () => {
     flows[action](rejection);
     expect(await screen.findByRole("alert")).toHaveTextContent(expected);
   });
+
+  it("shows the retry text and keeps the table when the approve answer carries no user", async () => {
+    mocks.approveAdminUser.mockResolvedValue({});
+    render(
+      <UserTable
+        initialUsers={[{ ...user, status: "PENDING" }]}
+        teams={[{ ...team, memberCount: 1 }] as Array<Team & { memberCount: number }>}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not approve the user. Please try again.");
+    expect(screen.getByText("Ada Lovelace")).toBeInTheDocument();
+  });
 });

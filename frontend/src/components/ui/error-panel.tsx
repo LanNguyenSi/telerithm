@@ -46,7 +46,7 @@ export function ErrorPanel({
         <h2 className="text-lg font-semibold text-ink">{title}</h2>
         <p className="max-w-md text-sm text-muted">{message}</p>
         {digest ? (
-          <p className="break-all font-mono text-xs text-muted">Reference: {digest.slice(0, 12)}</p>
+          <p className="break-all font-mono text-xs text-muted">Reference: {digest.split("@")[0]}</p>
         ) : null}
         <button
           type="button"
