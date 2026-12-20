@@ -28,6 +28,11 @@ function assertUsablePassword(value: string): void {
       `SEED_DEMO_PASSWORD is shorter than ${MIN_PASSWORD_LENGTH} characters, the minimum the login accepts. Nothing was written. Set a longer value or unset it to get a generated password.`,
     );
   }
+  if (value === LEGACY_DEMO_PASSWORD) {
+    throw new Error(
+      "SEED_DEMO_PASSWORD is the old public demo password, which is published in the repository. Nothing was written. Set a different value or unset it to get a generated password.",
+    );
+  }
   if (Buffer.byteLength(value, "utf8") > MAX_PASSWORD_BYTES) {
     throw new Error(
       `SEED_DEMO_PASSWORD is longer than ${MAX_PASSWORD_BYTES} bytes, which bcrypt would silently cut. Nothing was written. Set a shorter value or unset it to get a generated password.`,

@@ -266,11 +266,12 @@ describe("demo user password", () => {
   it.each([
     ["too short (5 characters)", "abcde"],
     ["longer than 72 bytes", "x".repeat(73)],
+    ["the old public password", "demo123"],
   ])("refuses a value that is %s before writing anything, names the variable and exits non-zero", async (_name, value) => {
     const run = await runSeedFull("true", "production", { password: value });
     expect(run.exitCode).toBe(1);
     expect(text(run)).toContain("SEED_DEMO_PASSWORD");
-    expect(text(run)).not.toContain(value);
+    if (value !== "demo123") expect(text(run)).not.toContain(value);
     expect(prismaMock.user.create).not.toHaveBeenCalled();
     expect(prismaMock.team.create).not.toHaveBeenCalled();
   });
@@ -318,6 +319,14 @@ describe("demo user password", () => {
   it("an existing demo user with the old password and an unusable variable fails without changing anything", async () => {
     const run = await runSeedFull("true", "production", { existingHash: LEGACY_HASH, password: "abc" });
     expect(run.exitCode).toBe(1);
+    expect(prismaMock.user.update).not.toHaveBeenCalled();
+    expect(prismaMock.session.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("an existing demo user with the old password and the old password as the variable fails without changing anything", async () => {
+    const run = await runSeedFull("true", "production", { existingHash: LEGACY_HASH, password: "demo123" });
+    expect(run.exitCode).toBe(1);
+    expect(text(run)).toContain("SEED_DEMO_PASSWORD");
     expect(prismaMock.user.update).not.toHaveBeenCalled();
     expect(prismaMock.session.deleteMany).not.toHaveBeenCalled();
   });
