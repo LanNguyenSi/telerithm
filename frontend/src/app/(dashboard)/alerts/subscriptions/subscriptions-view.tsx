@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Dialog, useDialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createSubscription, deleteSubscription, testSubscription, updateSubscription } from "@/lib/api/client";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { formatAlertCondition } from "@/lib/utils/alert-condition";
 import { formatDate } from "@/lib/utils/format";
 import { RULE_GONE_NOTE, subscriptionRuleGone, subscriptionRuleLabel } from "@/lib/utils/subscription-rule-label";
@@ -86,7 +87,7 @@ export function SubscriptionsView({
       setItems((current) => current.map((s) => (s.id === sub.id ? { ...s, enabled: subscription.enabled } : s)));
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Updating the subscription failed.");
+      setError(describeActionFailure(err, "update the subscription"));
     } finally {
       setBusyId(null);
     }
@@ -105,7 +106,7 @@ export function SubscriptionsView({
       setItems((current) => current.filter((s) => s.id !== sub.id));
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Deleting the subscription failed.");
+      setError(describeActionFailure(err, "delete the subscription"));
     } finally {
       setBusyId(null);
     }
@@ -120,7 +121,7 @@ export function SubscriptionsView({
     } catch (err) {
       setNotices((current) => ({
         ...current,
-        [sub.id]: { kind: "error", text: err instanceof Error ? err.message : "Sending the test failed." },
+        [sub.id]: { kind: "error", text: describeActionFailure(err, "test the subscription") },
       }));
     } finally {
       setBusyId(null);

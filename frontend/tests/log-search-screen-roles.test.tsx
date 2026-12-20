@@ -14,19 +14,25 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
 
-vi.mock("@/lib/api/client", () => ({
-  BROWSER_SESSION: { via: "proxy" },
-  createSavedLogView: mocks.createSavedLogView,
-  updateSavedLogView: mocks.updateSavedLogView,
-  getSavedLogViews: mocks.getSavedLogViews,
-  deleteSavedLogView: mocks.deleteSavedLogView,
-  duplicateSavedLogView: mocks.duplicateSavedLogView,
-  getNaturalExplanation: vi.fn(async () => null),
-  getLogs: mocks.getLogs,
-  getLogFacets: vi.fn(async () => ({ facets: [] })),
-  getLogHistogram: vi.fn(async () => ({ buckets: [] })),
-  getLogPatterns: vi.fn(async () => ({ patterns: [] })),
-}));
+vi.mock("@/lib/api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/client")>();
+  return {
+    BROWSER_SESSION: { via: "proxy" },
+    createSavedLogView: mocks.createSavedLogView,
+    updateSavedLogView: mocks.updateSavedLogView,
+    getSavedLogViews: mocks.getSavedLogViews,
+    deleteSavedLogView: mocks.deleteSavedLogView,
+    duplicateSavedLogView: mocks.duplicateSavedLogView,
+    getNaturalExplanation: vi.fn(async () => null),
+    getLogs: mocks.getLogs,
+    getLogFacets: vi.fn(async () => ({ facets: [] })),
+    getLogHistogram: vi.fn(async () => ({ buckets: [] })),
+    getLogPatterns: vi.fn(async () => ({ patterns: [] })),
+    // The real error class, so the rows below can throw what request() throws
+    // for an answer without a usable message.
+    ApiStatusError: actual.ApiStatusError,
+  };
+});
 
 vi.mock("@/hooks/use-log-search", async () => {
   const stable = {
@@ -69,6 +75,7 @@ vi.mock("@/components/logs/log-table", () => ({ LogTable: () => null }));
 vi.mock("@/components/logs/search-panel", () => ({ SearchPanel: () => null }));
 
 import { SearchScreen } from "@/app/(dashboard)/logs/search/screen";
+import { ApiStatusError } from "@/lib/api/client";
 
 const view = {
   id: "v1",
@@ -251,22 +258,24 @@ describe("SearchScreen failed saved-view actions", () => {
   // An API failure arrives as a plain Error carrying the server's message and
   // is shown after the action. Anything else (a TypeError from a malformed
   // response, a SyntaxError from a non-JSON answer, a failed fetch, an empty
-  // message) must not leak its JS message and falls back to the generic text.
+  // message) must not leak its JS message and falls back to the generic text;
+  // so does the ApiStatusError request() throws for an answer that carries no
+  // message beyond the status line.
   it.each([
     { name: "save, API error", action: "save", setup: sav(mocks.createSavedLogView, new Error("A view with this name already exists")), expected: "Could not save the view: A view with this name already exists" },
     { name: "save, answer without view", action: "save", setup: () => mocks.createSavedLogView.mockResolvedValue({ ok: true }), expected: generic("save the view") },
     { name: "save, failed fetch", action: "save", setup: sav(mocks.createSavedLogView, new TypeError("Failed to fetch")), expected: generic("save the view") },
     { name: "save, non-JSON answer", action: "save", setup: sav(mocks.createSavedLogView, new SyntaxError("Unexpected token < in JSON")), expected: generic("save the view") },
     { name: "save, empty message", action: "save", setup: sav(mocks.createSavedLogView, new Error("")), expected: generic("save the view") },
-    { name: "overwrite, API error", action: "overwrite", setup: sav(mocks.updateSavedLogView, new Error("API request failed: 403")), expected: "Could not overwrite the view: API request failed: 403" },
+    { name: "overwrite, status-only answer", action: "overwrite", setup: sav(mocks.updateSavedLogView, new ApiStatusError(403)), expected: generic("overwrite the view") },
     { name: "overwrite, TypeError", action: "overwrite", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("overwrite the view") },
     { name: "duplicate, TypeError", action: "duplicate", setup: sav(mocks.duplicateSavedLogView, TYPE), expected: generic("duplicate the view") },
     { name: "rename, TypeError", action: "rename", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("rename the view") },
-    { name: "set default, API error", action: "setDefault", setup: sav(mocks.updateSavedLogView, new Error("API request failed: 403")), expected: "Could not set the default view: API request failed: 403" },
+    { name: "set default, status-only answer", action: "setDefault", setup: sav(mocks.updateSavedLogView, new ApiStatusError(500)), expected: generic("set the default view") },
     { name: "set default, TypeError", action: "setDefault", setup: sav(mocks.updateSavedLogView, TYPE), expected: generic("set the default view") },
     { name: "delete, API error", action: "delete", setup: sav(mocks.deleteSavedLogView, new Error("View not found")), expected: "Could not delete the view: View not found" },
     { name: "delete, TypeError", action: "delete", setup: sav(mocks.deleteSavedLogView, TYPE), expected: generic("delete the view") },
-    { name: "load, API error", action: "load", setup: sav(mocks.getSavedLogViews, new Error("API request failed: 500")), expected: "Could not load saved views: API request failed: 500" },
+    { name: "load, status-only answer", action: "load", setup: sav(mocks.getSavedLogViews, new ApiStatusError(500)), expected: generic("load saved views") },
     { name: "load, TypeError", action: "load", setup: sav(mocks.getSavedLogViews, TYPE), expected: generic("load saved views") },
     { name: "results, API error", action: "results", setup: sav(mocks.getLogs, new Error("Search backend unavailable")), expected: "Could not load logs: Search backend unavailable" },
     { name: "results, TypeError", action: "results", setup: sav(mocks.getLogs, TYPE), expected: generic("load logs") },

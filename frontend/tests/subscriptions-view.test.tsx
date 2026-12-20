@@ -134,7 +134,9 @@ describe("create form", () => {
     fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "http://10.0.0.5/hook" } });
     fireEvent.click(screen.getByRole("button", { name: "Create subscription" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Webhook host resolves to a blocked address range");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not create the subscription: Webhook host resolves to a blocked address range",
+    );
     expect(screen.getByRole("dialog", { name: "New subscription" })).toBeInTheDocument();
     expect(screen.queryByText("DISABLED")).toBeNull();
     expect(mocks.refresh).not.toHaveBeenCalled();
@@ -232,7 +234,7 @@ describe("delete", () => {
     renderView();
     fireEvent.click(screen.getByRole("button", { name: /^Delete SLACK subscription/ }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Forbidden");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not delete the subscription: Forbidden");
     expect(screen.getByText("Rule: High error rate")).toBeInTheDocument();
   });
 });
@@ -258,8 +260,29 @@ describe("enable, disable and test", () => {
     mocks.updateSubscription.mockRejectedValue(new Error("Subscription not found"));
     renderView();
     fireEvent.click(screen.getByRole("checkbox", { name: /^Enabled: SLACK subscription/ }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Subscription not found");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not update the subscription: Subscription not found");
     expect(screen.queryByText("DISABLED")).toBeNull();
+  });
+
+  it.each([
+    { name: "update", run: () => fireEvent.click(screen.getByRole("checkbox", { name: /^Enabled: SLACK subscription/ })), expected: "Could not update the subscription. Please try again." },
+    {
+      name: "delete",
+      run: async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^Delete SLACK subscription/ }));
+        fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+      },
+      expected: "Could not delete the subscription. Please try again.",
+    },
+    { name: "test", run: () => fireEvent.click(screen.getByRole("button", { name: /^Send test notification: SLACK/ })), expected: "Could not test the subscription. Please try again." },
+  ] as const)("names the action and falls back to the retry text for a failed fetch on $name", async ({ run, expected }) => {
+    const fetchFail = () => new TypeError("Failed to fetch");
+    mocks.updateSubscription.mockRejectedValue(fetchFail());
+    mocks.deleteSubscription.mockRejectedValue(fetchFail());
+    mocks.testSubscription.mockRejectedValue(fetchFail());
+    renderView();
+    await run();
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
   });
 
   it("sends a test and shows the result on that row", async () => {
@@ -274,7 +297,18 @@ describe("enable, disable and test", () => {
     mocks.testSubscription.mockRejectedValue(new Error("The channel could not be reached"));
     renderView();
     fireEvent.click(screen.getByRole("button", { name: /^Send test notification: SLACK/ }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("The channel could not be reached");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not test the subscription: The channel could not be reached");
+  });
+
+  it("keeps the create form's retry text for a failed fetch and leaves the field checks untouched", async () => {
+    mocks.createSubscription.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderView([]);
+    openForm();
+    fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://hooks.example.com/pager" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create subscription" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not create the subscription. Please try again.");
+    expect(screen.getByRole("dialog", { name: "New subscription" })).toBeInTheDocument();
   });
 
   it("says a subscription whose rule is gone never fires, disables Send test and keeps Delete usable", () => {

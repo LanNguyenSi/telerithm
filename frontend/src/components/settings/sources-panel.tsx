@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { BROWSER_SESSION, createSource, deleteSource, renameSource, rotateSourceKey } from "@/lib/api/client";
 import { canManageSources, canWriteTeam } from "@/lib/auth/roles";
+import { describeActionFailure } from "@/lib/utils/action-failure";
 import { SOURCE_TYPES, type Source, type SourceType, type TeamRole } from "@/types";
 
 const inputClass =
@@ -150,7 +151,7 @@ export function SourcesPanel({
       const { source } = await createSource(BROWSER_SESSION, { teamId, name: name.trim(), type });
       setCreated(source);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Creating the source failed.");
+      setError(describeActionFailure(err, "create the source"));
     } finally {
       setPending(false);
     }
@@ -170,7 +171,7 @@ export function SourcesPanel({
       await renameSource(target.id, BROWSER_SESSION, { name: value });
       router.refresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Renaming the source failed.");
+      setActionError(describeActionFailure(err, "rename the source"));
     } finally {
       setBusyId(null);
     }
@@ -186,7 +187,7 @@ export function SourcesPanel({
       await deleteSource(target.id, BROWSER_SESSION);
       router.refresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Deleting the source failed.");
+      setActionError(describeActionFailure(err, "delete the source"));
     } finally {
       setBusyId(null);
     }
@@ -202,7 +203,7 @@ export function SourcesPanel({
       const { source } = await rotateSourceKey(target.id, BROWSER_SESSION);
       setRotated(source);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Rotating the key failed.");
+      setActionError(describeActionFailure(err, "rotate the key"));
     } finally {
       setBusyId(null);
     }
