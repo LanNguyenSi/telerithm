@@ -21,7 +21,6 @@ export default defineConfig({
         "src/repositories/clickhouse.ts",
         "src/repositories/prisma.ts",
         "src/repositories/redis.ts",
-        "src/repositories/in-memory-store.ts",
         // Cache service (wraps Redis — integration-only)
         "src/cache/cache-service.ts",
         // Notification channels (external service integrations) — url-guard.ts is intentionally
