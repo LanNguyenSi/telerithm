@@ -59,6 +59,14 @@ describe.each(boundaries)("$label error boundary", ({ ErrorComponent, title, mes
     expect(screen.queryByText(/Reference:/)).toBeNull();
   });
 
+  it("renders the title as the page's only h1 and no other heading", () => {
+    render(<ErrorComponent error={new Error(SERVER_NOTICE)} reset={vi.fn()} />);
+    const headings = screen.getAllByRole("heading");
+    expect(headings).toHaveLength(1);
+    expect(headings[0].tagName).toBe("H1");
+    expect(headings[0]).toHaveTextContent(title);
+  });
+
   it("clicking the button resets the boundary and re-requests the route from the server", () => {
     const reset = vi.fn();
     render(<ErrorComponent error={new Error(SERVER_NOTICE)} reset={reset} />);

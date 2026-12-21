@@ -68,7 +68,7 @@ export function ErrorPanel({
             />
           </svg>
         </div>
-        <h2 className="text-lg font-semibold text-ink">{title}</h2>
+        <h1 className="text-lg font-semibold text-ink">{title}</h1>
         <p className="max-w-md text-sm text-muted">{message}</p>
         {digest ? (
           <p className="break-all font-mono text-xs text-muted">Reference: {digest.split("@")[0]}</p>
