@@ -21,7 +21,7 @@ export function AppShell({ children, user }: AppShellProps) {
 
       {/* Main content area — offset by sidebar on desktop, by top bar on mobile */}
       <div data-app-content className="lg:pl-52">
-        <main id="main-content" tabIndex={-1} className="mx-auto max-w-6xl px-4 py-6 pt-20 sm:px-6 lg:px-8 lg:py-8 lg:pt-8">
+        <main id="main-content" tabIndex={-1} className="mx-auto max-w-6xl min-[105rem]:has-[[data-wide-content]]:max-w-[100rem] px-4 py-6 pt-20 sm:px-6 lg:px-8 lg:py-8 lg:pt-8">
           {children}
         </main>
       </div>

@@ -406,7 +406,7 @@ export function SearchScreen() {
   }
 
   return (
-    <div className="space-y-4 lg:space-y-6">
+    <div data-wide-content className="space-y-4 lg:space-y-6">
       <h1 className="text-lg font-semibold text-ink sm:text-xl">Log Search</h1>
 
       {savedViewsLoading ? null : (
@@ -695,7 +695,7 @@ export function SearchScreen() {
 
       {loading && <SkeletonTable rows={Math.min(pageSize, 8)} />}
 
-      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[260px_minmax(0,1fr)_280px]">
+      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)] min-[105rem]:grid-cols-[260px_minmax(0,1fr)_280px]">
         <FacetSidebar
           facets={facets}
           active={currentFacetSelections}
@@ -800,7 +800,7 @@ export function SearchScreen() {
           ) : null}
         </div>
 
-        <div className="lg:col-span-2 2xl:col-span-1">
+        <div className="lg:col-span-2 min-[105rem]:col-span-1">
           <FieldExplorer
             fields={discoveredFields}
             selectedColumns={currentColumns}
