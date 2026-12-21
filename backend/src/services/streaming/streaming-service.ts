@@ -15,10 +15,9 @@ type StreamFilters = {
 // not a verdict and leaves it open until the next heartbeat.
 type Revalidate = () => Promise<boolean>;
 
-type StreamLimit = { userId: string; max?: number };
-
-// Used when the caller passes no cap (the config default is the same value).
-const DEFAULT_MAX_STREAMS_PER_USER = 5;
+// The cap has no default here: the caller passes the configured value
+// (`config.maxStreamsPerUser`), which holds the only default.
+type StreamLimit = { userId: string; max: number };
 
 export class StreamingService {
   // Open streams per user id, in this process only. An entry exists only while
@@ -75,7 +74,7 @@ export class StreamingService {
 
     let releaseSlot = () => {};
     if (limit) {
-      const release = this.takeSlot(limit.userId, limit.max ?? DEFAULT_MAX_STREAMS_PER_USER);
+      const release = this.takeSlot(limit.userId, limit.max);
       if (release === null) {
         return null;
       }

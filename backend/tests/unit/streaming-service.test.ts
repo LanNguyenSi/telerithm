@@ -200,13 +200,6 @@ describe("StreamingService per-user stream cap", () => {
     expect(open("u2", 1)).not.toBeNull();
   });
 
-  it("falls back to a cap of 5 when the caller passes none", () => {
-    const attempt = () => service.subscribe("t1", asRes(fakeRes()), undefined, undefined, { userId: "u1" });
-    for (let i = 0; i < 5; i++) expect(attempt()).not.toBeNull();
-
-    expect(attempt()).toBeNull();
-  });
-
   it("leaves a stream without a limit uncounted", () => {
     for (let i = 0; i < 8; i++) service.subscribe("t1", asRes(fakeRes()));
 
