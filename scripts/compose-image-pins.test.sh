@@ -5,9 +5,11 @@
 # redis:7.4): a bare major tag (":24", ":7") would let a digest update move the
 # datastore minor. The three compose files must name the same digest for each
 # image, or they run different images. In the two app Dockerfiles every FROM
-# line must carry a full digest. Only the form is pinned, never the digest
-# value, so a commit that only changes a digest needs no edit here. Raising a
-# tag is a deliberate change: edit PINS below together with the three compose
+# line must carry a full digest. The logging overlay and
+# scripts/validate-sender-configs.sh must name the same Vector image, tag and
+# digest, or the validation checks another image than the one that runs.
+# Only the form is pinned, never the digest value, so a commit that only changes
+# a digest needs no edit here. Raising a tag is a deliberate change: edit PINS below together with the three compose
 # files (DEPLOYMENT.md, "Base image versions").
 #
 # A value may be quoted and may be followed by a comment.
@@ -22,12 +24,15 @@ set -uo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FILES="docker-compose.yml docker-compose.prod.yml docker-compose.traefik.yml"
 DOCKERFILES="backend/Dockerfile frontend/Dockerfile"
+LOGGING="deploy/docker-compose.logging.yml"
+SENDER="scripts/validate-sender-configs.sh"
 # image name -> pinned tag
 PINS="postgres=15 clickhouse/clickhouse-server=24.10 redis=7.4"
 
 # check <dir>: prints one FAIL line per problem, returns 1 when any.
 check() {
   local dir="$1" rc=0 pin image tag file lines ref value digest first first_file from
+  local vector_runs vector_checked
   for pin in $PINS; do
     image="${pin%%=*}"
     tag="${pin#*=}"
@@ -82,6 +87,13 @@ check() {
       fi
     done <<<"$lines"
   done
+  vector_runs="$(sed -nE "s/^[[:space:]]*image:[[:space:]]*[\"']?(timberio\/vector[^\"'[:space:]]*).*/\1/p" "$dir/$LOGGING")"
+  vector_checked="$(sed -nE 's/^VECTOR_IMAGE="\$\{VECTOR_IMAGE:-([^}]*)\}".*/\1/p' "$dir/$SENDER")"
+  # The first test also stops two missing references from comparing as equal.
+  if [ -z "$vector_runs" ] || [ "$vector_runs" != "$vector_checked" ]; then
+    echo "FAIL: $LOGGING and $SENDER must name the same Vector image, found: '$vector_runs' and '$vector_checked'"
+    rc=1
+  fi
   return $rc
 }
 
@@ -100,8 +112,8 @@ trap 'rm -rf "$work"' EXIT
 
 fresh_copy() {
   rm -rf "$work/tree"
-  mkdir -p "$work/tree/backend" "$work/tree/frontend"
-  for f in $FILES $DOCKERFILES; do cp "$repo/$f" "$work/tree/$f"; done
+  mkdir -p "$work/tree/backend" "$work/tree/frontend" "$work/tree/deploy" "$work/tree/scripts"
+  for f in $FILES $DOCKERFILES $LOGGING $SENDER; do cp "$repo/$f" "$work/tree/$f"; done
 }
 
 # mutate <file> <regex> <replacement>: exactly one match is replaced. Anything
@@ -184,7 +196,14 @@ backend stage with a short digest|backend/Dockerfile|[0-9a-f]( AS runtime)|\\1|b
 backend stage with a long digest|backend/Dockerfile|( AS deps)|0\\1|backend/Dockerfile line 1 has no full digest
 lowercase from without a digest|frontend/Dockerfile|FROM [^ ]+( AS deps)|from node:22-alpine\\1|frontend/Dockerfile line 1 has no full digest
 Dockerfile without any FROM|backend/Dockerfile|(?s)^.*|USER node|backend/Dockerfile has no FROM line
+second unpinned postgres image line|docker-compose.traefik.yml|(image: postgres:15$D)|\\1\n    image: postgres:15|docker-compose.traefik.yml has more than one image line for postgres
+another Vector digest in the logging overlay only|deploy/docker-compose.logging.yml|(vector:0\\.41\\.1-alpine)$D|\\1$NEW|must name the same Vector image
 ROWS
+
+fresh_copy
+mutate deploy/docker-compose.logging.yml "image: timberio/vector" "image: example/vector"
+mutate scripts/validate-sender-configs.sh 'VECTOR_IMAGE:-timberio' 'OTHER_IMAGE:-timberio'
+expect_fail "no Vector reference in either file (no-op guard)" "must name the same Vector image, found: '' and ''"
 
 # A new digest in every file, as an update commit writes it, passes.
 fresh_copy
@@ -208,14 +227,20 @@ a FROM with a platform flag passes|backend/Dockerfile|FROM ([^ ]+ AS build)|FROM
 ROWS
 
 # A control whose anchor does not match exactly once must stop the run.
-fresh_copy
-vrc=0
-(mutate docker-compose.yml 'this anchor exists nowhere' 'y') >/dev/null 2>&1 || vrc=$?
-if [ "$vrc" -eq 2 ]; then
-  ok "a control whose anchor matches nothing aborts the run"
-else
-  bad "a control whose anchor matches nothing must abort with exit 2, got $vrc"
-fi
+# name | anchor
+while IFS='|' read -r name pattern; do
+  fresh_copy
+  vrc=0
+  (mutate docker-compose.yml "$pattern" 'y') >/dev/null 2>&1 || vrc=$?
+  if [ "$vrc" -eq 2 ]; then
+    ok "$name aborts the run"
+  else
+    bad "$name must abort with exit 2, got $vrc"
+  fi
+done <<ROWS
+a control whose anchor matches nothing|this anchor exists nowhere
+a control whose anchor matches several times|image:
+ROWS
 
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]
