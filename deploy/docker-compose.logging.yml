@@ -39,7 +39,7 @@ services:
   vector:
     # Opt-in only: the socket mount below is a host root lever (see the header).
     profiles: ["docker-socket"]
-    image: timberio/vector:0.41.1-alpine
+    image: timberio/vector:0.41.1-alpine@sha256:501e5403e19238c9073c116fb3cbb750a9201d0271b09dae88f044534803c670
     # The image only loads /etc/vector/vector.yaml unless told otherwise
     command: ["--config", "/etc/vector/vector.toml"]
     volumes:

@@ -454,7 +454,7 @@ expect_fail "a later stage without a USER is rejected" \
 # f. a renamed final stage is checked under its own name: the rule is the last
 #    stage, so renaming runtime away must not hide a missing USER
 fresh_copy
-mutate frontend/Dockerfile "FROM node:22-alpine AS runtime" "FROM node:22-alpine AS serve"
+mutate frontend/Dockerfile " AS runtime" " AS serve"
 mutate frontend/Dockerfile "USER node" "# USER node"
 expect_fail "a renamed last stage without a USER is rejected" \
   "frontend/Dockerfile: the serve stage has no USER directive"
