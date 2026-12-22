@@ -9,8 +9,9 @@
 # scripts/validate-sender-configs.sh must name the same Vector image, tag and
 # digest, or the validation checks another image than the one that runs.
 # Only the form is pinned, never the digest value, so a commit that only changes
-# a digest needs no edit here. Raising a tag is a deliberate change: edit PINS below together with the three compose
-# files (DEPLOYMENT.md, "Base image versions").
+# a digest needs no edit here. Raising a tag of PINS is a deliberate change: edit
+# PINS below together with the three compose files (DEPLOYMENT.md, "Base image
+# versions"). A new Vector tag needs no edit here.
 #
 # A value may be quoted and may be followed by a comment.
 #
@@ -197,7 +198,7 @@ backend stage with a long digest|backend/Dockerfile|( AS deps)|0\\1|backend/Dock
 lowercase from without a digest|frontend/Dockerfile|FROM [^ ]+( AS deps)|from node:22-alpine\\1|frontend/Dockerfile line 1 has no full digest
 Dockerfile without any FROM|backend/Dockerfile|(?s)^.*|USER node|backend/Dockerfile has no FROM line
 second unpinned postgres image line|docker-compose.traefik.yml|(image: postgres:15$D)|\\1\n    image: postgres:15|docker-compose.traefik.yml has more than one image line for postgres
-another Vector digest in the logging overlay only|deploy/docker-compose.logging.yml|(vector:0\\.41\\.1-alpine)$D|\\1$NEW|must name the same Vector image
+another Vector digest in the logging overlay only|deploy/docker-compose.logging.yml|(timberio/vector:[^@ ]+)$D|\\1$NEW|must name the same Vector image
 ROWS
 
 fresh_copy
