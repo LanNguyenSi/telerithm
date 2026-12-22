@@ -330,8 +330,8 @@ jobs:
       - name: Dev compose loopback ports
         run: bash scripts/dev-compose-loopback.test.sh
 
-      # clickhouse and redis pinned to the same minor in all three compose
-      # files (a bare major tag would move the minor on `make deploy --pull`),
+      # postgres, clickhouse and redis pinned to the same tag and digest in all
+      # three compose files, a full digest on every FROM of the app Dockerfiles,
       # plus controls on mutated copies. Needs only bash and python3.
       - name: Compose base image pins
         run: bash scripts/compose-image-pins.test.sh

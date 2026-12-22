@@ -67,7 +67,7 @@ MIGRATE_TEST_PG=postgresql://telerithm:telerithm@localhost:5432 bash scripts/bas
 
 CI also runs five cross-cutting jobs (Sender configs, Shell script tests, ClickHouse config, Backend entrypoint, Relay config); if you changed a compose file, `deploy/`, `.relay.yml`, `backend/entrypoint.sh` or `scripts/`, run the commands of the jobs that guard them locally:
 
-- any compose file: `bash scripts/compose-image-pins.test.sh`
+- any compose file or app Dockerfile: `bash scripts/compose-image-pins.test.sh`
 - compose files (dev): `bash scripts/dev-compose-loopback.test.sh`
 - compose files and `backend/clickhouse/` (prod): `bash scripts/clickhouse-config-guard.sh`, controls `bash scripts/clickhouse-config-guard.test.sh`
 - `docker-compose.prod.yml`: `bash scripts/compose-required-password.test.sh`
