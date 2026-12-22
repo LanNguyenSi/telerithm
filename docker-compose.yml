@@ -7,7 +7,7 @@ name: telerithm-dev
 
 services:
   postgres:
-    image: postgres:15
+    image: postgres:15@sha256:c635fa3e3b7421a659d34abdfd6d492f679cbe8149e261a501237b55c5a94212
     environment:
       POSTGRES_USER: telerithm
       POSTGRES_PASSWORD: telerithm
@@ -21,7 +21,7 @@ services:
       retries: 10
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.10
+    image: clickhouse/clickhouse-server:24.10@sha256:3bb38a4d552d26b3f8e45e0ee88b0ccf15e4e27fd47a68f6e2c7e672a801ef4f
     ports:
       - "127.0.0.1:8123:8123"
       - "127.0.0.1:9000:9000"
@@ -34,7 +34,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7.4
+    image: redis:7.4@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:

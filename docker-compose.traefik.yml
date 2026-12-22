@@ -19,7 +19,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:15
+    image: postgres:15@sha256:c635fa3e3b7421a659d34abdfd6d492f679cbe8149e261a501237b55c5a94212
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -42,7 +42,7 @@ services:
       retries: 5
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.10
+    image: clickhouse/clickhouse-server:24.10@sha256:3bb38a4d552d26b3f8e45e0ee88b0ccf15e4e27fd47a68f6e2c7e672a801ef4f
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -86,7 +86,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:7.4
+    image: redis:7.4@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5
     restart: unless-stopped
     logging: *default-logging
     command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
