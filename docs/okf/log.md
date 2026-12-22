@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-22T16:10:43Z, re-stamp of `compose-file-topology-and-drift.md`, `clickhouse-retention-and-memory-limits.md` after the datastores and app base images were pinned by digest with a test for the pins; read against the change, no statement of these docs changes.
 - 2026-12-22T11:18:14Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a CHANGELOG entry on parse5 8.1.1; both cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged.
 - 2026-12-21T12:55:56Z, re-stamp of `clickhouse-retention-and-memory-limits.md`, `compose-file-topology-and-drift.md` after a CHANGELOG entry on the error panel heading and the wider log search page; both cite `CHANGELOG.md` for other entries, which are unchanged.
 - 2026-12-21T12:49:57Z, re-stamp of `clickhouse-retention-and-memory-limits.md`, `compose-file-topology-and-drift.md` after a CHANGELOG entry on the single default of the live tail stream cap; both cite `CHANGELOG.md` for other entries, which are unchanged.
