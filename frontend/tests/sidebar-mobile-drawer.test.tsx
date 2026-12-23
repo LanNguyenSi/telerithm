@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { AppShell } from "@/components/dashboard/app-shell";
@@ -6,6 +7,13 @@ import type { SessionUser } from "@/types";
 
 vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
 vi.mock("@/lib/auth/actions", () => ({ logoutAction: vi.fn() }));
+// The real Link, with its prefetch prop written to the anchor.
+vi.mock("next/link", async (importOriginal) => {
+  const { default: Link } = await importOriginal<typeof import("next/link")>();
+  return {
+    default: (props: ComponentProps<typeof Link>) => <Link {...props} data-prefetch={String(props.prefetch)} />,
+  };
+});
 
 const admin = { name: "Demo Admin", role: "ADMIN" } as unknown as SessionUser;
 
@@ -47,6 +55,14 @@ describe("Sidebar mobile drawer", () => {
     expect(toggle().getAttribute("aria-controls")).toBe("mobile-nav-drawer");
     expect(el.id).toBe("mobile-nav-drawer");
     expect(el.getAttribute("aria-modal")).toBe("true");
+  });
+
+  it("does not prefetch the link to /admin, in the sidebar or in the drawer", () => {
+    open();
+    const prefetch = (href: string) =>
+      Array.from(document.querySelectorAll(`a[href="${href}"]`), (a) => a.getAttribute("data-prefetch"));
+    expect(prefetch("/admin")).toEqual(["false", "false"]);
+    expect(prefetch("/logs")).toEqual(["undefined", "undefined"]);
   });
 
   it("moves focus into the drawer on open", () => {

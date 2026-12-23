@@ -21,8 +21,10 @@
 // It also checks that the admin pages do not trust the readable user cookie:
 // /admin answers a 307 to / for a plain user, for a user cookie forged to ADMIN
 // and when the backend cannot confirm the user, the forged cookie gets no Admin
-// link, and each /admin request asks the backend for the user once. The ticket
-// request goes through the proxy with the token as the Authorization header.
+// link, and each /admin request asks the backend for the user once. The real
+// administrator's /admin comes with the app frame and a loading state, and /logs
+// sends a loading state while its team lookup waits. The ticket request goes
+// through the proxy with the token as the Authorization header.
 //
 // Ports: CHECK_FRONTEND_PORT and CHECK_BACKEND_PORT, or free ports when unset.
 // Exit 0 when every check passes, 1 otherwise.
@@ -45,6 +47,7 @@ const UNCONFIRMED_SECRET = `sess_unconfirmed_${randomBytes(16).toString("hex")}`
 const OVERALL_TIMEOUT_MS = 180_000;
 const READY_TIMEOUT_MS = 60_000;
 const KILL_GRACE_MS = 3_000;
+const LOADING_TIMEOUT_MS = 10_000;
 const PROXY_BASE = "/bff";
 
 const TEAM_MARKER = "Check Team Marker";
@@ -113,6 +116,8 @@ const pages = {
 const failures = [];
 const seenRequests = [];
 let frontendChild = null;
+// While this is an array, the stub keeps the team requests unanswered in it.
+let heldTeamRequests = null;
 
 function fail(message) {
   failures.push(message);
@@ -193,6 +198,10 @@ function startBackend(port) {
         return;
       }
       const body = routes[url.pathname];
+      if (heldTeamRequests && url.pathname === "/api/v1/teams") {
+        heldTeamRequests.push(() => res.end(JSON.stringify(body)));
+        return;
+      }
       if (!body) {
         res.statusCode = 404;
         res.end(JSON.stringify({ error: "Not found" }));
@@ -417,6 +426,10 @@ async function checkAdminGate(base) {
   }
 
   const allowed = await getAdmin(base, cookie);
+  // The frame (its content target and the Admin link) and the loading state.
+  const missing = ['id="main-content"', 'href="/admin"', "animate-pulse"].filter((part) => !allowed.text.includes(part));
+  if (missing.length === 0) pass("admin gate: the real admin's /admin comes with the app frame and a loading state");
+  else fail(`admin gate: the real admin's /admin lacks ${missing.join(", ")}`);
   if (allowed.status === 200 && allowed.userRequests === 1) {
     pass("admin gate: the real admin's /admin asks the backend for the user once");
   } else {
@@ -432,6 +445,31 @@ async function checkAdminGate(base) {
   const realHomeText = await realHome.text();
   if (realHome.status === 200 && realHomeText.includes('href="/admin"')) pass("admin gate: the real admin sees the Admin link");
   else fail(`admin gate: expected the Admin link for the real admin, got ${realHome.status} (control)`);
+}
+
+/** The logs layout waits for the teams: something has to be sent meanwhile. */
+async function checkLogsLoading(base) {
+  const held = [];
+  heldTeamRequests = held;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), LOADING_TIMEOUT_MS);
+  let text = "";
+  try {
+    const response = await fetch(`${base}/logs`, { headers: { cookie }, redirect: "manual", signal: abort.signal });
+    const decoder = new TextDecoder();
+    for await (const chunk of response.body) {
+      text += decoder.decode(chunk, { stream: true });
+      if (text.includes("animate-pulse")) break;
+    }
+  } catch (error) {
+    if (!abort.signal.aborted) throw error;
+  } finally {
+    clearTimeout(timer);
+    heldTeamRequests = null;
+  }
+  if (text.includes("animate-pulse") && held.length > 0) pass("/logs: a loading state is sent while the team lookup waits");
+  else fail(`/logs: expected a loading state while the team lookup waits (teams asked ${held.length} times)`);
+  for (const answer of held) answer();
 }
 
 async function main() {
@@ -462,6 +500,7 @@ async function main() {
     await checkProxy(base);
     await checkStreamTicket(base);
     await checkAdminGate(base);
+    await checkLogsLoading(base);
   } finally {
     clearTimeout(timer);
     await stopFrontend(frontend.child);

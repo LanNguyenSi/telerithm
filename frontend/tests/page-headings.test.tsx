@@ -108,12 +108,12 @@ vi.mock("@/hooks/use-log-search", () => {
 });
 
 import { LogAuthProvider } from "@/components/logs/log-auth-context";
-import HomePage from "@/app/(dashboard)/page";
+import HomePage from "@/app/(dashboard)/(home)/page";
 import DashboardsPage from "@/app/(dashboard)/dashboards/page";
 import AlertsPage from "@/app/(dashboard)/alerts/page";
 import SubscriptionsPage from "@/app/(dashboard)/alerts/subscriptions/page";
 import SettingsPage from "@/app/(dashboard)/settings/page";
-import AdminPage from "@/app/(admin)/admin/page";
+import AdminPage from "@/app/(dashboard)/admin/page";
 import { TodayScreen } from "@/app/(dashboard)/logs/today-screen";
 import { SearchScreen } from "@/app/(dashboard)/logs/search/screen";
 import { LogDetailScreen } from "@/app/(dashboard)/logs/[id]/screen";

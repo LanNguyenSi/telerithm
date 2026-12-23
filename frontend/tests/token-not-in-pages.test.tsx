@@ -1,4 +1,4 @@
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { type PropsWithChildren, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamWithRole } from "@/types";
@@ -48,12 +48,12 @@ vi.mock("next/navigation", () => ({
   redirect: vi.fn(),
 }));
 
-import HomePage from "@/app/(dashboard)/page";
+import HomePage from "@/app/(dashboard)/(home)/page";
 import DashboardsPage from "@/app/(dashboard)/dashboards/page";
 import SettingsPage from "@/app/(dashboard)/settings/page";
 import AlertsPage from "@/app/(dashboard)/alerts/page";
 import SubscriptionsPage from "@/app/(dashboard)/alerts/subscriptions/page";
-import AdminPage from "@/app/(admin)/admin/page";
+import AdminPage from "@/app/(dashboard)/admin/page";
 import IssuesPage from "@/app/(dashboard)/issues/page";
 import LogsLayout from "@/app/(dashboard)/logs/layout";
 import LogsPage from "@/app/(dashboard)/logs/page";
@@ -110,6 +110,16 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+// The logs layout waits for the team below its own loading boundary; this runs
+// the part inside that boundary, which hands the team to the client shell.
+async function logsLayout(): Promise<ReactNode> {
+  const boundary = LogsLayout({ children: <p>child</p> }) as ReactElement<{
+    children: ReactElement<PropsWithChildren, (props: PropsWithChildren) => Promise<ReactNode>>;
+  }>;
+  const frame = boundary.props.children;
+  return frame.type(frame.props);
+}
+
 const pages: Array<[string, () => Promise<ReactNode>]> = [
   ["overview", () => HomePage()],
   ["dashboards", () => DashboardsPage()],
@@ -118,7 +128,7 @@ const pages: Array<[string, () => Promise<ReactNode>]> = [
   ["alert subscriptions", () => SubscriptionsPage()],
   ["admin", () => AdminPage()],
   ["issues", () => IssuesPage()],
-  ["logs layout (all log screens)", () => LogsLayout({ children: <p>child</p> })],
+  ["logs layout (all log screens)", logsLayout],
 ];
 
 describe("the session token stays out of rendered pages", () => {
