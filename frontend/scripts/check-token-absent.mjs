@@ -23,7 +23,7 @@
 // and when the backend cannot confirm the user, the forged cookie gets no Admin
 // link, and each /admin request asks the backend for the user once. The real
 // administrator's /admin comes with the app frame and a loading state, and /logs
-// sends a loading state while its team lookup waits. The ticket request goes
+// shows the start page's loading state while its team lookup waits. The ticket request goes
 // through the proxy with the token as the Authorization header.
 //
 // Ports: CHECK_FRONTEND_PORT and CHECK_BACKEND_PORT, or free ports when unset.
@@ -447,7 +447,12 @@ async function checkAdminGate(base) {
   else fail(`admin gate: expected the Admin link for the real admin, got ${realHome.status} (control)`);
 }
 
-/** The logs layout waits for the teams: something has to be sent meanwhile. */
+// The start page's skeleton as rendered HTML. The flight data in the same page
+// also names loading states that are not shown, so a class name alone proves
+// nothing.
+const SHOWN_SKELETON = /<section class="[^"]*lg:grid-cols-\[1\.2fr_0\.8fr\]/;
+
+/** The logs layout waits for the teams: the loading state has to show meanwhile. */
 async function checkLogsLoading(base) {
   const held = [];
   heldTeamRequests = held;
@@ -459,7 +464,7 @@ async function checkLogsLoading(base) {
     const decoder = new TextDecoder();
     for await (const chunk of response.body) {
       text += decoder.decode(chunk, { stream: true });
-      if (text.includes("animate-pulse")) break;
+      if (SHOWN_SKELETON.test(text)) break;
     }
   } catch (error) {
     if (!abort.signal.aborted) throw error;
@@ -467,7 +472,7 @@ async function checkLogsLoading(base) {
     clearTimeout(timer);
     heldTeamRequests = null;
   }
-  if (text.includes("animate-pulse") && held.length > 0) pass("/logs: a loading state is sent while the team lookup waits");
+  if (SHOWN_SKELETON.test(text) && held.length > 0) pass("/logs: a loading state is sent while the team lookup waits");
   else fail(`/logs: expected a loading state while the team lookup waits (teams asked ${held.length} times)`);
   for (const answer of held) answer();
 }
