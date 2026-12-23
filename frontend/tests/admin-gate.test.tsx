@@ -36,7 +36,7 @@ vi.mock("@/lib/api/client", () => ({
 }));
 vi.mock("@/components/admin/user-table", () => ({ UserTable: () => <p>user table</p> }));
 
-import AdminPage from "@/app/(dashboard)/admin/page";
+import AdminPage from "@/app/(admin)/admin/page";
 import { AuthedShell } from "@/components/dashboard/authed-shell";
 
 const plain: SessionUser = { id: "u1", email: "u@example.test", name: "Plain", role: "USER", status: "ACTIVE" };

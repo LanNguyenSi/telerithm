@@ -7,6 +7,7 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }
 
 // New file: no existing test renders the route error boundaries.
 import GlobalError from "@/app/(dashboard)/error";
+import AdminError from "@/app/(admin)/admin/error";
 import AlertsError from "@/app/(dashboard)/alerts/error";
 import DashboardsError from "@/app/(dashboard)/dashboards/error";
 import IssuesError from "@/app/(dashboard)/issues/error";
@@ -22,6 +23,7 @@ const SERVER_NOTICE =
 
 const boundaries = [
   { label: "(dashboard)", ErrorComponent: GlobalError, title: "Something went wrong", message: "An unexpected error occurred. Please try again.", button: "Try again" },
+  { label: "admin", ErrorComponent: AdminError, title: "Something went wrong", message: "An unexpected error occurred. Please try again.", button: "Try again" },
   { label: "alerts", ErrorComponent: AlertsError, title: "Failed to load alerts", message: "Could not fetch alert data. Please try again.", button: "Retry" },
   { label: "dashboards", ErrorComponent: DashboardsError, title: "Failed to load dashboard", message: "Could not fetch dashboard data. Please try again.", button: "Retry" },
   { label: "issues", ErrorComponent: IssuesError, title: "Failed to load issues", message: "Could not fetch grouped issues right now. Please try again.", button: "Retry" },
