@@ -19,9 +19,12 @@
 // list a known exception and assert that it still leaks; none has one.)
 //
 // It also checks that the admin pages do not trust the readable user cookie:
-// with a token the backend says belongs to a plain user, a user cookie that
-// claims ADMIN is sent away from /admin and gets no Admin link, and the ticket
-// request goes through the proxy with the token as the Authorization header.
+// /admin answers a 307 to / for a plain user, for a user cookie forged to ADMIN
+// and when the backend cannot confirm the user, the forged cookie gets no Admin
+// link, and each /admin request asks the backend for the user once. The real
+// administrator's /admin comes with the app frame and a loading state, and /logs
+// shows the start page's loading state while its team lookup waits. The ticket request goes
+// through the proxy with the token as the Authorization header.
 //
 // Ports: CHECK_FRONTEND_PORT and CHECK_BACKEND_PORT, or free ports when unset.
 // Exit 0 when every check passes, 1 otherwise.
@@ -39,9 +42,12 @@ const APP_DIR = path.join(FRONTEND_DIR, "src", "app");
 const SECRET = `sess_check_${randomBytes(16).toString("hex")}`;
 // A second session whose backend user is a plain USER, for the forged cookie.
 const PLAIN_SECRET = `sess_plain_${randomBytes(16).toString("hex")}`;
+// A third session for which the backend's user request fails.
+const UNCONFIRMED_SECRET = `sess_unconfirmed_${randomBytes(16).toString("hex")}`;
 const OVERALL_TIMEOUT_MS = 180_000;
 const READY_TIMEOUT_MS = 60_000;
 const KILL_GRACE_MS = 3_000;
+const LOADING_TIMEOUT_MS = 10_000;
 const PROXY_BASE = "/bff";
 
 const TEAM_MARKER = "Check Team Marker";
@@ -110,6 +116,8 @@ const pages = {
 const failures = [];
 const seenRequests = [];
 let frontendChild = null;
+// While this is an array, the stub keeps the team requests unanswered in it.
+let heldTeamRequests = null;
 
 function fail(message) {
   failures.push(message);
@@ -165,6 +173,11 @@ function startBackend(port) {
       }
       const isAdminSession = req.headers.authorization === `Bearer ${SECRET}`;
       const isPlainSession = req.headers.authorization === `Bearer ${PLAIN_SECRET}`;
+      if (req.headers.authorization === `Bearer ${UNCONFIRMED_SECRET}` && url.pathname === "/api/v1/auth/me") {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: "Internal error" }));
+        return;
+      }
       if (!isAdminSession && !isPlainSession) {
         res.statusCode = 401;
         res.end(JSON.stringify({ error: "Unauthorized" }));
@@ -185,6 +198,10 @@ function startBackend(port) {
         return;
       }
       const body = routes[url.pathname];
+      if (heldTeamRequests && url.pathname === "/api/v1/teams") {
+        heldTeamRequests.push(() => res.end(JSON.stringify(body)));
+        return;
+      }
       if (!body) {
         res.statusCode = 404;
         res.end(JSON.stringify({ error: "Not found" }));
@@ -366,25 +383,57 @@ async function checkStreamTicket(base) {
   else fail(`stream ticket: expected 401 without the cookie, got ${noCookie.status}`);
 }
 
+const sessionCookie = (token, cookieUser) => `telerithm_token=${token}; telerithm_user=${encodeURIComponent(JSON.stringify(cookieUser))}`;
+
+/** One /admin request, with the backend requests it caused. */
+async function getAdmin(base, cookieHeader) {
+  seenRequests.length = 0;
+  const response = await fetch(`${base}/admin`, { headers: { cookie: cookieHeader }, redirect: "manual" });
+  const text = await response.text();
+  const location = response.headers.get("location");
+  return {
+    status: response.status,
+    target: location ? new URL(location, base).pathname : null,
+    text,
+    userRequests: seenRequests.filter((entry) => entry.path === "/api/v1/auth/me").length,
+    askedForUsers: seenRequests.some((entry) => entry.path === "/api/v1/admin/users"),
+  };
+}
+
 async function checkAdminGate(base) {
   // The cookie claims ADMIN; the backend says this token is a plain user.
-  const forgedCookie = `telerithm_token=${PLAIN_SECRET}; telerithm_user=${encodeURIComponent(JSON.stringify({ ...user, role: "ADMIN" }))}`;
-  seenRequests.length = 0;
-  const admin = await fetch(`${base}/admin`, { headers: { cookie: forgedCookie }, redirect: "manual" });
-  const adminText = await admin.text();
-  const location = admin.headers.get("location");
-  const target = location ? new URL(location, base).pathname : null;
-  // The page redirects from a server component while the layout is already
-  // streaming, so Next answers 200 with a meta refresh to / rather than a 307.
-  const refreshesHome = /<meta[^>]*http-equiv="refresh"[^>]*content="[0-9]+;url=\/"/.test(adminText);
-  const redirected = target === "/" || refreshesHome;
-  if (redirected && !adminText.includes("admin-list-marker@example.test") && !adminText.includes("User management")) {
-    pass("admin gate: a user cookie forged to ADMIN is sent to / and the admin page is not rendered");
-  } else {
-    fail(`admin gate: expected a redirect to / and no admin page for the forged cookie, got ${admin.status} (location ${location})`);
+  const forgedCookie = sessionCookie(PLAIN_SECRET, { ...user, role: "ADMIN" });
+  const refused = [
+    ["a plain user", sessionCookie(PLAIN_SECRET, plainUser)],
+    ["a user cookie forged to ADMIN", forgedCookie],
+    ["a user the backend cannot confirm", sessionCookie(UNCONFIRMED_SECRET, user)],
+  ];
+  for (const [who, cookieHeader] of refused) {
+    const admin = await getAdmin(base, cookieHeader);
+    // A 200 that redirects from inside the page (meta refresh) does not count.
+    if (
+      admin.status === 307 &&
+      admin.target === "/" &&
+      !admin.text.includes("admin-list-marker@example.test") &&
+      !admin.text.includes("User management")
+    ) {
+      pass(`admin gate: ${who} gets a 307 to / and no admin page`);
+    } else {
+      fail(`admin gate: expected a 307 to / and no admin page for ${who}, got ${admin.status} (location ${admin.target})`);
+    }
+    if (admin.askedForUsers) fail(`admin gate: the frontend asked the backend for the user list on behalf of ${who}`);
+    if (admin.userRequests !== 1) fail(`admin gate: expected one request for the user for ${who}, got ${admin.userRequests}`);
   }
-  if (seenRequests.some((entry) => entry.path === "/api/v1/admin/users")) {
-    fail("admin gate: the frontend asked the backend for the user list on behalf of a forged cookie");
+
+  const allowed = await getAdmin(base, cookie);
+  // The frame (its content target and the Admin link) and the loading state.
+  const missing = ['id="main-content"', 'href="/admin"', "animate-pulse"].filter((part) => !allowed.text.includes(part));
+  if (missing.length === 0) pass("admin gate: the real admin's /admin comes with the app frame and a loading state");
+  else fail(`admin gate: the real admin's /admin lacks ${missing.join(", ")}`);
+  if (allowed.status === 200 && allowed.userRequests === 1) {
+    pass("admin gate: the real admin's /admin asks the backend for the user once");
+  } else {
+    fail(`admin gate: expected 200 and one request for the user for the real admin, got ${allowed.status} and ${allowed.userRequests}`);
   }
 
   const home = await fetch(`${base}/`, { headers: { cookie: forgedCookie }, redirect: "manual" });
@@ -396,6 +445,36 @@ async function checkAdminGate(base) {
   const realHomeText = await realHome.text();
   if (realHome.status === 200 && realHomeText.includes('href="/admin"')) pass("admin gate: the real admin sees the Admin link");
   else fail(`admin gate: expected the Admin link for the real admin, got ${realHome.status} (control)`);
+}
+
+// The start page's skeleton as rendered HTML. The flight data in the same page
+// also names loading states that are not shown, so a class name alone proves
+// nothing.
+const SHOWN_SKELETON = /<section class="[^"]*lg:grid-cols-\[1\.2fr_0\.8fr\]/;
+
+/** The logs layout waits for the teams: the loading state has to show meanwhile. */
+async function checkLogsLoading(base) {
+  const held = [];
+  heldTeamRequests = held;
+  const abort = new globalThis.AbortController();
+  const timer = setTimeout(() => abort.abort(), LOADING_TIMEOUT_MS);
+  let text = "";
+  try {
+    const response = await fetch(`${base}/logs`, { headers: { cookie }, redirect: "manual", signal: abort.signal });
+    const decoder = new globalThis.TextDecoder();
+    for await (const chunk of response.body) {
+      text += decoder.decode(chunk, { stream: true });
+      if (SHOWN_SKELETON.test(text)) break;
+    }
+  } catch (error) {
+    if (!abort.signal.aborted) throw error;
+  } finally {
+    clearTimeout(timer);
+    heldTeamRequests = null;
+  }
+  if (SHOWN_SKELETON.test(text) && held.length > 0) pass("/logs: a loading state is sent while the team lookup waits");
+  else fail(`/logs: expected a loading state while the team lookup waits (teams asked ${held.length} times)`);
+  for (const answer of held) answer();
 }
 
 async function main() {
@@ -426,6 +505,7 @@ async function main() {
     await checkProxy(base);
     await checkStreamTicket(base);
     await checkAdminGate(base);
+    await checkLogsLoading(base);
   } finally {
     clearTimeout(timer);
     await stopFrontend(frontend.child);

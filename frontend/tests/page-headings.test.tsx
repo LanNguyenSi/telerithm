@@ -108,7 +108,7 @@ vi.mock("@/hooks/use-log-search", () => {
 });
 
 import { LogAuthProvider } from "@/components/logs/log-auth-context";
-import HomePage from "@/app/(dashboard)/page";
+import HomePage from "@/app/(dashboard)/(home)/page";
 import DashboardsPage from "@/app/(dashboard)/dashboards/page";
 import AlertsPage from "@/app/(dashboard)/alerts/page";
 import SubscriptionsPage from "@/app/(dashboard)/alerts/subscriptions/page";
