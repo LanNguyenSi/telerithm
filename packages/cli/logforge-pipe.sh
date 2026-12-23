@@ -320,14 +320,20 @@ report_drop() {
 }
 
 # What the exit adds when something was dropped after the last report: one line
-# per kind, the last one with the totals of the run.
+# per kind, the last one with the totals of the run. A kind that never had a
+# line of its own (all its failures came while a write was waiting) is not
+# told as "more" than one.
 report_summary() {
-  local id text=""
+  local id format text=""
   [ "$TOTAL_BATCHES" -gt 0 ] || return 0
   for id in "${!PENDING_BATCHES[@]}"; do
     [ "${PENDING_BATCHES[id]}" -gt 0 ] || continue
     [ -z "$text" ] || text+=$'\n'
-    text+=$(printf 'logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report' \
+    format='logforge-pipe: dropped %d lines in %d batches (%s) sending to %s'
+    if [ -n "${REPORTED_US[id]:-}" ]; then
+      format='logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report'
+    fi
+    text+=$(printf "$format" \
       "${PENDING_LINES[id]}" "${PENDING_BATCHES[id]}" "${KIND_NAMES[id]}" "$REPORT_ENDPOINT")
   done
   [ -n "$text" ] || return 0

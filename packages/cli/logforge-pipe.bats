@@ -801,7 +801,7 @@ read_at_exit() {
     diff - <(tr -d '\0' < "$ERR_FILE") <<EOF
 logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) $to; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped
 logforge-pipe: dropped 2 more lines in 2 more batches (HTTP 403) $to since the last report
-logforge-pipe: dropped 2 more lines in 2 more batches (HTTP 502) $to since the last report; 5 lines in 5 batches dropped in total, not retried
+logforge-pipe: dropped 2 lines in 2 batches (HTTP 502) $to; 5 lines in 5 batches dropped in total, not retried
 EOF
   done
 }
@@ -847,6 +847,20 @@ read_mid_run() {
   printf 'e\n'
 }
 
+# A 403 report waits, a 502 falls into that stall, then the reader starts and
+# a second 502 follows. The delivered batch in between only shows that the
+# first 502 has been dealt with while nobody was reading.
+read_mid_run_two_kinds() {
+  printf 'a\nb\nc\n'
+  wait_until calls_made 3
+  touch "$DRAIN_FILE"
+  wait_until grep -aq 'logforge-pipe' "$ERR_FILE"
+  # the writer of that line ends a moment after its text has arrived
+  sleep 1
+  printf 'd\n'
+  wait_until grep -aqF '(HTTP 502)' "$ERR_FILE" && : > "$FAKE_BIN_DIR/reported-before-end"
+}
+
 @test "reports resume once stderr is read again, with the skipped batches counted, on either bash" {
   stalled_env
   export FAILURE_REPORT_INTERVAL=0
@@ -862,6 +876,19 @@ read_mid_run() {
 logforge-pipe: dropped 1 lines in 1 batches (HTTP 502) $to
 logforge-pipe: dropped 3 lines in 3 batches (HTTP 502) $to
 logforge-pipe: dropped 1 lines in 1 batches (HTTP 502) $to
+EOF
+
+    # A skipped report leaves its kind unreported: with an interval, the next
+    # failure of that kind still prints at once.
+    rm -f "$FAKE_BIN_DIR/reported-before-end"
+    FAILURE_REPORT_INTERVAL=60 FAKE_CURL_CODES="403 502 202 502" \
+      stalled_stderr_run "$shell" read_mid_run_two_kinds
+
+    [ "$(cat "$STATUS_FILE")" = 0 ]
+    [ -e "$FAKE_BIN_DIR/reported-before-end" ]
+    diff - <(tr -d '\0' < "$ERR_FILE") <<EOF
+logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped
+logforge-pipe: dropped 2 lines in 2 batches (HTTP 502) $to
 EOF
   done
 }

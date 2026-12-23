@@ -85,7 +85,10 @@ The stack starts empty (no demo data), and sources are created through the API. 
 
    ```bash
    export SOURCE_ID='<source id from the response above>'  # .source.id
-   export API_KEY='<api key from the response above>'      # .source.apiKey
+   # The key (.source.apiKey) is typed, so it stays out of the shell history.
+   # Run the read line by itself: a line pasted after it would be taken as the
+   # key.
+   printf 'Ingest API key: '; IFS= read -rs API_KEY; echo
    curl -X POST "http://localhost:4000/api/v1/ingest/$SOURCE_ID" \
      --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
      -H "Content-Type: application/json" \
