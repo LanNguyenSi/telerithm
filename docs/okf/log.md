@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-23T17:37:11Z, re-stamp of `ingestion-pipeline.md`, `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after `logforge-pipe` limits its reports per kind of failure. The pointer to the "Ingestion sources" section of `docs/configuration.md` holds, and the other two cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged.
 - 2026-12-23T17:32:35Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a CHANGELOG entry on the redirect of a refused `/admin`; both cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged.
 - 2026-12-22T16:10:43Z, re-stamp of `compose-file-topology-and-drift.md`, `clickhouse-retention-and-memory-limits.md` after the datastores and app base images were pinned by digest with a test for the pins; read against the change, no statement of these docs changes.
 - 2026-12-22T11:18:14Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a CHANGELOG entry on parse5 8.1.1; both cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged.
