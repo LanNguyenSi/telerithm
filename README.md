@@ -84,12 +84,10 @@ The stack starts empty (no demo data), and sources are created through the API. 
      -d "{\"teamId\":\"$TEAM_ID\",\"name\":\"demo\",\"type\":\"HTTP\"}"
    ```
 
-4. Send a log:
+4. Send a log. Put `.source.id` into the first line; the key (`.source.apiKey`) is typed at the prompt, so it stays out of the shell history:
 
    ```bash
-   export SOURCE_ID='<source id from the response above>'  # .source.id
-   # The key (.source.apiKey) is typed at a prompt, so it stays out of the shell
-   # history.
+   export SOURCE_ID='<source id from the response above>'
    printf 'Ingest API key: '; IFS= read -rs API_KEY; echo
    ```
 
