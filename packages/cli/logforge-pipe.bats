@@ -29,6 +29,7 @@ setup() {
   # a truncated body): no forced 000. $FAKE_CURL_CODES (space separated)
   # overrides the code per call, so call N answers with the Nth code; that is
   # how a case changes the failure kind in the middle of one run.
+  # $FAKE_CURL_EXITS does the same for the exit code.
   cat > "$FAKE_BIN_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
 {
@@ -71,6 +72,13 @@ if [ -n "${FAKE_CURL_CODES:-}" ]; then
   codes=( $FAKE_CURL_CODES )
   if [ "$call_index" -ge 1 ] && [ "$call_index" -le "${#codes[@]}" ]; then
     http_code="${codes[$((call_index - 1))]}"
+  fi
+fi
+if [ -n "${FAKE_CURL_EXITS:-}" ]; then
+  call_index=$(grep -c '^CALL$' "$FAKE_CURL_CAPTURE" 2>/dev/null || echo 1)
+  exits=( $FAKE_CURL_EXITS )
+  if [ "$call_index" -ge 1 ] && [ "$call_index" -le "${#exits[@]}" ]; then
+    exit_code="${exits[$((call_index - 1))]}"
   fi
 fi
 if [ "${FAKE_CURL_BODY-unset}" = unset ]; then
@@ -640,6 +648,249 @@ assert_key_not_reported() {
   sed -n 1p "$ERR_FILE" | grep -qF -- "(HTTP 403)"
   sed -n 2p "$ERR_FILE" | grep -qF -- "(HTTP 413)"
   [ "$(grep -c 'since the last report' "$ERR_FILE")" -eq 0 ]
+}
+
+@test "kinds that alternate are each limited and counted on their own, on either bash" {
+  # Two kinds take turns. Each reports its first failure at once and then
+  # stays quiet inside the interval, although the other kind failed in between;
+  # the exit states what each kind lost, under that kind. Five batches, so the
+  # two kinds end with different counts. Rows are "curl exit, HTTP status":
+  # a timeout and a 502; a curl exit and a status that are the same number and
+  # still two kinds; a status that is no number.
+  fail_env
+  local to="sending to http://fake-host:4000/api/v1/ingest/src123"
+  local drop="the batch is dropped, not retried"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    for row in "28 502" "101 101" "28 20x"; do
+      read -r exit_code http_code <<<"$row"
+      export FAKE_CURL_EXITS="$exit_code 0 $exit_code 0 $exit_code"
+      export FAKE_CURL_HTTP_CODE="$http_code"
+      : > "$CAPTURE_FILE"
+
+      run "$shell" -c 'printf "a\nb\nc\nd\ne\n" | "$2" "$1" 2>"$3"' _ "$SCRIPT" "$shell" "$ERR_FILE"
+
+      [ "$status" -eq 0 ]
+      [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 5 ]
+      diff - "$ERR_FILE" <<EOF
+logforge-pipe: dropped 1 lines in 1 batches (curl exit $exit_code) $to; $drop
+logforge-pipe: dropped 1 lines in 1 batches (HTTP $http_code) $to; $drop
+logforge-pipe: dropped 2 more lines in 2 more batches (curl exit $exit_code) $to since the last report
+logforge-pipe: dropped 1 more lines in 1 more batches (HTTP $http_code) $to since the last report; 5 lines in 5 batches dropped in total, not retried
+EOF
+    done
+  done
+}
+
+# Runs the pipe with a stderr that is open and already full: a filler process
+# blocks on the same pipe before the script starts, and the reading end takes
+# nothing until the file $DRAIN_FILE exists or the script has ended. What is
+# then read lands in $ERR_FILE, the script's exit status in $STATUS_FILE and the
+# seconds from the end of its input to its exit in $SECONDS_FILE.
+# Arguments: the shell to run the script with, and a producer of its input,
+# which runs in this function's shell.
+stalled_stderr_run() {
+  local shell="$1" producer="$2"
+  : > "$CAPTURE_FILE"
+  : > "$ERR_FILE"
+  : > "$STATUS_FILE"
+  : > "$SECONDS_FILE"
+  rm -f "$DRAIN_FILE"
+  {
+    # started from a subshell of its own, so no shell announces on the pipe
+    # that it was killed
+    (
+      dd if=/dev/zero bs=4096 count=256 >&2 2>/dev/null &
+      echo "$!" > "$FILLER_FILE"
+    )
+    sleep 0.5
+    { "$producer"; date +%s > "$INPUT_END_FILE"; } | {
+      rc=0
+      "$shell" "$SCRIPT" || rc=$?
+      echo $(( $(date +%s) - $(cat "$INPUT_END_FILE") )) > "$SECONDS_FILE"
+      echo "$rc" > "$STATUS_FILE"
+    }
+  } 2>&1 >/dev/null 3>&- | {
+    for _ in $(seq 300); do
+      [ -e "$DRAIN_FILE" ] || [ -s "$STATUS_FILE" ] && break
+      sleep 0.1
+    done
+    # A script that has not ended by now hangs on its stderr: record that
+    # before the drain below lets it go on.
+    [ -e "$DRAIN_FILE" ] || [ -s "$STATUS_FILE" ] || echo hung > "$STATUS_FILE.hung"
+    kill "$(cat "$FILLER_FILE")" 2>/dev/null
+    cat > "$ERR_FILE"
+  }
+}
+
+stalled_env() {
+  fail_env
+  STATUS_FILE="$FAKE_BIN_DIR/status"
+  SECONDS_FILE="$FAKE_BIN_DIR/seconds"
+  DRAIN_FILE="$FAKE_BIN_DIR/drain"
+  FILLER_FILE="$FAKE_BIN_DIR/filler"
+  INPUT_END_FILE="$FAKE_BIN_DIR/input-end"
+}
+
+# Wait, with a generous limit, until the command given succeeds.
+wait_until() {
+  for _ in $(seq 200); do
+    "$@" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+calls_made() {
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -ge "$1" ]
+}
+
+twenty_lines() {
+  seq 20
+}
+
+@test "a stderr nobody reads never stops the pipe, and no process is left, on either bash" {
+  stalled_env
+  export FAKE_CURL_CODES="403 502 403 502 403 502 403 502 403 502 403 502 403 502 403 502 403 502 403 502"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    for interval in 0 60; do
+      export FAILURE_REPORT_INTERVAL="$interval"
+
+      stalled_stderr_run "$shell" twenty_lines
+
+      echo "shell $shell, interval $interval: status $(cat "$STATUS_FILE"), seconds $(cat "$SECONDS_FILE")"
+      [ ! -e "$STATUS_FILE.hung" ]
+      [ "$(cat "$STATUS_FILE")" = 0 ]
+      [ "$(cat "$SECONDS_FILE")" -le 15 ]
+      [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 20 ]
+      # A writer left behind would have finished its line once the pipe was
+      # drained.
+      [ "$(tr -d '\0' < "$ERR_FILE" | grep -c 'logforge-pipe')" -eq 0 ]
+    done
+  done
+}
+
+# Five batches against the stalled stderr, then the reader starts while the
+# script is at its exit.
+read_at_exit() {
+  seq 5
+  (
+    exec >/dev/null
+    wait_until calls_made 5
+    sleep 0.5
+    touch "$DRAIN_FILE"
+  ) &
+}
+
+@test "a reader that is late at the exit gets every waiting report, the summary last, on either bash" {
+  stalled_env
+  export FAILURE_REPORT_INTERVAL=0
+  export FAKE_CURL_CODES="403 502 403 502 403"
+  local to="sending to http://fake-host:4000/api/v1/ingest/src123"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    stalled_stderr_run "$shell" read_at_exit
+
+    [ "$(cat "$STATUS_FILE")" = 0 ]
+    # The first report was waiting since the first batch; the four batches
+    # after it stayed in the count and are all in the summary.
+    diff - <(tr -d '\0' < "$ERR_FILE") <<EOF
+logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) $to; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped
+logforge-pipe: dropped 2 more lines in 2 more batches (HTTP 403) $to since the last report
+logforge-pipe: dropped 2 lines in 2 batches (HTTP 502) $to; 5 lines in 5 batches dropped in total, not retried
+EOF
+  done
+}
+
+# Five batches, with the reader starting a moment after the first one.
+read_after_a_moment() {
+  seq 5
+  (
+    exec >/dev/null
+    wait_until calls_made 1
+    sleep 0.3
+    touch "$DRAIN_FILE"
+  ) &
+}
+
+@test "a reader that takes a moment still gets every report on its own, on either bash" {
+  stalled_env
+  export FAILURE_REPORT_INTERVAL=0
+  export FAKE_CURL_HTTP_CODE=502
+  local to="sending to http://fake-host:4000/api/v1/ingest/src123; the batch is dropped, not retried"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    stalled_stderr_run "$shell" read_after_a_moment
+
+    [ "$(cat "$STATUS_FILE")" = 0 ]
+    [ "$(tr -d '\0' < "$ERR_FILE" | grep -cxF "logforge-pipe: dropped 1 lines in 1 batches (HTTP 502) $to")" -eq 5 ]
+    [ "$(tr -d '\0' < "$ERR_FILE" | grep -c .)" -eq 5 ]
+  done
+}
+
+# Three batches while nobody reads, then the reader starts and two more follow.
+read_mid_run() {
+  printf 'a\nb\nc\n'
+  wait_until calls_made 3
+  # past the wait for the first report
+  sleep 1.5
+  touch "$DRAIN_FILE"
+  wait_until grep -aq 'logforge-pipe' "$ERR_FILE"
+  sleep 0.5
+  printf 'd\n'
+  wait_until calls_made 4
+  printf 'e\n'
+}
+
+# A 403 report waits, a 502 falls into that stall, then the reader starts and
+# a second 502 follows. The delivered batch in between only shows that the
+# first 502 has been dealt with while nobody was reading.
+read_mid_run_two_kinds() {
+  printf 'a\nb\nc\n'
+  wait_until calls_made 3
+  touch "$DRAIN_FILE"
+  wait_until grep -aq 'logforge-pipe' "$ERR_FILE"
+  # the writer of that line ends a moment after its text has arrived
+  sleep 1
+  printf 'd\n'
+  wait_until grep -aqF '(HTTP 502)' "$ERR_FILE" && : > "$FAKE_BIN_DIR/reported-before-end"
+}
+
+@test "reports resume once stderr is read again, with the skipped batches counted, on either bash" {
+  stalled_env
+  export FAILURE_REPORT_INTERVAL=0
+  export FAKE_CURL_HTTP_CODE=502
+  local to="sending to http://fake-host:4000/api/v1/ingest/src123; the batch is dropped, not retried"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    stalled_stderr_run "$shell" read_mid_run
+
+    [ "$(cat "$STATUS_FILE")" = 0 ]
+    diff - <(tr -d '\0' < "$ERR_FILE") <<EOF
+logforge-pipe: dropped 1 lines in 1 batches (HTTP 502) $to
+logforge-pipe: dropped 3 lines in 3 batches (HTTP 502) $to
+logforge-pipe: dropped 1 lines in 1 batches (HTTP 502) $to
+EOF
+
+    # A skipped report leaves its kind unreported: with an interval, the next
+    # failure of that kind still prints at once.
+    rm -f "$FAKE_BIN_DIR/reported-before-end"
+    FAILURE_REPORT_INTERVAL=60 FAKE_CURL_CODES="403 502 202 502" \
+      stalled_stderr_run "$shell" read_mid_run_two_kinds
+
+    [ "$(cat "$STATUS_FILE")" = 0 ]
+    [ -e "$FAKE_BIN_DIR/reported-before-end" ]
+    diff - <(tr -d '\0' < "$ERR_FILE") <<EOF
+logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped
+logforge-pipe: dropped 2 lines in 2 batches (HTTP 502) $to
+EOF
+  done
 }
 
 @test "FAILURE_REPORT_INTERVAL=-1 is refused before stdin is read" {

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Telerithm stdin pipe — ships stdin lines to Telerithm ingest API
 #
+# Supported shells: bash 3.2 (the macOS system bash) and bash 5. Other shells
+# are not supported.
+#
 # Usage:
 #   my-app 2>&1 | ./logforge-pipe.sh
 #   tail -f /var/log/app.log | TELERITHM_URL=http://localhost:4000 TELERITHM_SOURCE_ID=xxx TELERITHM_API_KEY=lf_xxx ./logforge-pipe.sh
@@ -12,22 +15,32 @@
 #   BATCH_SIZE         - Max lines per batch (default: 50)
 #   FLUSH_INTERVAL     - Seconds between flushes (default: 5)
 #   FAILURE_REPORT_INTERVAL
-#                      - Seconds between repeated reports of the same failure
-#                        (default: 60, at most 9 digits; 0 reports every
-#                        failed batch)
+#                      - Seconds between two reports of the same kind of
+#                        failure (default: 60, at most 9 digits; 0 reports
+#                        every failed batch)
 #
 # Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
 # never reaches it, is dropped. The pipe never retries and never blocks the
-# app, so it says so on stderr instead: the first failure of a kind (a status
-# code, or a curl exit code) prints one line naming the kind, the endpoint and
-# how much was lost; while that same kind keeps failing another line comes at
-# most once per FAILURE_REPORT_INTERVAL seconds with what was lost since the
-# last line, a new kind always prints at once, and the exit adds one summary
-# line for anything dropped after the last one. No line carries the API key,
-# any credentials embedded in TELERITHM_URL or any log content; if the
-# process reading stderr has gone away a report is silently dropped instead
-# of killing the pipe (it keeps posting every batch); and the exit status
-# stays 0.
+# app, so it says so on stderr instead. A kind of failure is a status code or
+# a curl exit code, and each kind is limited on its own: its first failure
+# prints one line naming the kind, the endpoint and how much was lost, and
+# while it keeps failing another line of that kind comes at most once per
+# FAILURE_REPORT_INTERVAL seconds with what that kind lost since its last
+# line, also when kinds alternate. The exit adds one summary line per kind for
+# anything dropped after that kind's last line, the last of them with the
+# totals of the run.
+#
+# Stderr that stays open while nobody reads it does not stop the pipe: a
+# report is written by a process of its own, and the pipe waits about a second
+# for it at most. While that write is still waiting, no further report is
+# started and the dropped batches stay in the count. At the exit a waiting
+# write gets a few more seconds and is then ended, so the pipe ends and what
+# nobody read is lost.
+#
+# No line carries the API key, any credentials embedded in TELERITHM_URL or
+# any log content; if the process reading stderr has gone away a report is
+# silently dropped instead of killing the pipe (it keeps posting every batch);
+# and the exit status stays 0.
 
 # This script handles an API key and a trace would print it, so tracing is
 # switched off first (also covers SHELLOPTS=xtrace); the redirect keeps the
@@ -186,48 +199,108 @@ flush() {
 # buffers nothing past the current batch, does not retry and must never block
 # the app whose output it ships, so the only thing left is to tell the operator
 # about it here, on stderr. To stay readable under a persistent failure the
-# reports are grouped by failure kind: the first one of a kind goes out at
+# reports are limited per failure kind: the first one of a kind goes out at
 # once, further ones of that same kind at most once per
-# FAILURE_REPORT_INTERVAL seconds (0 means every one), a change of kind goes
-# out at once, and each line says how many lines and batches were lost since
-# the previous line, so the silent ones are counted, not hidden. The totals
-# since the start let the exit summary state the whole run. Neither the key,
-# any credentials in TELERITHM_URL nor any part of the payload reaches these
-# lines (report_drop and report_summary print REPORT_ENDPOINT, not ENDPOINT).
+# FAILURE_REPORT_INTERVAL seconds (0 means every one), and each line says how
+# many lines and batches that kind lost since its previous line, so the silent
+# ones are counted, not hidden. The totals since the start let the exit summary
+# state the whole run. Neither the key, any credentials in TELERITHM_URL nor
+# any part of the payload reaches these lines (report_drop and report_summary
+# print REPORT_ENDPOINT, not ENDPOINT).
 
-# emit_stderr <line>: one line to stderr, never at the price of the pipe.
-# The process reading our stderr may have gone away; a write to that dead
-# pipe raises SIGPIPE, and a shell killed by it would stop shipping every
-# later batch (the whole point of the pipe is to keep posting). So the write
-# happens in a subshell: only the subshell can die from the signal, ||
-# absorbs its status under errexit, and the line is silently dropped. A
-# `trap '' PIPE` in the main shell is not enough on its own: measured under
-# /bin/bash 3.2 the pipe still ended after the first failed report that way.
-# A wrapper group `{ ...; } 2>/dev/null` is wrong too, because the inner
-# >&2 resolves to /dev/null and no report would ever be seen. Subshell-only
-# holds on bash 3.2 and bash 5 alike: with the default disposition the
-# subshell dies quietly on the signal and nothing else notices.
+# Writing to stderr, never at the price of the pipe. Two things can go wrong
+# with a write, and both are kept away from the main shell.
+#
+# The process reading our stderr may have gone away; a write to that dead pipe
+# raises SIGPIPE, and a shell killed by it would stop shipping every later
+# batch (the whole point of the pipe is to keep posting). So the write happens
+# in a subshell: only the subshell can die from the signal and the text is
+# silently dropped. A `trap '' PIPE` in the main shell is not enough on its
+# own: measured under /bin/bash 3.2 the pipe still ended after the first
+# failed report that way. A wrapper group `{ ...; } 2>/dev/null` is wrong too,
+# because the inner >&2 resolves to /dev/null and no report would ever be seen.
+#
+# The reader may also be there and not read; once the pipe is full a write
+# blocks, and bash cannot write without blocking. So the subshell runs in the
+# background and the shell only waits for it for a limited time. It is started
+# inside a process substitution that the shell reads on fd 3: first the pid of
+# the writer, then "ended" once the writer has ended. A `read -t` on that line
+# is the limited wait. The line is needed because bash 3.2 cannot tell a
+# timeout from end of file by the status of read. That process substitution
+# keeps its own messages (such as the notice about a killed writer) off the
+# caller's stderr, which only the writer gets, on fd 4.
+#
+# Only one write may wait at a time, or an unread stderr would collect
+# processes: WRITER_PID names the write that has not ended yet.
+WRITER_PID=""
+# Whole seconds (bash 3.2 has no fractional read -t): the wait for a report
+# while stdin is being shipped, and for each of the two writes at the exit.
+WRITE_WAIT=1
+EXIT_WRITE_WAIT=2
+
+# emit_stderr <text>: start writing <text> and a newline to stderr. Returns 1,
+# and writes nothing, when the write before is still waiting.
 emit_stderr() {
-  ( printf '%s\n' "$1" >&2 ) || :
+  if [ -n "$WRITER_PID" ] && kill -0 "$WRITER_PID" 2>/dev/null; then
+    return 1
+  fi
+  exec 3< <(
+    exec 4>&2 2>/dev/null
+    printf '%s\n' "$1" >&4 &
+    echo "$!"
+    wait "$!" || :
+    echo ended
+  )
+  IFS= read -r -u 3 WRITER_PID || WRITER_PID=""
+}
+
+# wait_write <seconds>: 0 once the last write has ended, 1 when it has not
+# within that time.
+wait_write() {
+  [ -n "$WRITER_PID" ] || return 0
+  IFS= read -r -t "$1" -u 3 _ || return 1
+  WRITER_PID=""
+  exec 3<&-
+}
+
+# end_write: give the last write the exit's time limit, then end it. A writer
+# left behind would keep the stderr it inherited open, and with it the
+# caller's pipeline.
+end_write() {
+  wait_write "$EXIT_WRITE_WAIT" && return 0
+  kill -KILL "$WRITER_PID" 2>/dev/null || :
+  wait_write "$WRITE_WAIT" || :
+  WRITER_PID=""
 }
 
 TOTAL_LINES=0
 TOTAL_BATCHES=0
-PENDING_LINES=0
-PENDING_BATCHES=0
-LAST_KIND=""
-LAST_REPORT_US=0
+# Indexed by failure kind: the curl exit code, or 1000 plus the HTTP code.
+# Their size is bounded by the number of codes, however long the pipe runs.
+KIND_NAMES=()
+PENDING_LINES=()
+PENDING_BATCHES=()
+REPORTED_US=()
 
 # report_drop <kind> <lines>: count one dropped batch and report it if due.
 report_drop() {
-  local kind="$1" lines="$2" now
-  PENDING_LINES=$(( PENDING_LINES + lines ))
-  PENDING_BATCHES=$(( PENDING_BATCHES + 1 ))
+  local kind="$1" lines="$2" now id code text
+  code="${kind##* }"
+  # curl prints three digits; anything else shares one slot instead of
+  # failing the arithmetic below.
+  [[ $code =~ ^[0-9]{1,3}$ ]] || code=999
+  id=$(( 10#$code ))
+  case "$kind" in
+    "HTTP "*) id=$(( 1000 + id )) ;;
+  esac
+  KIND_NAMES[id]="$kind"
+  PENDING_LINES[id]=$(( ${PENDING_LINES[id]:-0} + lines ))
+  PENDING_BATCHES[id]=$(( ${PENDING_BATCHES[id]:-0} + 1 ))
   TOTAL_LINES=$(( TOTAL_LINES + lines ))
   TOTAL_BATCHES=$(( TOTAL_BATCHES + 1 ))
   now=$(now_us)
-  if [ "$FAILURE_REPORT_INTERVAL" -gt 0 ] && [ "$kind" = "$LAST_KIND" ] &&
-     [ $(( (now - LAST_REPORT_US) / 1000000 )) -lt "$FAILURE_REPORT_INTERVAL" ]; then
+  if [ "$FAILURE_REPORT_INTERVAL" -gt 0 ] && [ -n "${REPORTED_US[id]:-}" ] &&
+     [ $(( (now - ${REPORTED_US[id]:-0}) / 1000000 )) -lt "$FAILURE_REPORT_INTERVAL" ]; then
     return 0
   fi
   local hint="the batch is dropped, not retried"
@@ -236,29 +309,46 @@ report_drop() {
       hint="check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped"
       ;;
   esac
-  emit_stderr "$(printf 'logforge-pipe: dropped %d lines in %d batches (%s) sending to %s; %s\n' \
-    "$PENDING_LINES" "$PENDING_BATCHES" "$kind" "$REPORT_ENDPOINT" "$hint")"
-  LAST_KIND="$kind"
-  LAST_REPORT_US="$now"
-  PENDING_LINES=0
-  PENDING_BATCHES=0
+  text=$(printf 'logforge-pipe: dropped %d lines in %d batches (%s) sending to %s; %s' \
+    "${PENDING_LINES[id]}" "${PENDING_BATCHES[id]}" "$kind" "$REPORT_ENDPOINT" "$hint")
+  # A report that finds the write before still waiting stays in the count.
+  emit_stderr "$text" || return 0
+  REPORTED_US[id]="$now"
+  PENDING_LINES[id]=0
+  PENDING_BATCHES[id]=0
+  wait_write "$WRITE_WAIT" || :
 }
 
-# The one line the exit adds when something was dropped after the last report.
+# What the exit adds when something was dropped after the last report: one line
+# per kind, the last one with the totals of the run. A kind that never had a
+# line of its own (all its failures came while a write was waiting) is not
+# told as "more" than one.
 report_summary() {
-  if [ "$PENDING_BATCHES" -gt 0 ]; then
-    emit_stderr "$(printf 'logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report; %d lines in %d batches dropped in total, not retried\n' \
-      "$PENDING_LINES" "$PENDING_BATCHES" "$LAST_KIND" "$REPORT_ENDPOINT" \
-      "$TOTAL_LINES" "$TOTAL_BATCHES")"
-  fi
+  local id format text=""
+  [ "$TOTAL_BATCHES" -gt 0 ] || return 0
+  for id in "${!PENDING_BATCHES[@]}"; do
+    [ "${PENDING_BATCHES[id]}" -gt 0 ] || continue
+    [ -z "$text" ] || text+=$'\n'
+    format='logforge-pipe: dropped %d lines in %d batches (%s) sending to %s'
+    if [ -n "${REPORTED_US[id]:-}" ]; then
+      format='logforge-pipe: dropped %d more lines in %d more batches (%s) sending to %s since the last report'
+    fi
+    text+=$(printf "$format" \
+      "${PENDING_LINES[id]}" "${PENDING_BATCHES[id]}" "${KIND_NAMES[id]}" "$REPORT_ENDPOINT")
+  done
+  [ -n "$text" ] || return 0
+  emit_stderr "$text; ${TOTAL_LINES} lines in ${TOTAL_BATCHES} batches dropped in total, not retried" || :
 }
 
 # On the way out: send whatever is still buffered, then state anything that
-# was dropped after the last rate-limited report. The exit status stays the
-# script's own (0 on a normal run): a failed send is reported, never returned.
+# was dropped after the last rate-limited report, and see the writes out. The
+# exit status stays the script's own (0 on a normal run): a failed send is
+# reported, never returned.
 on_exit() {
   flush
+  end_write
   report_summary
+  end_write
 }
 
 trap on_exit EXIT
