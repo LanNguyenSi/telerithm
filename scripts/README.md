@@ -38,13 +38,15 @@ Create log sources in Telerithm for Docker containers:
 #    httpOnly cookie (telerithm_token), not in Local Storage; the login API is
 #    the scriptable route.
 #    POST /api/v1/auth/login returns {"token": "...", "user": {...}}:
-#    stty -echo plus read -r asks for the password without echoing it (works in
-#    bash and zsh), jq -j builds the body with
+#    read -rs asks for the password without echoing it (works in bash and zsh),
+#    and the terminal echoes again also when the prompt is left with Ctrl-C. Run
+#    that line by itself: a line pasted after it would be taken as the password.
+#    jq -j builds the body with
 #    no trailing newline (the same bytes the -d form sent) so no password literal
 #    sits in the shell history, and --data-binary @- hands that body to curl on
 #    stdin, so the password never becomes part of curl's argv, which any local
 #    process could read through ps or /proc/<pid>/cmdline.
-printf 'Telerithm password: '; stty -echo; IFS= read -r PW; stty echo; echo
+printf 'Telerithm password: '; IFS= read -rs PW; echo
 export TELERITHM_AUTH_TOKEN="$(jq -jnc --arg email 'you@example.com' --arg pw "$PW" \
   '{email: $email, password: $pw}' \
   | curl -s -X POST http://localhost:4000/api/v1/auth/login \
@@ -83,7 +85,11 @@ Send Docker container logs to Telerithm:
 # Set configuration
 export TELERITHM_API="http://localhost:4000/api/v1"
 export TELERITHM_SOURCE_ID="src_abc123"  # From setup-sources.sh output
-export TELERITHM_API_KEY="lf_xyz789..."  # From setup-sources.sh output
+# The key (from the setup-sources.sh output) is typed, so it stays out of the
+# shell history. Run the read line by itself: a line pasted after it would be
+# taken as the key.
+printf 'Ingest API key: '; IFS= read -rs TELERITHM_API_KEY; echo
+export TELERITHM_API_KEY
 export TELERITHM_CONTAINERS="telerithm-backend-1 telerithm-frontend-1"  # names from: docker ps --format '{{.Names}}'
 
 # One-time collection (last 100 lines)
@@ -211,11 +217,15 @@ install -m 600 -o root -g root /dev/null /etc/telerithm-collector.env
 #    shell and read as a command name). Keep every character the collector
 #    accepts in a key (see the note under "Configuration Options"). The
 #    container list is not in this file on purpose, see below.
-cat > /etc/telerithm-collector.env <<'EOF'
+#    The key is typed at a prompt, so it stays out of the shell history. Run the
+#    read line by itself: a line pasted after it would be taken as the key.
+printf 'Ingest API key: '; IFS= read -rs KEY; echo
+cat > /etc/telerithm-collector.env <<EOF
 TELERITHM_API=http://localhost:4000/api/v1
 TELERITHM_SOURCE_ID=src_abc123
-TELERITHM_API_KEY=lf_xyz789...
+TELERITHM_API_KEY=$KEY
 EOF
+unset KEY
 ```
 
 The collector itself needs no change for this: it reads the key from its own
@@ -583,12 +593,15 @@ For better organization, create one source per container:
 # Collect from each source separately
 export TELERITHM_CONTAINERS="telerithm-backend-1"
 export TELERITHM_SOURCE_ID="src_telerithm_backend_123"
-export TELERITHM_API_KEY="lf_api_key_1"
+# Run each read line by itself, a line pasted after it would be taken as the key.
+printf 'Ingest API key for the backend source: '; IFS= read -rs TELERITHM_API_KEY; echo
+export TELERITHM_API_KEY
 ./scripts/collect-docker-logs.sh &
 
 export TELERITHM_CONTAINERS="telerithm-frontend-1"
 export TELERITHM_SOURCE_ID="src_telerithm_frontend_456"
-export TELERITHM_API_KEY="lf_api_key_2"
+printf 'Ingest API key for the frontend source: '; IFS= read -rs TELERITHM_API_KEY; echo
+export TELERITHM_API_KEY
 ./scripts/collect-docker-logs.sh &
 ```
 
