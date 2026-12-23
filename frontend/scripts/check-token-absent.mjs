@@ -456,12 +456,12 @@ const SHOWN_SKELETON = /<section class="[^"]*lg:grid-cols-\[1\.2fr_0\.8fr\]/;
 async function checkLogsLoading(base) {
   const held = [];
   heldTeamRequests = held;
-  const abort = new AbortController();
+  const abort = new globalThis.AbortController();
   const timer = setTimeout(() => abort.abort(), LOADING_TIMEOUT_MS);
   let text = "";
   try {
     const response = await fetch(`${base}/logs`, { headers: { cookie }, redirect: "manual", signal: abort.signal });
-    const decoder = new TextDecoder();
+    const decoder = new globalThis.TextDecoder();
     for await (const chunk of response.body) {
       text += decoder.decode(chunk, { stream: true });
       if (SHOWN_SKELETON.test(text)) break;
