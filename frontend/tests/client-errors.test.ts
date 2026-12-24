@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { deleteAlertRule, getLogFacets, updateAlertRule } from "@/lib/api/client";
+import { apiErrorStatus, deleteAlertRule, getLogFacets, updateAlertRule } from "@/lib/api/client";
 import { describeActionFailure } from "@/lib/utils/action-failure";
 
 function failWith(status: number, body: unknown) {
@@ -73,6 +73,38 @@ describe("request() error messages", () => {
     await expect(getLogFacets("t1", "tok")).rejects.toThrow(
       "Too many query jobs in flight for this team, try again shortly",
     );
+  });
+});
+
+// Callers that decide by status (the admin page) read it from the error
+// itself, for answers with a server message and without one alike, while
+// the name and message other pages show stay as they are.
+describe("request() exposes the status of a failed answer", () => {
+  it.each([
+    { status: 401, body: { error: "Unauthorized" }, message: "Unauthorized" },
+    { status: 403, body: { error: "Admin access required" }, message: "Admin access required" },
+    { status: 500, body: { error: "Internal error" }, message: "Internal error" },
+    { status: 502, body: { message: "Backend unreachable" }, message: "Backend unreachable" },
+  ])("carries status $status on the plain Error for a message answer", async ({ status, body, message }) => {
+    failWith(status, body);
+    const error = await deleteAlertRule("r1", "tok").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe("Error");
+    expect((error as Error).message).toBe(message);
+    expect(apiErrorStatus(error)).toBe(status);
+  });
+
+  it("carries the status on the status-only error", async () => {
+    failWithoutBody(502);
+    const error = await deleteAlertRule("r1", "tok").catch((e: unknown) => e);
+    expect((error as Error).name).toBe("ApiStatusError");
+    expect(apiErrorStatus(error)).toBe(502);
+  });
+
+  it("has no status for a network failure", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")));
+    const error = await deleteAlertRule("r1", "tok").catch((e: unknown) => e);
+    expect(apiErrorStatus(error)).toBeUndefined();
   });
 });
 
