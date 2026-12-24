@@ -27,13 +27,18 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 vi.mock("@/lib/auth/session", () => ({ getSession: mocks.getSession }));
-vi.mock("@/lib/api/client", () => ({
-  BROWSER_SESSION: { via: "proxy" },
-  getCurrentUser: mocks.getCurrentUser,
-  getAdminUsers: mocks.getAdminUsers,
-  getAdminTeams: mocks.getAdminTeams,
-  getTeams: vi.fn(),
-}));
+vi.mock("@/lib/api/client", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
+  return {
+    BROWSER_SESSION: { via: "proxy" },
+    getCurrentUser: mocks.getCurrentUser,
+    getAdminUsers: mocks.getAdminUsers,
+    getAdminTeams: mocks.getAdminTeams,
+    getTeams: vi.fn(),
+    ApiStatusError: actual.ApiStatusError,
+    apiErrorStatus: actual.apiErrorStatus,
+  };
+});
 vi.mock("@/components/admin/user-table", () => ({ UserTable: () => <p>user table</p> }));
 
 import AdminPage from "@/app/(dashboard)/admin/page";
@@ -49,7 +54,10 @@ beforeEach(() => {
   mocks.getAdminTeams.mockResolvedValue({ teams: [] });
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("the admin page", () => {
   it("redirects a forged ADMIN cookie to / and asks the API for nothing", async () => {
@@ -86,6 +94,129 @@ describe("the admin page", () => {
 
     await expect(AdminPage()).rejects.toThrow("NEXT_REDIRECT:/login");
   });
+});
+
+describe("the admin page when a list request fails", () => {
+  // Run the real API client on a stubbed fetch for the list calls, so the
+  // error the page decides on is the one request() actually throws.
+  async function useRealListClient(
+    respond: (url: string) => { ok: boolean; status: number; body?: unknown; delayMs?: number } | "network",
+  ) {
+    const actual = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const answer = respond(url);
+        if (answer !== "network" && answer.delayMs) {
+          await new Promise((resolve) => setTimeout(resolve, answer.delayMs));
+        }
+        if (answer === "network") throw new TypeError("fetch failed");
+        return {
+          ok: answer.ok,
+          status: answer.status,
+          json: async () => {
+            if (answer.body === undefined) throw new SyntaxError("Unexpected end of JSON input");
+            return answer.body;
+          },
+        };
+      }),
+    );
+    mocks.getAdminUsers.mockImplementation(() => actual.getAdminUsers("tok-admin"));
+    mocks.getAdminTeams.mockImplementation(() => actual.getAdminTeams("tok-admin"));
+  }
+
+  function asAdmin() {
+    mocks.getSession.mockResolvedValue({ token: "tok-admin", user: admin });
+    mocks.getCurrentUser.mockResolvedValue({ user: admin });
+  }
+
+  const okUsers = { ok: true, status: 200, body: { users: [] } };
+  const okTeams = { ok: true, status: 200, body: { teams: [] } };
+  const cases: Array<{
+    name: string;
+    respond: (url: string) => { ok: boolean; status: number; body?: unknown; delayMs?: number } | "network";
+    outcome: "redirect" | "throw";
+    thrown?: string;
+  }> = [
+    {
+      name: "users 401 with a message",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 401, body: { error: "Unauthorized" } } : okTeams),
+      outcome: "redirect",
+    },
+    {
+      name: "users 403 with a message",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 403, body: { error: "Admin access required" } } : okTeams),
+      outcome: "redirect",
+    },
+    {
+      name: "users 429 with a message",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 429, body: { error: "Too many requests" } } : okTeams),
+      outcome: "throw",
+      thrown: "Too many requests",
+    },
+    {
+      name: "users 500 at once with teams 403 later",
+      respond: (url) =>
+        url.includes("/admin/users")
+          ? { ok: false, status: 500, body: { error: "Internal error" } }
+          : { ok: false, status: 403, body: { error: "Admin access required" }, delayMs: 30 },
+      outcome: "redirect",
+    },
+    {
+      name: "teams 500 at once with users 403 later",
+      respond: (url) =>
+        url.includes("/admin/teams")
+          ? { ok: false, status: 500, body: { error: "Internal error" } }
+          : { ok: false, status: 403, body: { error: "Admin access required" }, delayMs: 30 },
+      outcome: "redirect",
+    },
+    {
+      name: "teams 403 with a message",
+      respond: (url) => (url.includes("/admin/teams") ? { ok: false, status: 403, body: { error: "Admin access required" } } : okUsers),
+      outcome: "redirect",
+    },
+    {
+      name: "teams 401 without a body",
+      respond: (url) => (url.includes("/admin/teams") ? { ok: false, status: 401 } : okUsers),
+      outcome: "redirect",
+    },
+    {
+      name: "users 500 with a message",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 500, body: { error: "Internal error" } } : okTeams),
+      outcome: "throw",
+      thrown: "Internal error",
+    },
+    {
+      name: "users 503 without a body",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 503 } : okTeams),
+      outcome: "throw",
+      thrown: "API request failed: 503",
+    },
+    {
+      name: "teams 500 with a message",
+      respond: (url) => (url.includes("/admin/teams") ? { ok: false, status: 500, body: { error: "Internal error" } } : okUsers),
+      outcome: "throw",
+      thrown: "Internal error",
+    },
+    {
+      name: "no connection",
+      respond: () => "network",
+      outcome: "throw",
+      thrown: "fetch failed",
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(`${testCase.outcome === "redirect" ? "redirects to / on" : "rethrows on"} ${testCase.name}`, async () => {
+      asAdmin();
+      await useRealListClient(testCase.respond);
+      if (testCase.outcome === "redirect") {
+        await expect(AdminPage()).rejects.toThrow("NEXT_REDIRECT:/");
+      } else {
+        await expect(AdminPage()).rejects.toThrow(testCase.thrown!);
+      }
+    });
+  }
 });
 
 describe("the shell's user, which decides whether the Admin link shows", () => {

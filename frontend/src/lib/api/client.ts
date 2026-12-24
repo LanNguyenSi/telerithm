@@ -71,10 +71,26 @@ function describeValidationError(error: Record<string, unknown>, fallback: strin
  * thrown as a plain `Error` and stays.
  */
 export class ApiStatusError extends Error {
+  readonly status: number;
+
   constructor(status: number) {
     super(`API request failed: ${status}`);
     this.name = "ApiStatusError";
+    this.status = status;
   }
+}
+
+/**
+ * The HTTP status of an error thrown by `request()`, or undefined for an
+ * error that has none (a network failure, for example). Both kinds of
+ * answer carry it: an `ApiStatusError` and the plain `Error` thrown for an
+ * answer with a server message, which keeps its name and message so
+ * `describeActionFailure` still shows them.
+ */
+export function apiErrorStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null || !("status" in error)) return undefined;
+  const status = (error as { status: unknown }).status;
+  return typeof status === "number" ? status : undefined;
 }
 
 async function request<T>(path: string, init?: RequestInit, baseUrl: string = getApiBaseUrl()): Promise<T> {
@@ -95,7 +111,11 @@ async function request<T>(path: string, init?: RequestInit, baseUrl: string = ge
       else if (body.error && typeof body.error === "object") serverMessage = describeValidationError(body.error as Record<string, unknown>, "") || null;
       else if (typeof body.message === "string") serverMessage = body.message;
     } catch { /* no parseable body */ }
-    if (serverMessage !== null) throw new Error(serverMessage);
+    if (serverMessage !== null) {
+      const error = new Error(serverMessage) as Error & { status: number };
+      error.status = response.status;
+      throw error;
+    }
     throw new ApiStatusError(response.status);
   }
 

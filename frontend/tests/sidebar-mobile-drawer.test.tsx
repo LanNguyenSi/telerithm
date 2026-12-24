@@ -57,12 +57,13 @@ describe("Sidebar mobile drawer", () => {
     expect(el.getAttribute("aria-modal")).toBe("true");
   });
 
-  it("does not prefetch the link to /admin, in the sidebar or in the drawer", () => {
+  it("does not prefetch the links to /admin and /logs, in the sidebar or in the drawer", () => {
     open();
     const prefetch = (href: string) =>
       Array.from(document.querySelectorAll(`a[href="${href}"]`), (a) => a.getAttribute("data-prefetch"));
     expect(prefetch("/admin")).toEqual(["false", "false"]);
-    expect(prefetch("/logs")).toEqual(["undefined", "undefined"]);
+    expect(prefetch("/logs")).toEqual(["false", "false"]);
+    expect(prefetch("/issues")).toEqual(["undefined", "undefined"]);
   });
 
   it("moves focus into the drawer on open", () => {

@@ -248,10 +248,11 @@ export function Sidebar({ user }: SidebarProps) {
             <Link
               key={item.href}
               href={item.href}
-              // A prefetch would run the role check of /admin ahead of the
-              // click, and Next.js keeps its answer: one failed user request
-              // would send an administrator to / for minutes.
-              prefetch={item === adminItem ? false : undefined}
+              // A prefetch would run the request of /admin or /logs ahead of
+              // the click, and Next.js keeps its answer: one failed request
+              // would send an administrator to / or show a kept error page
+              // for minutes, even after the backend answers again.
+              prefetch={item.href === "/admin" || item.href === "/logs" ? false : undefined}
               onClick={closeForNavigation}
               aria-current={active ? "page" : undefined}
               className={`group flex items-center gap-3 rounded-lg px-3 py-2 text-[13px] font-medium transition ${
