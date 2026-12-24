@@ -16,6 +16,7 @@ export default tseslint.config(
     files: ["scripts/**/*.mjs"],
     languageOptions: {
       globals: {
+        Buffer: "readonly",
         clearTimeout: "readonly",
         console: "readonly",
         fetch: "readonly",
@@ -26,6 +27,16 @@ export default tseslint.config(
     },
   },
   {
-    ignores: [".next/", "node_modules/"],
+    // postcss.config.js is CommonJS (no "type": "module" in package.json).
+    files: ["postcss.config.js"],
+    languageOptions: {
+      sourceType: "commonjs",
+      globals: {
+        module: "writable",
+      },
+    },
+  },
+  {
+    ignores: [".next/", "coverage/", "next-env.d.ts", "node_modules/"],
   },
 );
