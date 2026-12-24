@@ -16,10 +16,7 @@ export default async function AdminPage() {
   // person away, even when the other request fails first with a 5xx answer
   // or no connection. Every other failure is rethrown so the app error
   // page shows its retry button.
-  const [userResult, teamResult] = await Promise.allSettled([
-    getAdminUsers(token),
-    getAdminTeams(token),
-  ]);
+  const [userResult, teamResult] = await Promise.allSettled([getAdminUsers(token), getAdminTeams(token)]);
   if (userResult.status === "fulfilled" && teamResult.status === "fulfilled") {
     const users = userResult.value.users;
     const teams = teamResult.value.teams;
@@ -44,7 +41,11 @@ export default async function AdminPage() {
   const failures = [userResult, teamResult].filter(
     (result): result is PromiseRejectedResult => result.status === "rejected",
   );
-  if (failures.some((failure) => apiErrorStatus(failure.reason) === 401 || apiErrorStatus(failure.reason) === 403)) {
+  if (
+    failures.some(
+      (failure) => apiErrorStatus(failure.reason) === 401 || apiErrorStatus(failure.reason) === 403,
+    )
+  ) {
     redirect("/");
   }
   throw failures[0].reason;
