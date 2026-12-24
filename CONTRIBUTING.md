@@ -39,7 +39,7 @@ See [docs/configuration.md](docs/configuration.md) for all variables.
 Run the checks CI runs (`.github/workflows/ci.yml`) in each package you changed:
 
 - backend: `cd backend && npx tsc --noEmit && npm run lint && npm run format:check && npm run test:coverage`
-- frontend: `cd frontend && npx tsc --noEmit && npm test && npm run build`, then `cd frontend && node scripts/check-token-absent.mjs` after the build (the "Session token absent from rendered pages" step: it starts the build against a stub backend, loads every authenticated page with a known session cookie and fails when the session token appears in any page's HTML or RSC payload)
+- frontend: `cd frontend && npm run lint && npx tsc --noEmit && npm test && npm run build`, then `cd frontend && node scripts/check-token-absent.mjs` after the build (the "Session token absent from rendered pages" step: it starts the build against a stub backend, loads every authenticated page with a known session cookie and fails when the session token appears in any page's HTML or RSC payload)
 - packages/sdk-js: `cd packages/sdk-js && npx tsc --noEmit && npm test`
 - CLI: `bats packages/cli/logforge-pipe.bats`
 

@@ -151,7 +151,7 @@ The frontend renders this as editable filter chips plus a timeline view, so you 
 cd backend && npm test              # vitest unit and integration tests
 cd backend && npx tsc --noEmit      # type check
 cd backend && npm run lint && npm run format:check
-cd frontend && npx tsc --noEmit && npm test
+cd frontend && npm run lint && npx tsc --noEmit && npm test
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow. Release notes live in [CHANGELOG.md](CHANGELOG.md) (app) and [packages/sdk-js/CHANGELOG.md](packages/sdk-js/CHANGELOG.md) (SDK, versioned independently).
