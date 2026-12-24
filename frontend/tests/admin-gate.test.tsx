@@ -100,13 +100,16 @@ describe("the admin page when a list request fails", () => {
   // Run the real API client on a stubbed fetch for the list calls, so the
   // error the page decides on is the one request() actually throws.
   async function useRealListClient(
-    respond: (url: string) => { ok: boolean; status: number; body?: unknown } | "network",
+    respond: (url: string) => { ok: boolean; status: number; body?: unknown; delayMs?: number } | "network",
   ) {
     const actual = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
         const answer = respond(url);
+        if (answer !== "network" && answer.delayMs) {
+          await new Promise((resolve) => setTimeout(resolve, answer.delayMs));
+        }
         if (answer === "network") throw new TypeError("fetch failed");
         return {
           ok: answer.ok,
@@ -131,7 +134,7 @@ describe("the admin page when a list request fails", () => {
   const okTeams = { ok: true, status: 200, body: { teams: [] } };
   const cases: Array<{
     name: string;
-    respond: (url: string) => { ok: boolean; status: number; body?: unknown } | "network";
+    respond: (url: string) => { ok: boolean; status: number; body?: unknown; delayMs?: number } | "network";
     outcome: "redirect" | "throw";
     thrown?: string;
   }> = [
@@ -143,6 +146,28 @@ describe("the admin page when a list request fails", () => {
     {
       name: "users 403 with a message",
       respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 403, body: { error: "Admin access required" } } : okTeams),
+      outcome: "redirect",
+    },
+    {
+      name: "users 429 with a message",
+      respond: (url) => (url.includes("/admin/users") ? { ok: false, status: 429, body: { error: "Too many requests" } } : okTeams),
+      outcome: "throw",
+      thrown: "Too many requests",
+    },
+    {
+      name: "users 500 at once with teams 403 later",
+      respond: (url) =>
+        url.includes("/admin/users")
+          ? { ok: false, status: 500, body: { error: "Internal error" } }
+          : { ok: false, status: 403, body: { error: "Admin access required" }, delayMs: 30 },
+      outcome: "redirect",
+    },
+    {
+      name: "teams 500 at once with users 403 later",
+      respond: (url) =>
+        url.includes("/admin/teams")
+          ? { ok: false, status: 500, body: { error: "Internal error" } }
+          : { ok: false, status: 403, body: { error: "Admin access required" }, delayMs: 30 },
       outcome: "redirect",
     },
     {
