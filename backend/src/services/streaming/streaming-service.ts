@@ -104,12 +104,12 @@ export class StreamingService {
     activeConnections.inc();
 
     let closed = false;
-    // Slices accepted for this connection and not handed to `res` yet: added to
+    // Chunks accepted for this connection and not handed to `res` yet: added to
     // `incoming`, taken from the end of `outgoing`, its reversed predecessor.
     // `shift()` on one array would copy the whole backlog on every call.
-    let incoming: Buffer[] = [];
-    let outgoing: Buffer[] = [];
-    // Bytes accepted and not taken yet: the queued slices and the ones `res`
+    let incoming: Array<string | Buffer> = [];
+    let outgoing: Array<string | Buffer> = [];
+    // Bytes accepted and not taken yet: the queued chunks and the ones `res`
     // holds (`handedOver`), until the callback of their write.
     let unsent = 0;
     let handedOver = 0;
@@ -117,7 +117,7 @@ export class StreamingService {
     // Above the limit at the last heartbeat and nothing taken since.
     let stalled = false;
 
-    const nextSlice = (): Buffer | undefined => {
+    const nextChunk = (): string | Buffer | undefined => {
       if (outgoing.length === 0) {
         outgoing = incoming.reverse();
         incoming = [];
@@ -127,17 +127,18 @@ export class StreamingService {
 
     const flush = () => {
       while (handedOver < WRITE_AHEAD_BYTES) {
-        const slice = nextSlice();
-        if (slice === undefined) {
+        const chunk = nextChunk();
+        if (chunk === undefined) {
           return;
         }
-        handedOver += slice.length;
-        res.write(slice, (error) => {
+        const bytes = Buffer.byteLength(chunk);
+        handedOver += bytes;
+        res.write(chunk, (error) => {
           if (error || closed) {
             return;
           }
-          handedOver -= slice.length;
-          unsent -= slice.length;
+          handedOver -= bytes;
+          unsent -= bytes;
           stalled = false;
           flush();
           reportDropped();
@@ -151,11 +152,18 @@ export class StreamingService {
         return false;
       }
       for (const line of [`event: ${event}\n`, `data: ${data}\n\n`]) {
-        const bytes = Buffer.from(line);
-        unsent += bytes.length;
-        for (let at = 0; at < bytes.length; at += WRITE_AHEAD_BYTES) {
+        const bytes = Buffer.byteLength(line);
+        unsent += bytes;
+        // Only a line too large for one write becomes byte slices: a Buffer per
+        // small line would keep several times its size in memory.
+        if (bytes <= WRITE_AHEAD_BYTES) {
+          incoming.push(line);
+          continue;
+        }
+        const whole = Buffer.from(line);
+        for (let at = 0; at < whole.length; at += WRITE_AHEAD_BYTES) {
           // A copy, so the sent part of a large event can be freed.
-          incoming.push(Buffer.from(bytes.subarray(at, at + WRITE_AHEAD_BYTES)));
+          incoming.push(Buffer.from(whole.subarray(at, at + WRITE_AHEAD_BYTES)));
         }
       }
       flush();

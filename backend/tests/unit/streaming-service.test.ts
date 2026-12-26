@@ -365,8 +365,9 @@ describe("StreamingService unsent data per connection", () => {
 
   it.each([
     { characters: "one-byte", message: MESSAGE },
-    // Three bytes and one string length unit each: about 64 KiB an event too.
-    { characters: "multibyte", message: "€".repeat(22 * 1024) },
+    // Three bytes and one string length unit each. Under 64 KiB an event, so it
+    // is written as a string, while the one-byte event above is sliced.
+    { characters: "multibyte", message: "€".repeat(20 * 1024) },
   ])(
     "holds up to the limit in bytes, reports the drops once and delivers again ($characters)",
     ({ message }) => {
