@@ -81,14 +81,11 @@ function rfc3164Timestamp(stamp: string, receivedAt: Date): ResolvedTimestamp {
     return { timestamp: receivedAt.toISOString(), originalText: stamp };
   }
   if (thisYearMs - recvMs > MAX_FUTURE_SKEW_MS) {
-    const previousYear = new Date(`${year - 1} ${stamp} UTC`);
-    if (!Number.isNaN(previousYear.getTime())) return { timestamp: previousYear.toISOString() };
-  } else {
-    const nextYear = new Date(`${year + 1} ${stamp} UTC`);
-    const nextYearMs = nextYear.getTime();
-    if (!Number.isNaN(nextYearMs) && nextYearMs - recvMs >= 0 && nextYearMs - recvMs <= MAX_FUTURE_SKEW_MS) {
-      return { timestamp: nextYear.toISOString() };
-    }
+    return { timestamp: new Date(`${year - 1} ${stamp} UTC`).toISOString() };
+  }
+  const nextYear = new Date(`${year + 1} ${stamp} UTC`);
+  if (nextYear.getTime() - recvMs <= MAX_FUTURE_SKEW_MS) {
+    return { timestamp: nextYear.toISOString() };
   }
   return { timestamp: thisYear.toISOString() };
 }
@@ -122,13 +119,7 @@ export class LogParser {
     return "plain";
   }
 
-  parseRaw(
-    raw: string,
-    format: LogFormat,
-    teamId: string,
-    sourceId: string,
-    receivedAt: Date = new Date(),
-  ): LogEntry[] {
+  parseRaw(raw: string, format: LogFormat, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
     if (format === "json") {
       return this.parseJson(raw, teamId, sourceId, receivedAt);
     }
