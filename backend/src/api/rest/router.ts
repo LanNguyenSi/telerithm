@@ -12,7 +12,7 @@ import { IssueService } from "../../services/issue/issue-service.js";
 import { SubscriptionService } from "../../services/subscription/subscription-service.js";
 import { assertSafeUrl } from "../../services/notification/url-guard.js";
 import { ChannelConfigError, ChannelHttpError } from "../../services/notification/channels/errors.js";
-import { TeamService } from "../../services/team/team-service.js";
+import { TeamService, canManageInvites } from "../../services/team/team-service.js";
 import {
   findActiveSession,
   findActiveSessionById,
@@ -2174,10 +2174,9 @@ writeRoute(
 // invite grants membership up to role ADMIN, and the list payload names the
 // invitee's email and role, so mere membership must not be enough
 // (cross-tenant IDOR / privilege escalation otherwise). The join token is in
-// no list: only the create response carries it.
-function canManageInvites(role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER"): boolean {
-  return role === "OWNER" || role === "ADMIN";
-}
+// no list: only the create response carries it. The rule itself lives in
+// canManageInvites (team-service.ts), which the accept path also applies to
+// the invite's creator, so route gate and service check cannot drift apart.
 
 // Shared log-view state is team-wide: a shared view is visible to every
 // member, and isDefault: true makes LogViewService clear the default flag of
@@ -2392,9 +2391,13 @@ apiRouter.put(
       // A user who is not ACTIVE (disabled, or sent back to pending) loses every
       // session at once. The token check already refuses such a user; deleting
       // the rows keeps the table clean and means a later re-enable starts from a
-      // fresh login rather than reviving an old token.
+      // fresh login rather than reviving an old token. Their unused invites go
+      // too, in every team: issuing one takes an ACTIVE user who may manage
+      // invites, and deleting the rows (used invites excluded) keeps a later
+      // re-enable from reviving them.
       if (user.status !== "ACTIVE") {
         await prisma.session.deleteMany({ where: { userId: user.id } });
+        await prisma.teamInvite.deleteMany({ where: { createdBy: user.id, usedAt: null } });
       }
       res.json({
         user: {

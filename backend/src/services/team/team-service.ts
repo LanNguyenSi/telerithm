@@ -77,6 +77,19 @@ function generateSourceApiKey(): string {
   return `lf_${generateId().replace(/-/g, "").slice(0, 24)}`;
 }
 
+// The one home of the rule "may manage invites" for a team role: the invite
+// routes gate on it, and acceptInvite applies it to the invite's creator, so
+// an invite lives only while its creator still holds the right to issue one.
+// A creator who loses it (removed, demoted below ADMIN, or no longer ACTIVE)
+// can no longer land an invite through the token they handed out.
+export function canManageInvites(role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER"): boolean {
+  return role === "OWNER" || role === "ADMIN";
+}
+
+// The single answer for every way an invite can die with its creator: it names
+// no creator, no role and no status, so it reveals nothing about them.
+const INVITE_NO_LONGER_VALID = "Invite is no longer valid";
+
 export class TeamService {
   async register(email: string, password: string, name: string): Promise<RegistrationResult> {
     const normalizedEmail = email.trim().toLowerCase();
@@ -294,6 +307,20 @@ export class TeamService {
     });
 
     if (membership) {
+      // Setting an existing member to a role that cannot manage invites takes
+      // their unused invites of this team with it, in the same transaction as
+      // the role change. The rows are deleted, not just refused, so a later
+      // promotion cannot make them work again.
+      if (!canManageInvites(role)) {
+        const [updated] = await prisma.$transaction([
+          prisma.teamMember.update({
+            where: { teamId_userId: { teamId, userId } },
+            data: { role },
+          }),
+          prisma.teamInvite.deleteMany({ where: { teamId, createdBy: userId, usedAt: null } }),
+        ]);
+        return updated;
+      }
       return prisma.teamMember.update({
         where: { teamId_userId: { teamId, userId } },
         data: { role },
@@ -306,11 +333,15 @@ export class TeamService {
   }
 
   async removeUserFromTeam(userId: string, teamId: string): Promise<void> {
-    // One transaction: the subscriptions go with the membership, so a removed
-    // member's webhooks stop receiving the team's incidents. When the user is
-    // not a member the delete throws and the subscription delete rolls back.
+    // One transaction: the subscriptions and the user's own unused invites of
+    // the team go with the membership, so a removed member's webhooks stop
+    // receiving the team's incidents and their invites stop working at once.
+    // The invite delete is scoped to this team and this creator, and skips
+    // used invites; when the user is not a member the delete throws and every
+    // delete in the transaction rolls back.
     await prisma.$transaction([
       prisma.alertSubscription.deleteMany({ where: { teamId, userId } }),
+      prisma.teamInvite.deleteMany({ where: { teamId, createdBy: userId, usedAt: null } }),
       prisma.teamMember.delete({
         where: { teamId_userId: { teamId, userId } },
       }),
@@ -369,6 +400,23 @@ export class TeamService {
     // match zero rows.
     const now = new Date();
     await prisma.$transaction(async (tx) => {
+      // The creator must still hold the right they used to issue this invite,
+      // checked inside the transaction: they must still be a member of this
+      // team with a role that canManageInvites accepts, and still ACTIVE (a
+      // user row that no longer exists is not ACTIVE). Reading them here is
+      // what makes the outcome stick: a removal, demotion or deactivation
+      // that commits first wins, and a later promotion or re-enable cannot
+      // bring the token back, because the losing path never marks it used.
+      const creatorMembership = await tx.teamMember.findUnique({
+        where: { teamId_userId: { teamId: invite.teamId, userId: invite.createdBy } },
+      });
+      if (!creatorMembership || !canManageInvites(creatorMembership.role)) {
+        throw new InviteRejectedError(INVITE_NO_LONGER_VALID);
+      }
+      const creator = await tx.user.findUnique({ where: { id: invite.createdBy } });
+      if (!creator || creator.status !== "ACTIVE") {
+        throw new InviteRejectedError(INVITE_NO_LONGER_VALID);
+      }
       const consumed = await tx.teamInvite.updateMany({
         where: { id: invite.id, usedAt: null, expiresAt: { gt: now } },
         data: { usedAt: now },

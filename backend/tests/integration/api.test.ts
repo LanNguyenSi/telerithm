@@ -4482,6 +4482,26 @@ describe("API Routes", () => {
         fn(mockedPrisma),
       );
       mockedPrisma.teamInvite.updateMany.mockResolvedValue({ count: 1 });
+      // The creator check inside the transaction reads this invite's creator
+      // ("admin-1") as an ACTIVE OWNER of t1. Both reads answer by the user id
+      // they were asked for, so the accepting user's own lookups (a queued
+      // null or member row) keep their own answers.
+      mockedPrisma.teamMember.findUnique.mockImplementation(
+        async (args: { where: { teamId_userId?: { userId: string } } }) =>
+          args.where.teamId_userId?.userId === "admin-1"
+            ? {
+                id: "member-creator",
+                teamId: "t1",
+                userId: "admin-1",
+                role: "OWNER",
+                joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+              }
+            : null,
+      );
+      mockedPrisma.user.findUnique.mockImplementation(
+        async (args: { where: { id: string } }) =>
+          args.where.id === "admin-1" ? makeUser({ id: "admin-1", role: "ADMIN", status: "ACTIVE" }) : null,
+      );
     }
 
     function postAccept() {

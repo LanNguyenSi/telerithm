@@ -14,10 +14,13 @@ const {
   mockTeamInviteDeleteMany,
   mockTeamMemberFindUnique,
   mockTeamMemberCreate,
+  mockTeamMemberUpdate,
   mockTeamMemberDelete,
   mockTeamMemberFindFirst,
   mockTeamMemberUpsert,
   mockTeamMemberFindMany,
+  mockTxTeamMemberFindUnique,
+  mockTxUserFindUnique,
   mockUserFindUnique,
   mockUserUpdate,
   mockTeamFindUnique,
@@ -42,10 +45,13 @@ const {
   mockTeamInviteDeleteMany: vi.fn(),
   mockTeamMemberFindUnique: vi.fn(),
   mockTeamMemberCreate: vi.fn(),
+  mockTeamMemberUpdate: vi.fn(),
   mockTeamMemberDelete: vi.fn(),
   mockTeamMemberFindFirst: vi.fn(),
   mockTeamMemberUpsert: vi.fn(),
   mockTeamMemberFindMany: vi.fn(),
+  mockTxTeamMemberFindUnique: vi.fn(),
+  mockTxUserFindUnique: vi.fn(),
   mockUserFindUnique: vi.fn(),
   mockUserUpdate: vi.fn(),
   mockTeamFindUnique: vi.fn(),
@@ -90,6 +96,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
     teamMember: {
       findUnique: mockTeamMemberFindUnique,
       create: mockTeamMemberCreate,
+      update: mockTeamMemberUpdate,
       delete: mockTeamMemberDelete,
       findFirst: mockTeamMemberFindFirst,
       upsert: mockTeamMemberUpsert,
@@ -163,6 +170,14 @@ function makeUser(overrides: Record<string, unknown> = {}) {
     createdAt: new Date("2024-01-15T10:00:00.000Z"),
     ...overrides,
   };
+}
+
+// A teamMember.findUnique that answers by the user id of the composite key it
+// was asked for, so one mock serves a lookup of the accepting user and a lookup
+// of the invite's creator without either one inheriting the other's answer.
+function membershipsByUserId(rows: Array<{ userId: string; role: string }>) {
+  return async ({ where }: { where: { teamId_userId: { userId: string } } }) =>
+    rows.find((row) => row.userId === where.teamId_userId.userId) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,12 +257,22 @@ describe("TeamService.acceptInvite", () => {
     vi.clearAllMocks();
     configMock.multiTenant = true;
     service = new TeamService();
+    // The invite's creator holds the right by default: an ACTIVE OWNER of the
+    // invite's team, read through the transaction client and answered by user
+    // id. A test that needs a creator who lost the right says so on these two
+    // mocks, and the accepting user's own lookups keep their own answers.
+    mockTxTeamMemberFindUnique.mockImplementation(membershipsByUserId([{ userId: ACTOR_ID, role: "OWNER" }]));
+    mockTxUserFindUnique.mockImplementation(
+      async ({ where }: { where: { id: string } }) =>
+        where.id === ACTOR_ID ? { id: ACTOR_ID, status: "ACTIVE" } : null,
+    );
     mockTransaction.mockImplementation(
       async (arg: Array<Promise<unknown>> | ((tx: unknown) => Promise<unknown>)) =>
         typeof arg === "function"
           ? arg({
               teamInvite: { updateMany: mockTeamInviteUpdateMany },
-              teamMember: { create: mockTeamMemberCreate },
+              teamMember: { create: mockTeamMemberCreate, findUnique: mockTxTeamMemberFindUnique },
+              user: { findUnique: mockTxUserFindUnique },
             })
           : Promise.all(arg),
     );
@@ -448,7 +473,8 @@ describe("TeamService.acceptInvite", () => {
       try {
         await fn({
           teamInvite: { updateMany: mockTeamInviteUpdateMany },
-          teamMember: { create: mockTeamMemberCreate },
+          teamMember: { create: mockTeamMemberCreate, findUnique: mockTxTeamMemberFindUnique },
+          user: { findUnique: mockTxUserFindUnique },
         });
       } catch (error) {
         stagedUsedAt = null;
@@ -526,6 +552,95 @@ describe("TeamService.acceptInvite", () => {
     });
     expect(mockTeamMemberCreate).toHaveBeenCalledWith({
       data: { teamId: TEAM_A, userId: USER_ID, role: "MEMBER" },
+    });
+  });
+
+  it("accepts an invite whose creator is an ACTIVE ADMIN of the team", async () => {
+    const invite = makeInvite({ teamId: TEAM_A });
+    mockTeamInviteFindUnique.mockResolvedValue(invite);
+    mockTeamMemberFindUnique.mockResolvedValue(null);
+    mockTxTeamMemberFindUnique.mockImplementation(
+      membershipsByUserId([{ userId: ACTOR_ID, role: "ADMIN" }]),
+    );
+    mockTeamInviteUpdateMany.mockResolvedValue({ count: 1 });
+    mockTeamMemberCreate.mockResolvedValue({ id: "tm-1" });
+    mockTeamFindUniqueOrThrow.mockResolvedValue({
+      id: TEAM_A,
+      name: "Team A",
+      slug: "team-a",
+      createdAt: new Date("2024-01-15T10:00:00.000Z"),
+    });
+
+    await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).resolves.toMatchObject({ id: TEAM_A });
+    expect(mockTeamMemberCreate).toHaveBeenCalledWith({
+      data: { teamId: TEAM_A, userId: USER_ID, role: "MEMBER" },
+    });
+  });
+
+  // One row per way the creator can lose the right to invite; everything else
+  // about the invite and the accepting user stays valid. The pre-transaction
+  // membership read keeps a creator who still holds the right, so a refusal can
+  // only come from the read the check does inside the transaction.
+  describe.each([
+    {
+      name: "is no longer a member of the team",
+      memberships: [] as Array<{ userId: string; role: string }>,
+      creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
+    },
+    {
+      name: "is a MEMBER of the team",
+      memberships: [{ userId: ACTOR_ID, role: "MEMBER" }],
+      creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
+    },
+    {
+      name: "is a VIEWER of the team",
+      memberships: [{ userId: ACTOR_ID, role: "VIEWER" }],
+      creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
+    },
+    {
+      name: "has no user row any more",
+      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      creatorUser: null,
+    },
+    {
+      name: "is DISABLED",
+      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      creatorUser: { id: ACTOR_ID, status: "DISABLED" },
+    },
+    {
+      name: "is back to PENDING",
+      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      creatorUser: { id: ACTOR_ID, status: "PENDING" },
+    },
+  ])("rejects when the invite's creator $name", ({ memberships, creatorUser }) => {
+    it("answers the same rejection as any other refused invite, without consuming it or joining anyone", async () => {
+      const invite = makeInvite({ teamId: TEAM_A });
+      mockTeamInviteFindUnique.mockResolvedValue(invite);
+      mockTeamMemberFindUnique.mockImplementation(
+        membershipsByUserId([{ userId: ACTOR_ID, role: "OWNER" }]),
+      );
+      mockTxTeamMemberFindUnique.mockImplementation(membershipsByUserId(memberships));
+      mockTxUserFindUnique.mockResolvedValue(creatorUser);
+      // A consume would mark the shared row used and let the membership in:
+      // a refused invite must leave both untouched.
+      const row = { usedAt: null as Date | null };
+      mockTeamInviteUpdateMany.mockImplementation(async (args: { data: { usedAt: Date } }) => {
+        row.usedAt = args.data.usedAt;
+        return { count: 1 };
+      });
+      mockTeamMemberCreate.mockResolvedValue({ id: "tm-1" });
+      mockTeamFindUniqueOrThrow.mockResolvedValue({
+        id: TEAM_A,
+        name: "Team A",
+        slug: "team-a",
+        createdAt: new Date("2024-01-15T10:00:00.000Z"),
+      });
+
+      await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toThrow("Invite is no longer valid");
+      await expect(service.acceptInvite(INVITE_TOKEN, USER_ID)).rejects.toBeInstanceOf(InviteRejectedError);
+      expect(mockTeamInviteUpdateMany).not.toHaveBeenCalled();
+      expect(row.usedAt).toBeNull();
+      expect(mockTeamMemberCreate).not.toHaveBeenCalled();
     });
   });
 });
@@ -627,6 +742,76 @@ describe("TeamService.revokeInvite", () => {
 });
 
 // ---------------------------------------------------------------------------
+// addUserToTeam: a role change below the invite-management role takes the
+// user's unused invites of that team with it
+// ---------------------------------------------------------------------------
+
+describe("TeamService.addUserToTeam", () => {
+  let service: TeamService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockTransaction.mockImplementation(async (ops: Array<Promise<unknown>>) => Promise.all(ops));
+    service = new TeamService();
+  });
+
+  describe.each(["MEMBER", "VIEWER"])("when an existing membership is set to %s", (role) => {
+    it("changes the role and deletes that user's unused invites of that team in one transaction", async () => {
+      const updated = Promise.resolve({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role });
+      const deleted = Promise.resolve({ count: 3 });
+      mockTeamMemberFindUnique.mockResolvedValue({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role: "OWNER" });
+      mockTeamMemberUpdate.mockReturnValue(updated);
+      mockTeamInviteDeleteMany.mockReturnValue(deleted);
+
+      const result = await service.addUserToTeam(USER_ID, TEAM_A, role as "MEMBER" | "VIEWER");
+
+      expect(mockTeamMemberUpdate).toHaveBeenCalledExactlyOnceWith({
+        where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
+        data: { role },
+      });
+      // Scoped by team AND creator, and only while unused: another creator's
+      // invite, another team's invite and an already-used one all stay.
+      expect(mockTeamInviteDeleteMany).toHaveBeenCalledExactlyOnceWith({
+        where: { teamId: TEAM_A, createdBy: USER_ID, usedAt: null },
+      });
+      expect(mockTransaction).toHaveBeenCalledExactlyOnceWith([updated, deleted]);
+      expect(result).toEqual({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role });
+    });
+  });
+
+  describe.each(["ADMIN", "OWNER"])("when an existing membership is set to %s", (role) => {
+    it("changes the role alone: no invite is touched and no transaction is opened", async () => {
+      mockTeamMemberFindUnique.mockResolvedValue({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role: "MEMBER" });
+      mockTeamMemberUpdate.mockResolvedValue({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role });
+
+      const result = await service.addUserToTeam(USER_ID, TEAM_A, role as "ADMIN" | "OWNER");
+
+      expect(mockTeamMemberUpdate).toHaveBeenCalledExactlyOnceWith({
+        where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
+        data: { role },
+      });
+      expect(mockTeamInviteDeleteMany).not.toHaveBeenCalled();
+      expect(mockTransaction).not.toHaveBeenCalled();
+      expect(result).toEqual({ id: "tm-1", teamId: TEAM_A, userId: USER_ID, role });
+    });
+  });
+
+  it("creates the membership alone when the user was not a member yet, whatever the role", async () => {
+    mockTeamMemberFindUnique.mockResolvedValue(null);
+    mockTeamMemberCreate.mockResolvedValue({ id: "tm-new", teamId: TEAM_A, userId: USER_ID, role: "MEMBER" });
+
+    await service.addUserToTeam(USER_ID, TEAM_A, "MEMBER");
+
+    expect(mockTeamMemberCreate).toHaveBeenCalledExactlyOnceWith({
+      data: { userId: USER_ID, teamId: TEAM_A, role: "MEMBER" },
+    });
+    expect(mockTeamMemberUpdate).not.toHaveBeenCalled();
+    expect(mockTeamInviteDeleteMany).not.toHaveBeenCalled();
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // removeUserFromTeam
 // ---------------------------------------------------------------------------
 
@@ -651,8 +836,10 @@ describe("TeamService.removeUserFromTeam", () => {
 
   it("deletes the user's subscriptions of that team only, in the same transaction as the membership", async () => {
     const deleteSubs = Promise.resolve({ count: 2 });
+    const deleteInvites = Promise.resolve({ count: 1 });
     const deleteMember = Promise.resolve({ id: "tm-1" });
     mockAlertSubscriptionDeleteMany.mockReturnValue(deleteSubs);
+    mockTeamInviteDeleteMany.mockReturnValue(deleteInvites);
     mockTeamMemberDelete.mockReturnValue(deleteMember);
 
     await service.removeUserFromTeam(USER_ID, TEAM_A);
@@ -660,7 +847,25 @@ describe("TeamService.removeUserFromTeam", () => {
     expect(mockAlertSubscriptionDeleteMany).toHaveBeenCalledExactlyOnceWith({
       where: { teamId: TEAM_A, userId: USER_ID },
     });
-    expect(mockTransaction).toHaveBeenCalledExactlyOnceWith([deleteSubs, deleteMember]);
+    expect(mockTeamMemberDelete).toHaveBeenCalledExactlyOnceWith({
+      where: { teamId_userId: { teamId: TEAM_A, userId: USER_ID } },
+    });
+    expect(mockTransaction).toHaveBeenCalledExactlyOnceWith([deleteSubs, deleteInvites, deleteMember]);
+  });
+
+  it("deletes only the user's unused invites of that team, in the same transaction as the membership", async () => {
+    // Scoped by team AND creator, and only while unused: another creator's
+    // invite, another team's invite and an already-used one all stay.
+    mockTeamInviteDeleteMany.mockResolvedValue({ count: 1 });
+    mockTeamMemberDelete.mockResolvedValue({ id: "tm-1" });
+
+    await service.removeUserFromTeam(USER_ID, TEAM_A);
+
+    expect(mockTeamInviteDeleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { teamId: TEAM_A, createdBy: USER_ID, usedAt: null },
+    });
+    const ops = mockTransaction.mock.calls[0][0] as unknown[];
+    expect(ops).toHaveLength(3);
   });
 
   it("fails safely (no silent cross-team fallback) when the user is not a member of the given team", async () => {
@@ -672,6 +877,9 @@ describe("TeamService.removeUserFromTeam", () => {
     });
     expect(mockAlertSubscriptionDeleteMany).toHaveBeenCalledExactlyOnceWith({
       where: { teamId: TEAM_B, userId: USER_ID },
+    });
+    expect(mockTeamInviteDeleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { teamId: TEAM_B, createdBy: USER_ID, usedAt: null },
     });
   });
 });
