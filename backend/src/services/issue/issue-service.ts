@@ -21,88 +21,183 @@ export function cutShortText(text: string, maxChars: number = SHORT_TEXT_MAX_CHA
   return last >= 0xd800 && last <= 0xdbff ? text.slice(0, maxChars - 1) : text.slice(0, maxChars);
 }
 
-// Issues with a lastSeen older than this are deleted by the expiry timer
-// (server.ts), except issues that are assigned or IGNORED.
+// Issues with a lastSeen older than this are deleted by the expiry worker
+// (issue-expiry-worker.ts), except issues that are assigned or IGNORED.
 export const ISSUE_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
-// Outcome of IssueService.trackError: "recorded" when the event was counted
-// on an issue (created or updated), "capped" when the team already owns
-// config.issuesMaxPerTeam issues and the event's new fingerprint created
-// nothing, and "failed" when the write itself failed (already logged).
-export type IssueTrackOutcome = "recorded" | "capped" | "failed";
+// One error or fatal entry of a batch as trackErrors needs it.
+export interface IssueErrorInput {
+  level: string;
+  service: string;
+  message: string;
+}
+
+// Outcome of IssueService.trackErrors: notRecorded is the number of error
+// events the team's issue limit refused (each of them a new fingerprint,
+// already logged by the caller as one warning per batch). It never counts a
+// known fingerprint and never counts a failed write, both of which are the
+// service's own problem, not the limit's.
+export interface IssueTrackErrorsResult {
+  notRecorded: number;
+}
 
 export class IssueService {
-  async trackError(
-    teamId: string,
-    level: string,
-    service: string,
-    message: string,
-  ): Promise<IssueTrackOutcome> {
-    const fingerprint = computeFingerprint(level, service, message);
-    const title = cutShortText(normalizeMessage(message));
+  // Records the error and fatal entries of one batch as issues, in a bounded
+  // amount of database work per batch rather than per entry. It computes the
+  // fingerprint of every entry and groups the entries by it, so N copies of
+  // one message cost one row and one write, not N. It reads the fingerprints
+  // this batch already knows in one findMany, then:
+  //   - a known fingerprint is counted with at most one conditional update
+  //     (a second, status-free one only if the first matched nothing), whatever
+  //     the team's issue count, so the limit can never refuse a known issue;
+  //   - before each create the team's issues are counted, and a row is created
+  //     only while the team is under config.issuesMaxPerTeam. Once a count
+  //     reaches the limit
+  //     the rest of the batch's new fingerprints are refused without a
+  //     statement, so a full team runs one read and one bounded count for a
+  //     batch of refused errors and nothing else.
+  // The count and the create are two steps, so batches at the same time can
+  // exceed the limit only by the batches in flight. The method never rejects:
+  // a failed read or write is logged and that fingerprint is skipped, so one
+  // bad row cannot cost the rest of the batch.
+  async trackErrors(teamId: string, errors: IssueErrorInput[]): Promise<IssueTrackErrorsResult> {
     const now = new Date();
 
-    try {
-      // Update first, so the cap below can only ever refuse a new
-      // fingerprint: a known one is always counted and updated, whatever
-      // the team's issue count.
-      if (await this.countOccurrence(teamId, fingerprint, now)) return "recorded";
+    // Group the batch by fingerprint: the occurrence count and the level,
+    // service and title of the first entry that carried it.
+    const groups = new Map<string, { occurrences: number; level: string; service: string; title: string }>();
+    for (const entry of errors) {
+      const fingerprint = computeFingerprint(entry.level, entry.service, entry.message);
+      const seen = groups.get(fingerprint);
+      if (seen) {
+        seen.occurrences += 1;
+      } else {
+        groups.set(fingerprint, {
+          occurrences: 1,
+          level: entry.level,
+          service: entry.service,
+          title: cutShortText(normalizeMessage(entry.message)),
+        });
+      }
+    }
 
-      const owned = await prisma.issue.count({ where: { teamId } });
-      if (owned >= config.issuesMaxPerTeam) return "capped";
+    // One read says which of these fingerprints the team already owns. If it
+    // fails there is nothing safe to write (every entry would look new), so
+    // the batch is skipped with one log line and no events are refused.
+    let known: Set<string>;
+    try {
+      const rows = await prisma.issue.findMany({
+        where: { teamId, fingerprint: { in: [...groups.keys()] } },
+        select: { fingerprint: true },
+      });
+      known = new Set(rows.map((row) => row.fingerprint));
+    } catch (err) {
+      log.error({ err, teamId, fingerprints: groups.size }, "Failed to look up known issue fingerprints");
+      return { notRecorded: 0 };
+    }
+
+    let notRecorded = 0;
+    let teamFull = false;
+    for (const [fingerprint, group] of groups) {
+      // Known: always counted, never refused. A fingerprint the read above
+      // saw but whose row is gone by now (both updates match nothing) is
+      // treated as new below, like one the read never saw.
+      if (known.has(fingerprint)) {
+        let counted: boolean;
+        try {
+          counted = await this.countOccurrence(teamId, fingerprint, now, group.occurrences);
+        } catch (err) {
+          log.error({ err, teamId, fingerprint }, "Failed to count issue occurrence");
+          continue;
+        }
+        if (counted) continue;
+      }
+
+      // New (or deleted since the read): ask the limit before every create.
+      // Once one count reaches it, the team is full for the rest of this batch
+      // and no further statement runs.
+      if (!teamFull) {
+        try {
+          // take bounds the count: a team far over the limit is still answered
+          // by a bounded read, not a scan of every row.
+          const owned = await prisma.issue.count({ where: { teamId }, take: config.issuesMaxPerTeam });
+          if (owned >= config.issuesMaxPerTeam) teamFull = true;
+        } catch (err) {
+          log.error({ err, teamId, fingerprint }, "Failed to count team issues");
+          continue;
+        }
+      }
+      if (teamFull) {
+        notRecorded += group.occurrences;
+        continue;
+      }
 
       try {
         await prisma.issue.create({
           data: {
             teamId,
             fingerprint,
-            title,
-            level,
-            service,
+            title: group.title,
+            level: group.level,
+            service: group.service,
             status: "NEW",
             firstSeen: now,
             lastSeen: now,
-            eventCount: 1,
+            eventCount: group.occurrences,
           },
         });
-        return "recorded";
       } catch (err) {
-        // Two chains can create the same fingerprint at once: the loser of
-        // the unique constraint counts its event on the row the winner made.
-        if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2002") throw err;
-        if (await this.countOccurrence(teamId, fingerprint, now)) return "recorded";
-        throw err;
+        // Two batches can create the same new fingerprint at once: the loser
+        // of the unique constraint counts its occurrences on the row the
+        // winner made.
+        if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2002") {
+          log.error({ err, teamId, fingerprint }, "Failed to create issue");
+          continue;
+        }
+        try {
+          const counted = await this.countOccurrence(teamId, fingerprint, now, group.occurrences);
+          if (!counted) log.error({ teamId, fingerprint }, "Failed to count occurrence on existing issue");
+        } catch (err2) {
+          log.error({ err: err2, teamId, fingerprint }, "Failed to count issue occurrence");
+        }
       }
-    } catch (err) {
-      log.error({ err, teamId, fingerprint }, "Failed to track issue");
-      return "failed";
     }
+
+    return { notRecorded };
   }
 
-  // Counts one occurrence on the row with this fingerprint, if it exists,
-  // as one conditional statement per case so an assignment or a status
-  // change made between the reads and here is respected by the update
-  // itself: a non-IGNORED issue becomes ONGOING again (as before), an
-  // IGNORED one keeps its status and only gets its count and last
-  // occurrence updated. Returns whether a row was updated.
-  private async countOccurrence(teamId: string, fingerprint: string, now: Date): Promise<boolean> {
+  // Counts the given number of occurrences on the row with this fingerprint,
+  // if it exists. The first statement carries its condition, so a
+  // status change made between the read above and here is respected by the
+  // update itself: a non-IGNORED issue becomes ONGOING again (as before), and
+  // only if that statement matched nothing (an issue that was IGNORED at the
+  // read and may have been un-IGNORED since) does a second statement run, one
+  // that carries no status condition at all so it matches whatever the status
+  // is now and updates only lastSeen and eventCount, leaving an IGNORED issue
+  // IGNORED. Returns whether a row was updated; false means the row is gone.
+  private async countOccurrence(
+    teamId: string,
+    fingerprint: string,
+    now: Date,
+    occurrences: number,
+  ): Promise<boolean> {
     const active = await prisma.issue.updateMany({
       where: { teamId, fingerprint, status: { not: "IGNORED" } },
-      data: { lastSeen: now, eventCount: { increment: 1 }, status: "ONGOING" },
+      data: { lastSeen: now, eventCount: { increment: occurrences }, status: "ONGOING" },
     });
     if (active.count > 0) return true;
-    const ignored = await prisma.issue.updateMany({
-      where: { teamId, fingerprint, status: "IGNORED" },
-      data: { lastSeen: now, eventCount: { increment: 1 } },
+    const any = await prisma.issue.updateMany({
+      where: { teamId, fingerprint },
+      data: { lastSeen: now, eventCount: { increment: occurrences } },
     });
-    return ignored.count > 0;
+    return any.count > 0;
   }
 
   // Deletes issues nobody has seen for ISSUE_STALE_AFTER_MS, except issues
   // that are assigned or set to IGNORED: both exceptions are conditions of
   // the where of the one delete, so an assignment or a status change made
-  // after the timer fired is respected by the delete itself. A failing run
-  // is logged and reported as zero deletions, so the expiry timer's later
+  // after the worker fired is respected by the delete itself. A failing run
+  // is logged and reported as zero deletions, so the expiry worker's later
   // runs are unaffected.
   async deleteStale(): Promise<number> {
     try {

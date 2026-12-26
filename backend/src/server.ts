@@ -5,15 +5,7 @@ import { connectDatabase, disconnectDatabase } from "./repositories/prisma.js";
 import { connectClickHouse, disconnectClickHouse } from "./repositories/clickhouse.js";
 import { connectRedis, disconnectRedis } from "./repositories/redis.js";
 import { AlertEvaluationWorker } from "./services/alert/alert-evaluation-worker.js";
-import { IssueService } from "./services/issue/issue-service.js";
-
-// Issue expiry (IssueService.deleteStale): issues nobody has seen for 30
-// days are deleted once shortly after the start and then on the hourly
-// timer; assigned issues and issues set to IGNORED are kept by the delete
-// itself. The method logs its count and never rejects, so a failing run
-// costs only that run.
-const ISSUE_EXPIRY_FIRST_RUN_MS = 60_000;
-const ISSUE_EXPIRY_INTERVAL_MS = 60 * 60_000;
+import { IssueExpiryWorker } from "./services/issue/issue-expiry-worker.js";
 
 async function connectWithRetry(
   name: string,
@@ -44,6 +36,7 @@ async function main() {
 
   const app = createApp();
   const alertWorker = new AlertEvaluationWorker();
+  const issueExpiryWorker = new IssueExpiryWorker();
 
   const server = app.listen(config.port, config.host, () => {
     logger.info({ port: config.port, host: config.host, env: config.nodeEnv }, "Server started");
@@ -81,18 +74,13 @@ async function main() {
     );
   }, 60_000);
 
-  const issueService = new IssueService();
-  const issueExpiryFirstRun = setTimeout(() => {
-    void issueService.deleteStale();
-  }, ISSUE_EXPIRY_FIRST_RUN_MS);
-  const issueExpiryInterval = setInterval(() => {
-    void issueService.deleteStale();
-  }, ISSUE_EXPIRY_INTERVAL_MS);
+  // Issue expiry (IssueExpiryWorker): the first delete runs one minute
+  // after start, then one every hour, and is stopped with the other timers below.
+  issueExpiryWorker.start();
 
   const stopTimers = () => {
     clearInterval(selfMonitor);
-    clearTimeout(issueExpiryFirstRun);
-    clearInterval(issueExpiryInterval);
+    issueExpiryWorker.stop();
   };
 
   process.on("SIGTERM", () => {

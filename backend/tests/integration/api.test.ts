@@ -1034,6 +1034,32 @@ describe("API Routes", () => {
       expect(res.body.error).toBe("Alert rule not found");
     });
 
+    it("maps P2025 on an update to 404 (PUT /issues/:id)", async () => {
+      // The issue resolves and the caller is a member (so the authz gate
+      // passes), but the row is deleted before the write (for example by the
+      // expiry worker) and the P2025 mapping turns that race into the same 404
+      // an unknown id gets, not a 500.
+      mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+      mockedPrisma.issue.findUnique.mockResolvedValueOnce({ id: "issue-1", teamId: "t1" });
+      mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+        id: "member-1",
+        teamId: "t1",
+        userId: "user-1",
+        role: "MEMBER",
+        joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+      });
+      const notFound = Object.assign(new Error("Record to update not found."), { code: "P2025" });
+      mockedPrisma.issue.update.mockRejectedValueOnce(notFound);
+
+      const res = await app
+        .put("/api/v1/issues/issue-1")
+        .set("Authorization", "Bearer sess_admin")
+        .send({ status: "RESOLVED" });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe("Issue not found");
+    });
+
     it("maps P2002 on a create to 409 (POST /maintenance-windows)", async () => {
       mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({

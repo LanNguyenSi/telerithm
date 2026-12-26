@@ -185,12 +185,13 @@ export class IngestionService {
       for (const entry of accepted) {
         this.events.emit("log:new", entry);
       }
-      // Fire-and-forget: track errors/fatals as issues in one detached
-      // sequential chain per batch, so a large batch can never hold more
-      // than one issue upsert open at a time.
+      // Fire-and-forget: record the batch's error and fatal entries as issues
+      // in one detached call, so a large batch is one batch of bounded issue
+      // work, not one round-trip per entry (IssueService.trackErrors groups the
+      // entries by fingerprint and bounds the database work per batch).
       const errorEntries = accepted.filter((entry) => entry.level === "error" || entry.level === "fatal");
       if (errorEntries.length > 0) {
-        void this.trackErrorIssues(errorEntries);
+        void this.trackErrorIssues(source.teamId, errorEntries);
       }
     }
 
@@ -207,33 +208,27 @@ export class IngestionService {
     };
   }
 
-  // Awaits each trackError in turn and swallows failures like the previous
-  // per-entry .catch(() => {}); one failure never stops the following calls.
-  // trackError refuses to create an issue for a new fingerprint once the
-  // team owns ISSUES_MAX_PER_TEAM issues; those refused events are counted
-  // here and reported as one warning for the whole batch, carrying the
-  // count only: the entries' messages are log content and are not copied
-  // into the server log.
-  private async trackErrorIssues(entries: LogEntry[]): Promise<void> {
-    let notRecorded = 0;
-    for (const entry of entries) {
-      try {
-        const outcome = await this.issueService.trackError(
-          entry.teamId,
-          entry.level,
-          entry.service,
-          entry.message,
-        );
-        if (outcome === "capped") notRecorded += 1;
-      } catch {
-        // issue tracking is best-effort; keep walking the chain
-      }
-    }
-    if (notRecorded > 0) {
-      log.warn(
-        { notRecorded },
-        "Issue limit reached for a team: some error events were not recorded as issues",
+  // One detached call per batch: IssueService.trackErrors records every error
+  // and fatal entry of the batch and never rejects; the catch is only the last
+  // guard, so a rejection can never reach the already-answered request. The
+  // returned notRecorded is the number of events the team's issue limit
+  // refused; those are reported as one warning for the whole batch, carrying
+  // the team id and the count only: the entries' messages are log content and
+  // are not copied into the server log.
+  private async trackErrorIssues(teamId: string, entries: LogEntry[]): Promise<void> {
+    try {
+      const { notRecorded } = await this.issueService.trackErrors(
+        teamId,
+        entries.map((entry) => ({ level: entry.level, service: entry.service, message: entry.message })),
       );
+      if (notRecorded > 0) {
+        log.warn(
+          { teamId, notRecorded },
+          "Issue limit reached for a team: some error events were not recorded as issues",
+        );
+      }
+    } catch (err) {
+      log.error({ err, teamId }, "Failed to track error issues");
     }
   }
 }
