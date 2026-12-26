@@ -403,18 +403,24 @@ describe("GET /api/v1/stream/logs unsent data", () => {
     return { client, socket };
   }
 
-  // Takes about `bytes` from the connection, then stops reading again.
+  // Takes about `bytes` from the connection, or what is left of a cut one, then
+  // stops reading again.
   async function read(client: Socket, bytes: number) {
     let taken = 0;
     await new Promise<void>((resolve) => {
-      const onData = (chunk: Buffer) => {
-        taken += chunk.length;
-        if (taken < bytes) return;
+      if (client.destroyed) return resolve();
+      const stop = () => {
         client.off("data", onData);
+        client.off("close", stop);
         client.pause();
         resolve();
       };
+      const onData = (chunk: Buffer) => {
+        taken += chunk.length;
+        if (taken >= bytes) stop();
+      };
       client.on("data", onData);
+      client.on("close", stop);
       client.resume();
     });
   }
