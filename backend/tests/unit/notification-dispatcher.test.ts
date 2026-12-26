@@ -712,6 +712,32 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
     expect(hook.maxInFlight).toBe(10);
   });
 
+  it("counts a slot that was handed over: a teammate's later send still goes ahead of a long queue", async () => {
+    mockFindForIncident.mockResolvedValueOnce(subscribers(30));
+    const hook = controllableWebhook();
+
+    const first = dispatcher.dispatch(INCIDENT);
+    await flush();
+    // Every slot is handed over once, so all ten sends now in flight came from
+    // the queue. A hand-over that did not count for user-1 would leave that
+    // user at none, on a par with the teammate, and the longer wait would win.
+    for (let n = 0; n < 10; n++) expect(hook.settle(target(n))).toBe(true);
+    await flush();
+    expect(hook.count).toBe(20);
+
+    mockFindForIncident.mockResolvedValueOnce([subscriber(0, "b", "user-2")]);
+    const second = new NotificationDispatcher().dispatch({ ...INCIDENT, id: "inc-002" });
+    await flush();
+    expect(hook.settle(target(10))).toBe(true);
+    await flush();
+    expect(hook.started[20]).toBe(target(0, "b"));
+
+    await hook.drain();
+    await Promise.all([first, second]);
+    expect(hook.count).toBe(31);
+    expect(hook.maxInFlight).toBe(10);
+  });
+
   it("keeps a team's queue while its sends are still running", async () => {
     // The queue entry may only go away when the team is really idle: dropped
     // with sends still running, the next arrival would find an empty queue and
