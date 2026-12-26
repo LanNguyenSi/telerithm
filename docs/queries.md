@@ -16,11 +16,13 @@ type NLQTranslation = {
     operator: "eq" | "neq" | "gt" | "lt" | "contains";
     value: string | number;
   }>;
-  inferredTimeRange?: { startTime: string; endTime: string };  // ISO 8601
+  inferredTimeRange?: { startTime: string; endTime: string };  // ISO 8601; the model's raw proposal, bounded only when a search runs (see below)
   textTerms?: string[];
   warnings?: string[];
 };
 ```
+
+Two bounds apply when a `queryType: "natural"` search uses the plan. The prompt the model sees lists each facet's known values as a JSON array limited to values of at most 64 characters made of letters, digits, space and `. _ : / @ -`, the first 20 of them, named as data collected from log rows rather than instructions (`(none)` when no value is left); a name outside that rule is never offered to the model, so look for it in a structured search with a service or host filter (a natural search uses the model's filters, not the ones of the request). The check of AI-generated filters keeps using all known values, not this prompt view. And the time range the search runs at (the AI proposal or the request range) must parse at both ends with start not after end and a year within 0000 to 9999, otherwise the request's own range is used; it spans at most `MAX_LOOKBACK_MS`. A longer range is shortened: when its end is after the current time and its start is not, the end becomes the current time first, and a range still longer than the cap then starts `MAX_LOOKBACK_MS` before that end; a range inside the cap is never changed. The answer keeps `inferredTimeRange` as the model proposed it: only the log search is bounded, on the planned search and the relaxed retry alike. See [configuration.md](configuration.md).
 
 The frontend renders this as editable chips: you see what the AI inferred, and you can drop, edit, or add filters before running the search.
 
@@ -111,7 +113,7 @@ The AI plans a multi-filter query plus inferred time range plus residual text te
 
 Treat the system prompt as a contract; the user query is everything you'd write into a search box. The translator is tuned for:
 
-- **Time anchors.** "last hour", "today", "yesterday", "in the last 15 minutes", "overnight" produce an `inferredTimeRange` on the LLM path. The heuristic fallback ignores time anchors.
+- **Time anchors.** "last hour", "today", "yesterday", "in the last 15 minutes", "overnight" produce an `inferredTimeRange` on the LLM path. The heuristic fallback ignores time anchors. Whatever range a natural search finally runs at is clamped to `MAX_LOOKBACK_MS` first (see "How translation works").
 - **Level keywords.** "error", "errors", "warn", "warning", "critical" map to `level` filters.
 - **Service intent.** "from <name>", "<name> service", or a bare service name match to the facet hints produce a `service` `contains` filter.
 - **Field comparisons.** "status_code 502", "above 499", "below 100" produce numeric `eq` / `gt` / `lt` filters.

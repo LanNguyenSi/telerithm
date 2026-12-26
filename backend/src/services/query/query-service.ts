@@ -10,6 +10,7 @@ import type {
   LogPatternsResult,
   LogQuery,
   LogSearchResult,
+  NLQTranslation,
 } from "../../types/domain.js";
 import { LogRepository } from "../../repositories/log-repository.js";
 import { AIService } from "../ai/ai-service.js";
@@ -100,13 +101,9 @@ export class QueryService {
     }
     const aiFilters = validated.filters;
 
-    // AI time range > form context > query-level fallback
-    const startTime =
-      translation.inferredTimeRange?.startTime ??
-      query.context?.currentTimeRange?.startTime ??
-      query.startTime;
-    const endTime =
-      translation.inferredTimeRange?.endTime ?? query.context?.currentTimeRange?.endTime ?? query.endTime;
+    // AI time range > form context > query-level fallback, then bounded so a
+    // range proposed by the language model can never exceed the lookback.
+    const { startTime, endTime } = this.boundedTimeRange(query, translation);
 
     // Strip textTerms already covered by AI filters to avoid redundant AND conditions
     const filterValues = new Set(
@@ -144,6 +141,71 @@ export class QueryService {
     }
 
     return { ...plannedResult, requestId };
+  }
+
+  // The time range a natural search runs at, from AI range > form context >
+  // request range. Whatever pair is finally used (its two ends may come from
+  // different sources) must parse at both ends with the start not after the
+  // end, and span at most maxLookbackMs after the shortening described on
+  // clampTimeRange. An unusable pair falls back to the request's own range,
+  // bounded the same way; a request range that cannot itself be checked is
+  // passed through unchanged for the repository.
+  private boundedTimeRange(
+    query: LogQuery,
+    translation: NLQTranslation,
+  ): { startTime?: string; endTime?: string } {
+    const bounded = this.clampTimeRange(
+      translation.inferredTimeRange?.startTime ??
+        query.context?.currentTimeRange?.startTime ??
+        query.startTime,
+      translation.inferredTimeRange?.endTime ?? query.context?.currentTimeRange?.endTime ?? query.endTime,
+    );
+    if (bounded) return bounded;
+    return (
+      this.clampTimeRange(query.startTime, query.endTime) ?? {
+        startTime: query.startTime,
+        endTime: query.endTime,
+      }
+    );
+  }
+
+  // The instant an ISO string parses to, or null when it does not parse or the
+  // instant's UTC year lies outside 0000 to 9999: an expanded year cannot be
+  // written as a plain ISO string, so ClickHouse would refuse it.
+  private static isoInstantMs(value: string): number | null {
+    const ms = new Date(value).getTime();
+    if (!Number.isFinite(ms)) return null;
+    const year = new Date(ms).getUTCFullYear();
+    return year >= 0 && year <= 9999 ? ms : null;
+  }
+
+  // Returns the pair as UTC ISO strings when both ends parse and the start is
+  // not after the end, null otherwise. A pair longer than maxLookbackMs is
+  // shortened: when its end is after the current time and its start is not,
+  // the end becomes the current time first; a pair still longer than the
+  // limit then starts maxLookbackMs before its end. A pair inside the limit
+  // is never changed, even one that ends in the future, and a pair that
+  // starts after the current time keeps its end.
+  private clampTimeRange(
+    startTime: string | undefined,
+    endTime: string | undefined,
+  ): { startTime: string; endTime: string } | null {
+    if (startTime === undefined || endTime === undefined) return null;
+    const startMs = QueryService.isoInstantMs(startTime);
+    const endMs = QueryService.isoInstantMs(endTime);
+    if (startMs === null || endMs === null || startMs > endMs) return null;
+    if (endMs - startMs > config.maxLookbackMs) {
+      const nowMs = Date.now();
+      const cappedEndMs = endMs > nowMs && startMs <= nowMs ? nowMs : endMs;
+      return {
+        startTime: new Date(Math.max(startMs, cappedEndMs - config.maxLookbackMs)).toISOString(),
+        endTime: new Date(cappedEndMs).toISOString(),
+      };
+    }
+    return {
+      startTime: new Date(startMs).toISOString(),
+      endTime: new Date(endMs).toISOString(),
+    };
   }
 
   async explainNaturalQuery(teamId: string, naturalQuery: string) {
