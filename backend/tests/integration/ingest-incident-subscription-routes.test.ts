@@ -1,5 +1,5 @@
 import type { Server } from "node:http";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
 
 // Route-level tests for three behaviours that need their own app instance: the
@@ -59,6 +59,10 @@ vi.mock("../../src/config/index.js", () => ({
     naturalQueryRateLimitWindowMs: 60_000,
     naturalQueryRateLimitMax: 1000,
     alertRulesMaxPerTeam: 100,
+    // Per-user per-team cap on POST /subscriptions
+    // (config.subscriptionsMaxPerUserPerTeam); the cap tests below lower it.
+    // Default mirrors the config default of 20.
+    subscriptionsMaxPerUserPerTeam: 20,
   },
 }));
 
@@ -76,7 +80,13 @@ vi.mock("../../src/repositories/prisma.js", () => ({
     logSource: { findUnique: vi.fn() },
     alertIncident: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     incidentEvent: { create: vi.fn() },
-    alertSubscription: { create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn() },
+    alertSubscription: {
+      create: vi.fn(),
+      count: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+      findFirst: vi.fn(),
+    },
     alertRule: { findFirst: vi.fn() },
   },
   connectDatabase: vi.fn(),
@@ -96,8 +106,9 @@ vi.mock("../../src/repositories/redis.js", () => ({
 }));
 
 import { prisma } from "../../src/repositories/prisma.js";
+import { config } from "../../src/config/index.js";
 import { IngestBatchTooLargeError } from "../../src/ingestion/ingestion-service.js";
-import { MAX_INGEST_BATCH } from "../../src/validation/schemas.js";
+import { MAX_INGEST_BATCH, SUBSCRIPTION_CONFIG_MAX_URL_LENGTH } from "../../src/validation/schemas.js";
 
 type Mock = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
@@ -107,7 +118,7 @@ const db = prisma as unknown as {
   logSource: { findUnique: Mock };
   alertIncident: { findUnique: Mock; findFirst: Mock; update: Mock };
   incidentEvent: { create: Mock };
-  alertSubscription: { create: Mock; update: Mock; updateMany: Mock; findFirst: Mock };
+  alertSubscription: { create: Mock; count: Mock; update: Mock; updateMany: Mock; findFirst: Mock };
   alertRule: { findFirst: Mock };
 };
 
@@ -537,8 +548,13 @@ describe("PUT /subscriptions/:id: the webhook URL is checked against the channel
     expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
-  it("a channel-only switch to SLACK validates the stored config under webhook_url: absent key passes", async () => {
-    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://10.0.0.1/hook" }));
+  it("a channel-only switch to SLACK with an empty stored config is accepted (no key to check)", async () => {
+    // Was: a stored WEBHOOK url next to the switch, which passed because SLACK
+    // never reads that key. Now the config that will be stored is checked
+    // against the channel that will be stored, so the leftover url is refused;
+    // the empty config below has nothing to check, and the new shape rows cover
+    // the refusal.
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", {}));
     db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await put({ channel: "SLACK" });
@@ -601,7 +617,9 @@ describe("PUT /subscriptions/:id: the webhook URL is checked against the channel
     db.alertSubscription.findFirst.mockResolvedValue(stored("EMAIL", {}));
     db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
 
-    const res = await put({ config: { url: "http://10.0.0.1/hook" } });
+    // `email` is the EMAIL channel's own key, so the config is accepted and no
+    // URL is resolved for it.
+    const res = await put({ config: { email: "a@example.com" } });
 
     expect(res.status).toBe(200);
     expect(mockLookup).not.toHaveBeenCalled();
@@ -846,5 +864,210 @@ describe("PUT /subscriptions/:id: two writers on one row (what the next reader f
     const retry = await put(urlA);
     expect(retry.status).toBe(200);
     expect(row.config).toEqual({ url: urlA });
+  });
+});
+
+// SUBSCRIPTIONS_MAX_PER_USER_PER_TEAM (default 20) bounds how many alert
+// subscriptions one user may own in one team. Counted per user AND team with no
+// enabled filter, so a disabled row still occupies the quota. At the cap the
+// route answers 409 with a string error and creates nothing; a user already
+// above it keeps the rows they have (they are still delivered and can still be
+// switched, see the rows below) and is only refused new ones.
+describe("POST /subscriptions: the per-user per-team cap on the number of subscriptions", () => {
+  const create = () =>
+    app.post("/api/v1/subscriptions").set(auth).send({ teamId: "t1", channel: "WEBHOOK", config: {} });
+
+  const savedCap = config.subscriptionsMaxPerUserPerTeam;
+
+  beforeEach(() => {
+    // SubscriptionService.create reads this key; a config mock without it would
+    // compare the count against undefined and never refuse.
+    expect(typeof savedCap).toBe("number");
+    config.subscriptionsMaxPerUserPerTeam = 2;
+    db.alertSubscription.create.mockResolvedValue({ id: "sub-new" });
+  });
+
+  afterEach(() => {
+    config.subscriptionsMaxPerUserPerTeam = savedCap;
+  });
+
+  it.each([
+    ["one below the cap", 1, 201],
+    ["at the cap", 2, 409],
+    ["above the cap (the cap was lowered after they were made)", 5, 409],
+  ])("with %s existing subscription of this user in this team the answer is %i", async (_label, existing, status) => {
+    db.alertSubscription.count.mockResolvedValue(existing);
+
+    const res = await create();
+
+    expect(res.status).toBe(status);
+    if (status === 201) {
+      expect(db.alertSubscription.create).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(typeof res.body.error).toBe("string");
+    expect(res.body.error).toContain(String(existing));
+    expect(res.body.error).toContain("per-user limit is 2");
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+  });
+
+  it("counts this user's rows of this team only (no enabled filter, no other user, no other team)", async () => {
+    db.alertSubscription.count.mockResolvedValue(2);
+
+    await create();
+
+    expect(db.alertSubscription.count).toHaveBeenCalledOnce();
+    expect(db.alertSubscription.count).toHaveBeenCalledWith({ where: { userId: "user-1", teamId: "t1" } });
+  });
+});
+
+// The channel decides which config keys a write may carry and how long their
+// values may be: WEBHOOK url (at most 2048 characters) and secret (at most
+// 256), SLACK and MSTEAMS webhook_url (at most 2048), EMAIL email. Anything
+// else answers 400 with a string error and stores nothing. It is a shape check
+// on the write, so it runs before any host name is resolved. The empty object
+// stays accepted (covered by the channel rows above).
+describe("POST /subscriptions: the config carries only the keys of its channel", () => {
+  const post = (channel: string, config: Record<string, unknown>) =>
+    app.post("/api/v1/subscriptions").set(auth).send({ teamId: "t1", channel, config });
+  const url = (length: number) => `http://93.184.216.34/${"x".repeat(length - 21)}`;
+
+  it("refuses a key the channel does not read, naming the key and the allowed ones", async () => {
+    const res = await post("WEBHOOK", { url: url(40), note: "mine" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Unknown subscription config key "note"');
+    expect(res.body.error).toContain("allowed keys: url, secret");
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+    expect(mockLookup).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["SLACK", { url: url(40) }],
+    ["MSTEAMS", { url: url(40) }],
+    ["WEBHOOK", { webhook_url: url(40) }],
+    ["SLACK", { secret: "s" }],
+  ])("refuses a key another channel reads (%s)", async (channel, config) => {
+    const res = await post(channel, config);
+
+    expect(res.status).toBe(400);
+    expect(typeof res.body.error).toBe("string");
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a value that is not a string", async () => {
+    const res = await post("WEBHOOK", { url: 42 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('The subscription config key "url" must be a string');
+    expect(db.alertSubscription.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a URL of 2049 characters and accepts one of exactly 2048", async () => {
+    expect(SUBSCRIPTION_CONFIG_MAX_URL_LENGTH).toBe(2048);
+    db.alertSubscription.create.mockResolvedValue({ id: "sub-long" });
+
+    const tooLong = await post("WEBHOOK", { url: url(2049) });
+    const atLimit = await post("WEBHOOK", { url: url(2048) });
+
+    expect(tooLong.status).toBe(400);
+    expect(tooLong.body.error).toContain('The subscription config key "url" must be at most 2048 characters');
+    expect(atLimit.status).toBe(201);
+    expect(db.alertSubscription.create).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a secret of 257 characters and accepts one of exactly 256", async () => {
+    db.alertSubscription.create.mockResolvedValue({ id: "sub-secret" });
+    const secret = (length: number) => "s".repeat(length);
+
+    const tooLong = await post("WEBHOOK", { url: url(40), secret: secret(257) });
+    const atLimit = await post("WEBHOOK", { url: url(40), secret: secret(256) });
+
+    expect(tooLong.status).toBe(400);
+    expect(tooLong.body.error).toBe('The subscription config key "secret" must be at most 256 characters');
+    expect(atLimit.status).toBe(201);
+    expect(db.alertSubscription.create).toHaveBeenCalledOnce();
+  });
+
+  it("answers a config refusal as a string where another field keeps the flatten object", async () => {
+    const badKey = await post("WEBHOOK", { urlk: url(40) });
+    const badChannel = await post("SMS", { url: url(40) });
+
+    expect(typeof badKey.body.error).toBe("string");
+    expect(badChannel.body.error).toHaveProperty("fieldErrors");
+  });
+});
+
+// A PUT body that carries a config or changes the channel is checked against the
+// channel and config that will be stored, next to the URL check that already
+// works that way. A body that does neither checks nothing, so a row that carries
+// a key its channel does not read, or belongs to a user above the cap, can still
+// be enabled and disabled.
+describe("PUT /subscriptions/:id: the stored config is checked only when the write touches it", () => {
+  const put = (body: Record<string, unknown>) => app.put("/api/v1/subscriptions/sub-1").set(auth).send(body);
+  const stored = (channel: string, config: Record<string, unknown>) => ({
+    channel,
+    config,
+    updatedAt: READ_AT,
+  });
+  const readBack = { id: "sub-1", channel: "WEBHOOK", enabled: false };
+
+  it("a body config with a key the channel does not read answers 400 with a string and writes nothing", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+
+    const res = await put({ config: { url: "http://93.184.216.34/hook", note: "mine" } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Unknown subscription config key "note"');
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a channel-only switch to SLACK that would store a WEBHOOK url answers 400 (url is no SLACK key)", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://93.184.216.34/hook" }));
+
+    const res = await put({ channel: "SLACK" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Unknown subscription config key "url" for channel SLACK');
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a config-only body with an oversize URL answers 400 before the URL is resolved", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "https://hooks.example.com/x" }));
+
+    const res = await put({ config: { url: `http://93.184.216.34/${"x".repeat(2040)}` } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('The subscription config key "url" must be at most 2048 characters');
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an EMAIL row with a config that carries a url key is refused (url is no EMAIL key)", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("EMAIL", { email: "old@example.com" }));
+
+    const res = await put({ config: { url: "http://10.0.0.1/hook" } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Unknown subscription config key "url" for channel EMAIL');
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a row above the cap whose config carries an extra key can still be switched off", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(stored("WEBHOOK", { url: "https://hooks.example.com/x", note: "legacy" }))
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+    db.alertSubscription.count.mockResolvedValue(99);
+
+    const res = await put({ enabled: false });
+
+    expect(res.status).toBe(200);
+    expect(res.body.subscription).toEqual(readBack);
+    // Neither the cap nor the config of an untouched row is consulted.
+    expect(db.alertSubscription.count).not.toHaveBeenCalled();
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 });

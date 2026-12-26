@@ -40,7 +40,7 @@ All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET
 | `GET`  | `/dashboards/overview`            | Overview dashboard                |
 | `GET`  | `/issues`, `/issues/:id`          | Grouped errors                    |
 | `PUT`  | `/issues/:id`                     | Update an issue (status, assignment) |
-| `GET`, `POST` | `/subscriptions`           | Notification subscriptions (list, create) |
+| `GET`, `POST` | `/subscriptions`           | Notification subscriptions (list; create, capped per user and team, see Subscription create limit below) |
 | `PUT`, `DELETE` | `/subscriptions/:id`     | Update, delete a subscription     |
 | `POST` | `/subscriptions/:id/test`         | Send a test notification          |
 | `GET`, `POST` | `/maintenance-windows`     | Maintenance windows (list, create) |
@@ -134,6 +134,16 @@ A search screen load can start up to 3 queries at once (facets, histogram, patte
 
 A `ruleId` in the `POST /subscriptions` body must be a rule of the body's `teamId`. A rule of another team and a nonexistent rule give the same `404` `Alert rule not found`, so the answer does not reveal whether an id exists. A caller who is not a member of `teamId` gets `403` first, before any rule lookup and before the webhook URL check. `PUT /subscriptions/:id` answers `404` for an id the caller does not own before validating the URL, and checks a changed `config` or `channel` against the channel and config that will be stored. The write is conditional on the row as the request read it: a `PUT` whose row was changed by another request in between answers `409` `{ "error": "Subscription was changed by another request; reload it and try again" }` and writes nothing, so the client should reload the subscription and send its change again. A row deleted in between answers `404`. `GET /subscriptions` returns `rule: null` for a subscription whose rule belongs to another team (such rows predate this check and are not migrated); the row stays listed and can be deleted.
 
+### Subscription create limit
+
+`POST /subscriptions` enforces a per-user and per-team cap on the number of subscriptions: one user may own at most `SUBSCRIPTIONS_MAX_PER_USER_PER_TEAM` subscriptions in a team (default 20; see [configuration.md](configuration.md)). The count is that user's rows in that team, enabled or disabled, so disabling a subscription does not open room for a new one, and another user's or another team's rows never count. At the cap the route answers `409` with `{ "error": "This user already has 20 subscriptions in this team and the per-user limit is 20; delete one first" }` and creates nothing; below the cap the answer is the unchanged `201`. The check counts and then creates in two steps (not one transaction), so concurrent creates can overshoot the cap by at most the requests in flight. A user who already has more subscriptions than the cap keeps them: they stay listed, are still delivered and can still be enabled and disabled; only new creates are refused until they delete.
+
+### Subscription config shape
+
+The `config` object of a write carries only the keys its channel reads, each as a string: `WEBHOOK` `url` and optional `secret`, `SLACK` and `MSTEAMS` `webhook_url`, `EMAIL` `email`. A URL (`url`, `webhook_url`) is at most 2048 characters and a `secret` at most 256. Any other key, any value that is not a string and any longer value answer `400` with a plain string `error` naming the key (for example `{ "error": "Unknown subscription config key \"note\" for channel WEBHOOK; allowed keys: url, secret" }`), unlike the other field errors of these routes, which answer the `{ "error": { "fieldErrors": ... } }` object; an unknown `channel` still answers that object. The empty object stays accepted. The `PUT` check runs on the channel and config that will be stored: the body's `config` when the body carries one, the stored config when the body only changes the `channel`; a body that does neither checks nothing, so a row stored before this rule (with a key its channel does not read, or with its user above the cap) is still delivered, still listed and can still be enabled and disabled. The shape check runs before the webhook URL check, so a config that is refused never resolves a host name.
+
+Incident delivery holds at most 10 notification requests of one team in flight at a time (per backend process, in memory): every subscriber of the team is still served, one team's slow targets do not delay another team, and a slot is free while a retry is waiting. `POST /subscriptions/:id/test` is not part of that budget (it has its own per-user limiter, see below), so a test send is never queued behind an incident's deliveries.
+
 ### Log search page size
 
 `limit` on the search requests is 1 to 500 (default 100). `MAX_PAGE_SIZE` can lower that maximum (50 to 500) but not raise it (a larger value is clamped to 500 with a startup warning); see [configuration.md](configuration.md).
@@ -197,6 +207,7 @@ A request over the limit gets `429 Too Many Requests` with:
   - one flooding user cannot exhaust a shared office IP's budget for other users, and a user cannot dodge their own limit by rotating IP.
 - **Strict by default** (5 requests / 5 minutes): this is a "verify the channel is wired up" action, not a normal write path.
 - **Configurable via env**, per the design constraint that a too-strict limit here should never require a code change to loosen: set `NOTIFICATION_TEST_RATE_LIMIT_WINDOW_MS` (milliseconds) and `NOTIFICATION_TEST_RATE_LIMIT_MAX` (requests per window) in the backend environment. Defaults live in `backend/src/config/index.ts` and are documented in [configuration.md](configuration.md).
+- **Not part of the delivery budget.** Incident delivery of one team holds at most 10 notification requests in flight at once (see [Subscription config shape](#subscription-config-shape)); this route's send does not use those slots, so a caller's test send is never queued behind an incident's deliveries. Its only per-caller bound is this limiter.
 
 ### Why natural-language queries get their own limiter
 

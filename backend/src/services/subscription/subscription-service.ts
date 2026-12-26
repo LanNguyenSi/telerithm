@@ -1,5 +1,7 @@
 import { prisma } from "../../repositories/prisma.js";
 import { createChildLogger } from "../../logger.js";
+import { config } from "../../config/index.js";
+import { ConflictError } from "../../errors.js";
 
 const log = createChildLogger("subscription-service");
 
@@ -27,6 +29,14 @@ export class SubscriptionService {
     }));
   }
 
+  // Count-then-create, like AlertService.createRule: two concurrent creates can
+  // overshoot the cap by at most the requests in flight (the count and the
+  // insert are not one transaction). The count is per user AND per team, and
+  // carries no enabled filter: a disabled subscription still occupies the
+  // quota, so disabling first cannot dodge the cap. A user who is already
+  // above the cap (more rows than the cap, or the cap lowered after they were
+  // created) keeps them: only new creates are refused, so those rows keep
+  // being delivered and can still be switched on and off.
   async create(data: {
     userId: string;
     teamId: string;
@@ -35,6 +45,15 @@ export class SubscriptionService {
     config: Record<string, unknown>;
     severities?: string[];
   }) {
+    const cap = config.subscriptionsMaxPerUserPerTeam;
+    const existing = await prisma.alertSubscription.count({
+      where: { userId: data.userId, teamId: data.teamId },
+    });
+    if (existing >= cap) {
+      throw new ConflictError(
+        `This user already has ${existing} subscriptions in this team and the per-user limit is ${cap}; delete one first`,
+      );
+    }
     const subscription = await prisma.alertSubscription.create({
       data: {
         userId: data.userId,

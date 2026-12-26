@@ -62,6 +62,7 @@ vi.mock("../../src/config/index.js", () => ({
     // Per-team cap on POST /alerts/rules (config.alertRulesMaxPerTeam); the
     // cap tests below lower it. Default mirrors the config default of 100.
     alertRulesMaxPerTeam: 100,
+    subscriptionsMaxPerUserPerTeam: 20,
     // GET /metrics and the /health checks detail gate on this; unset means
     // "endpoint disabled / status-only body". Tests set it per case.
     metricsToken: undefined as string | undefined,

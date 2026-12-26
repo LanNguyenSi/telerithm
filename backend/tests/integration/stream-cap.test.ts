@@ -71,6 +71,7 @@ vi.mock("../../src/config/index.js", () => ({
     naturalQueryRateLimitWindowMs: 60_000,
     naturalQueryRateLimitMax: 1000,
     alertRulesMaxPerTeam: 100,
+    subscriptionsMaxPerUserPerTeam: 20,
     maxStreamsPerUser: 3,
   },
 }));

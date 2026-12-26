@@ -45,6 +45,7 @@ import {
   renameSourceSchema,
   searchSchema,
   streamTicketSchema,
+  subscriptionConfigError,
   contextSchema,
   facetsSchema,
   histogramSchema,
@@ -1910,6 +1911,16 @@ async function validateSubscriptionWebhook(
   }
 }
 
+// The subscription config rules (only the keys of the channel, string values,
+// bounded lengths) answer 400 with the plain message, not the zod flatten
+// object the other field errors of these two routes use: the message names the
+// offending key and the allowed ones, which is what the caller has to fix.
+function subscriptionConfigIssueMessage(error: {
+  issues: ReadonlyArray<{ path: ReadonlyArray<unknown>; message: string }>;
+}): string | null {
+  return error.issues.find((issue) => issue.path[0] === "config")?.message ?? null;
+}
+
 apiRouter.post(
   "/subscriptions",
   asyncHandler(async (req, res) => {
@@ -1917,6 +1928,11 @@ apiRouter.post(
     if (userId === null) return;
     const parsed = createSubscriptionSchema.safeParse(req.body);
     if (!parsed.success) {
+      const configError = subscriptionConfigIssueMessage(parsed.error);
+      if (configError) {
+        res.status(400).json({ error: configError });
+        return;
+      }
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
@@ -1941,8 +1957,16 @@ apiRouter.post(
         return;
       }
     }
-    const subscription = await subscriptionService.create({ ...parsed.data, userId });
-    res.status(201).json({ subscription });
+    // At config.subscriptionsMaxPerUserPerTeam subscriptions of this user in
+    // this team, create throws a ConflictError and the route answers 409
+    // naming the cap; below it, 201 (same shape as POST /alerts/rules).
+    try {
+      const subscription = await subscriptionService.create({ ...parsed.data, userId });
+      res.status(201).json({ subscription });
+    } catch (error) {
+      if (handleServiceError(error, res)) return;
+      throw error;
+    }
   }),
 );
 
@@ -1953,6 +1977,11 @@ apiRouter.put(
     if (userId === null) return;
     const parsed = updateSubscriptionSchema.safeParse(req.body);
     if (!parsed.success) {
+      const configError = subscriptionConfigIssueMessage(parsed.error);
+      if (configError) {
+        res.status(400).json({ error: configError });
+        return;
+      }
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
@@ -1981,6 +2010,17 @@ apiRouter.put(
         (typeof stored.config === "object" && stored.config !== null && !Array.isArray(stored.config)
           ? (stored.config as Record<string, unknown>)
           : undefined);
+      // Same rule as the URL check below: the config that will be stored is
+      // checked against the channel that will be stored (the body's keys when
+      // it carries a config, the stored ones when only the channel changes),
+      // before any host name is resolved. A body that changes neither checks
+      // no config, so a stored row with other keys can still be enabled or
+      // disabled.
+      const configError = subscriptionConfigError(effectiveChannel, effectiveConfig ?? {});
+      if (configError) {
+        res.status(400).json({ error: configError });
+        return;
+      }
     }
     const webhookError = await validateSubscriptionWebhook(effectiveChannel, effectiveConfig);
     if (webhookError) {

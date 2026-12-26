@@ -537,3 +537,195 @@ describe("NotificationDispatcher.dispatchToSubscription", () => {
     expect(plainFetch).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// One team's in-flight budget (10 requests at a time, per backend process)
+// ---------------------------------------------------------------------------
+
+describe("NotificationDispatcher.dispatch — one team's in-flight budget", () => {
+  let dispatcher: NotificationDispatcher;
+
+  // Every send stays open until the test opens it, so the number of requests
+  // the dispatcher lets through at once is observable without sleeping.
+  function controllableWebhook() {
+    const releases: Array<() => void> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mockSendWebhook.mockImplementation(() => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<void>((resolve) => {
+        releases.push(() => {
+          inFlight -= 1;
+          resolve();
+        });
+      });
+    });
+    return {
+      releases,
+      get started() {
+        return mockSendWebhook.mock.calls.length;
+      },
+      get maxInFlight() {
+        return maxInFlight;
+      },
+      // Opens every send, then every send a freed slot lets start, until no new
+      // one appears. A single synchronous pass would miss the send that only
+      // starts after a release settles.
+      async drain() {
+        let opened = 0;
+        for (let round = 0; round < 20; round++) {
+          while (opened < releases.length) releases[opened++]();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (opened === releases.length) return;
+        }
+        throw new Error("the dispatcher kept starting sends");
+      },
+    };
+  }
+
+  const subscriber = (n: number, teamSuffix = "") =>
+    makeWebhookSubscriber({ id: `sub-${teamSuffix}${n}`, config: { url: `https://hooks.example.com/${n}` } });
+
+  const subscribers = (count: number, teamSuffix = "") =>
+    Array.from({ length: count }, (_, i) => subscriber(i, teamSuffix));
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    dispatcher = new NotificationDispatcher();
+    globalThis.fetch = plainFetch as unknown as typeof fetch;
+  });
+
+  it("starts at most 10 of a team's 11 sends, serves the 11th when one ends and resolves", async () => {
+    mockFindForIncident.mockResolvedValue(subscribers(11));
+    const hook = controllableWebhook();
+
+    const dispatching = dispatcher.dispatch(INCIDENT);
+    await flush();
+
+    expect(hook.started).toBe(10);
+    expect(hook.maxInFlight).toBe(10);
+
+    hook.releases[0]();
+    await flush();
+    expect(hook.started).toBe(11);
+    expect(hook.maxInFlight).toBe(10);
+
+    await hook.drain();
+    await dispatching;
+    expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("runs a send of another team immediately while the first team's 10 slots are held", async () => {
+    mockFindForIncident.mockResolvedValueOnce(subscribers(11));
+    const hook = controllableWebhook();
+
+    const slowTeam = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.started).toBe(10);
+
+    const other = { ...INCIDENT, id: "inc-002", teamId: "team-002" };
+    mockFindForIncident.mockResolvedValueOnce([subscriber(0, "other")]);
+    const otherTeam = dispatcher.dispatch(other);
+    await flush();
+
+    // The second team's one send went out next to the first team's ten.
+    expect(hook.started).toBe(11);
+    expect(hook.maxInFlight).toBe(11);
+
+    await hook.drain();
+    await Promise.all([slowTeam, otherTeam]);
+  });
+
+  it("holds no slot during the wait before a retry, so the queued subscriber runs at once", async () => {
+    vi.useFakeTimers();
+    try {
+      mockFindForIncident.mockResolvedValue(subscribers(11));
+      // The first ten subscribers (the ones that get a slot) fail their first
+      // attempt; the eleventh succeeds. A slot kept across the backoff wait
+      // would keep the eleventh subscriber waiting for a retry timer instead of
+      // starting it as soon as a slot is free.
+      const attempts = new Map<string, number>();
+      mockSendWebhook.mockImplementation((url: string) => {
+        const index = Number(url.slice(url.lastIndexOf("/") + 1));
+        const tries = (attempts.get(url) ?? 0) + 1;
+        attempts.set(url, tries);
+        if (index < 10 && tries === 1) return Promise.reject(new Error("target down"));
+        return Promise.resolve();
+      });
+
+      const dispatching = dispatcher.dispatch(INCIDENT);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // No retry timer has been waited for, yet all eleven were sent.
+      expect(mockSendWebhook).toHaveBeenCalledTimes(11);
+
+      await vi.runAllTimersAsync();
+      await dispatching;
+      // The ten failing subscribers retried once each, the eleventh did not.
+      expect(mockSendWebhook).toHaveBeenCalledTimes(21);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the slot back when a send throws, so a later incident of that team is delivered", async () => {
+    vi.useFakeTimers();
+    try {
+      mockFindForIncident.mockResolvedValueOnce(subscribers(10));
+      mockSendWebhook.mockRejectedValue(new Error("target down"));
+
+      const failing = dispatcher.dispatch(INCIDENT);
+      await vi.runAllTimersAsync();
+      await failing;
+      // All ten exhausted their three attempts and none kept a slot.
+      expect(mockSendWebhook).toHaveBeenCalledTimes(30);
+
+      mockFindForIncident.mockResolvedValueOnce([subscriber(99)]);
+      mockSendWebhook.mockResolvedValue(undefined);
+      const healthy = dispatcher.dispatch(INCIDENT);
+      await vi.runAllTimersAsync();
+      await healthy;
+      expect(mockSendWebhook).toHaveBeenCalledTimes(31);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is not used by dispatchToSubscription, so a test send is not queued behind deliveries", async () => {
+    mockFindForIncident.mockResolvedValue(subscribers(10));
+    const hook = controllableWebhook();
+
+    const dispatching = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.started).toBe(10);
+
+    // The test route builds its own dispatcher and sends one loaded
+    // subscription; it has its own per-user rate limiter, not this budget. The
+    // send starts while all ten delivery slots of the same team are held.
+    const testSend = dispatcher.dispatchToSubscription(subscriber(0), INCIDENT);
+    await flush();
+    expect(hook.started).toBe(11);
+
+    await hook.drain();
+    await Promise.all([dispatching, testSend]);
+  });
+
+  it("delivers a stored row whose config carries a key its channel does not read", async () => {
+    mockFindForIncident.mockResolvedValue([
+      makeWebhookSubscriber({ config: { url: "https://hooks.example.com/x", secret: "s", note: "kept" } }),
+    ]);
+    mockSendWebhook.mockResolvedValue(undefined);
+
+    await dispatcher.dispatch(INCIDENT);
+
+    expect(mockSendWebhook).toHaveBeenCalledOnce();
+    expect(mockSendWebhook).toHaveBeenCalledWith(
+      "https://hooks.example.com/x",
+      expect.objectContaining({ incidentId: INCIDENT.id }),
+      expect.objectContaining({ secret: "s" }),
+    );
+  });
+});

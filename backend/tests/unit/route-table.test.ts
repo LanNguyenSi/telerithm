@@ -73,6 +73,7 @@ const mockConfig = vi.hoisted(() => ({
   naturalQueryRateLimitWindowMs: 60_000,
   naturalQueryRateLimitMax: 20,
   alertRulesMaxPerTeam: 100,
+  subscriptionsMaxPerUserPerTeam: 20,
   metricsToken: undefined as string | undefined,
   trustProxy: undefined as number | undefined,
 }));

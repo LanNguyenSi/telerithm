@@ -208,10 +208,31 @@ describe("email fields keep the zod 3 accept-set", () => {
 });
 
 describe("records keep the zod 3 accept-set and output", () => {
-  it("createSubscriptionSchema.config accepts arbitrary JSON values unchanged", () => {
-    const config = { a: 1, b: { c: [2] }, d: null, e: true };
+  // Changed on purpose: the subscription config is no longer a free-form
+  // record. It carries only the keys of the channel, each as a string of a
+  // bounded length (WEBHOOK url <= 2048 and secret <= 256, SLACK and MSTEAMS
+  // webhook_url <= 2048, EMAIL email), so the arbitrary JSON values this row
+  // used to pin are refused. The known keys still pass through unchanged.
+  it("createSubscriptionSchema.config accepts the known keys of the channel unchanged", () => {
+    const config = { url: "https://hooks.example.com/x", secret: "s3cr3t" };
     const result = createSubscriptionSchema.safeParse({ teamId: "t1", channel: "WEBHOOK", config });
     expect(result.success && result.data.config).toEqual(config);
+  });
+
+  it.each([
+    ["a key no channel reads", { note: 1 }],
+    ["a value that is not a string", { url: 1 }],
+    ["a nested object value", { url: { c: [2] } }],
+    ["a null value", { url: null }],
+    ["a boolean value", { secret: true }],
+    ["a URL past 2048 characters", { url: "x".repeat(2049) }],
+    ["a secret past 256 characters", { secret: "x".repeat(257) }],
+  ])("createSubscriptionSchema.config refuses %s with a message on config", (_label, config) => {
+    const result = createSubscriptionSchema.safeParse({ teamId: "t1", channel: "WEBHOOK", config });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues.find((issue) => issue.path[0] === "config")?.message).toBeTruthy();
+    }
   });
 
   it("createSubscriptionSchema.config accepts the empty object", () => {
@@ -221,6 +242,16 @@ describe("records keep the zod 3 accept-set and output", () => {
 
   it("updateSubscriptionSchema.config stays optional", () => {
     expect(updateSubscriptionSchema.safeParse({ enabled: false }).success).toBe(true);
+  });
+
+  it("updateSubscriptionSchema.config applies the same rules without a channel (the route adds the channel)", () => {
+    expect(updateSubscriptionSchema.safeParse({ config: { webhook_url: "https://hooks.slack.com/x" } }).success).toBe(
+      true,
+    );
+    expect(updateSubscriptionSchema.safeParse({ config: { webhook_url: "x".repeat(2049) } }).success).toBe(false);
+    // A key no channel reads is refused here; a key of another channel is the
+    // route's check, because only the route knows the stored channel.
+    expect(updateSubscriptionSchema.safeParse({ config: { note: "x" } }).success).toBe(false);
   });
 
   it("ingestSchema.fields accepts the string|number|boolean union", () => {

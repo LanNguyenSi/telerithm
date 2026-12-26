@@ -222,6 +222,11 @@ const configSchema = z.object({
   // by disabling first). POST /alerts/rules answers 409 at the cap; teams
   // already above it keep their rules and cannot create until they delete.
   alertRulesMaxPerTeam: coercedIntSchema.positive().default(100),
+  // Alert subscriptions one user may own in one team (enabled or not, so
+  // disabling first does not open room for a new one). POST /subscriptions
+  // answers 409 at the cap; a user already above it keeps their rows and cannot
+  // create until they delete down under the cap.
+  subscriptionsMaxPerUserPerTeam: coercedIntSchema.positive().default(20),
   // Max alert rules the evaluation worker evaluates in one tick. A tick's work
   // stays bounded whatever the number of accounts and teams; a keyset cursor
   // kept across ticks rotates the rules so every enabled rule is evaluated once
@@ -290,6 +295,7 @@ function loadConfig(): Config {
     naturalQueryRateLimitWindowMs: process.env.NATURAL_QUERY_RATE_LIMIT_WINDOW_MS,
     naturalQueryRateLimitMax: process.env.NATURAL_QUERY_RATE_LIMIT_MAX,
     alertRulesMaxPerTeam: process.env.ALERT_RULES_MAX_PER_TEAM,
+    subscriptionsMaxPerUserPerTeam: process.env.SUBSCRIPTIONS_MAX_PER_USER_PER_TEAM,
     alertEvalMaxRulesPerTick: process.env.ALERT_EVAL_MAX_RULES_PER_TICK,
     metricsToken: process.env.METRICS_TOKEN,
     trustProxy: process.env.TRUST_PROXY,
