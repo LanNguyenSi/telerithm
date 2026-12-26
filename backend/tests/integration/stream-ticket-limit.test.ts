@@ -10,6 +10,8 @@ import supertest from "supertest";
 
 vi.mock("../../src/ingestion/ingestion-service.js", () => ({
   IngestBatchTooLargeError: class IngestBatchTooLargeError extends Error {},
+  SourceNotFoundError: class SourceNotFoundError extends Error {},
+  IngestContentRejectedError: class IngestContentRejectedError extends Error {},
   IngestionService: class {
     events = { on: vi.fn(), off: vi.fn(), emit: vi.fn() };
     ingest = vi.fn();

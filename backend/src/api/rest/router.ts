@@ -1,7 +1,12 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response, type NextFunction, Router } from "express";
 import rateLimit, { ipKeyGenerator, type RateLimitInfo } from "express-rate-limit";
-import { IngestionService, IngestBatchTooLargeError } from "../../ingestion/ingestion-service.js";
+import {
+  IngestionService,
+  IngestBatchTooLargeError,
+  IngestContentRejectedError,
+  SourceNotFoundError,
+} from "../../ingestion/ingestion-service.js";
 import { LogRepository } from "../../repositories/log-repository.js";
 import { AlertService } from "../../services/alert/alert-service.js";
 import { DashboardService } from "../../services/dashboard/dashboard-service.js";
@@ -435,6 +440,48 @@ async function answerSyncOrAsync<T extends object>(
 }
 
 // 2.5 — API-Key authentication middleware for ingest endpoints
+
+// How long the ingest routes ask a shipper to wait before sending a batch
+// again after a temporary failure. The shipped Fluentd configuration retries
+// 429 and 503 only, so a storage failure must be answered 503, never 500,
+// and a fixed small number is honest: the server cannot predict when the
+// store is back. Documented in docs/api.md ("Ingest request bodies").
+const INGEST_RETRY_AFTER_SECONDS = 5;
+
+// The one error answer of both ingest routes and of the API-key lookup in
+// front of them: the batch cap is 413 (the limit message is ours and safe to
+// show), a source id that resolves to no row is 404, a batch whose content
+// ClickHouse rejects is 400 (its fixed text), everything else is a temporary
+// storage failure (Postgres or ClickHouse or their drivers) answered 503 with
+// Retry-After and a fixed text, so a log shipper sends the batch again. The
+// real error is only logged: no database, cache or driver text reaches the
+// response. Redis is not a cause here: the ingest's only Redis call is the
+// detached cache invalidation, whose failure never reaches this answer.
+function answerIngestFailure(res: Response, error: unknown): void {
+  if (error instanceof IngestBatchTooLargeError) {
+    res.status(413).json({ error: error.message });
+    return;
+  }
+  if (error instanceof SourceNotFoundError) {
+    res.status(404).json({ error: error.message });
+    return;
+  }
+  if (error instanceof IngestContentRejectedError) {
+    // The content can never be stored, so 400 (never retried by the shipped
+    // shipper config): resending the same bytes can only fail again. Log only
+    // the class, code and type: the server message quotes the rejected row.
+    log.warn(
+      { errorName: error.name, code: error.code, type: error.type },
+      "Ingest rejected: batch content cannot be stored",
+    );
+    res.status(400).json({ error: "The batch content cannot be stored and must not be resent unchanged" });
+    return;
+  }
+  log.error({ err: error }, "Ingest failed: storage unavailable");
+  res.setHeader("Retry-After", String(INGEST_RETRY_AFTER_SECONDS));
+  res.status(503).json({ error: "Ingest is temporarily unavailable, try again later" });
+}
+
 async function authenticateApiKey(req: Request, res: Response, next: NextFunction) {
   const apiKey = req.header("X-API-Key");
   if (!apiKey) {
@@ -444,7 +491,18 @@ async function authenticateApiKey(req: Request, res: Response, next: NextFunctio
 
   // Only the SHA-256 of a key is stored, so the presented key is hashed before
   // the lookup. The stored hash itself is therefore not a working key.
-  const source = await prisma.logSource.findUnique({ where: { apiKeyHash: hashValue(apiKey) } });
+  // The lookup itself is a database call: when it fails the caller cannot be
+  // called wrong (a 403 would tell a shipper to fix credentials that may be
+  // fine), so the failure gets the same logged 503 as a storage failure
+  // during the ingest; unhandled it would also leave the request hanging,
+  // because this middleware runs outside asyncHandler.
+  let source: Awaited<ReturnType<typeof prisma.logSource.findUnique>> | null;
+  try {
+    source = await prisma.logSource.findUnique({ where: { apiKeyHash: hashValue(apiKey) } });
+  } catch (error) {
+    answerIngestFailure(res, error);
+    return;
+  }
   if (!source) {
     res.status(403).json({ error: "Invalid API key" });
     return;
@@ -840,11 +898,7 @@ apiRouter.post(
       const response = await ingestionService.ingest(String(req.params.sourceId), parsed.data);
       res.status(202).json(response);
     } catch (error) {
-      if (error instanceof IngestBatchTooLargeError) {
-        res.status(413).json({ error: error.message });
-        return;
-      }
-      res.status(404).json({ error: error instanceof Error ? error.message : "Ingest failed" });
+      answerIngestFailure(res, error);
     }
   }),
 );
@@ -890,11 +944,7 @@ apiRouter.post(
       res.status(202).json(response);
     } catch (error) {
       // A line that holds a JSON array expands past the cap in the service.
-      if (error instanceof IngestBatchTooLargeError) {
-        res.status(413).json({ error: error.message });
-        return;
-      }
-      res.status(404).json({ error: error instanceof Error ? error.message : "Ingest failed" });
+      answerIngestFailure(res, error);
     }
   }),
 );
