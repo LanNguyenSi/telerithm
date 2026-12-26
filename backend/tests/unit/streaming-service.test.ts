@@ -13,7 +13,8 @@ function fakeRes() {
   return Object.assign(new EventEmitter(), {
     setHeader: vi.fn(),
     flushHeaders: vi.fn(),
-    write: vi.fn(),
+    // Takes every write at once, as a connection with a reader that keeps up.
+    write: vi.fn((_chunk: unknown, done: () => void) => queueMicrotask(done)),
     end: vi.fn(),
     destroy: vi.fn(),
   });
@@ -341,7 +342,7 @@ describe("StreamingService unsent data per connection", () => {
   function slowRes() {
     const held: Array<(error?: Error) => void> = [];
     const res = fakeRes();
-    res.write.mockImplementation((_chunk: string, done: (error?: Error) => void) => held.push(done));
+    res.write.mockImplementation((_chunk: unknown, done: (error?: Error) => void) => void held.push(done));
     // Bounded, so a service that never stops writing fails instead of hanging.
     const take = (writes = 10_000, error?: Error) => {
       for (let i = 0; i < writes && held.length > 0; i++) held.shift()!(error);
@@ -362,26 +363,54 @@ describe("StreamingService unsent data per connection", () => {
     return res;
   }
 
-  it("drops events above the limit, reports their number once and then delivers again", () => {
-    const res = openStalled();
+  it.each([
+    { characters: "one-byte", message: MESSAGE },
+    // Three bytes and one string length unit each: about 64 KiB an event too.
+    { characters: "multibyte", message: "€".repeat(22 * 1024) },
+  ])(
+    "holds up to the limit in bytes, reports the drops once and delivers again ($characters)",
+    ({ message }) => {
+      const res = slowRes();
+      service.subscribe("t1", asRes(res));
 
-    res.take();
+      // Twice: the second time shows that what was taken no longer counts.
+      for (let time = 0; time < 2; time++) {
+        res.write.mockClear();
+        emit(EVENTS, message);
+        res.take();
 
-    const sent = chunks(res);
-    const delivered = written(res, "event: log:new\n");
-    const bytes = sent.reduce((sum, chunk) => sum + Buffer.byteLength(chunk), 0);
-    expect(delivered).toBeGreaterThan(0);
-    expect(delivered).toBeLessThan(EVENTS);
-    // At most the limit plus one event, plus the notice written after the drain.
-    expect(bytes).toBeLessThanOrEqual(LIMIT + Buffer.byteLength(MESSAGE) + 1024);
-    expect(written(res, "event: dropped\n")).toBe(1);
-    expect(sent.slice(-2)).toEqual(["event: dropped\n", `data: {"count":${EVENTS - delivered}}\n\n`]);
+        const sent = chunks(res);
+        const delivered = written(res, "event: log:new\n");
+        const notice = ["event: dropped\n", `data: {"count":${EVENTS - delivered}}\n\n`];
+        const bytes = sent.slice(0, -2).reduce((sum, chunk) => sum + Buffer.byteLength(chunk), 0);
+        expect(delivered).toBeLessThan(EVENTS);
+        expect(written(res, "event: dropped\n")).toBe(1);
+        expect(sent.slice(-2)).toEqual(notice);
+        // At least the limit, and at most one event above it.
+        expect(bytes).toBeGreaterThan(LIMIT);
+        expect(bytes).toBeLessThanOrEqual(LIMIT + Buffer.byteLength(message) + 1024);
+      }
 
-    emit(1, "after");
-    res.take();
+      emit(1, "after");
+      res.take();
 
-    expect(chunks(res).at(-1)).toContain('"message":"after"');
-    expect(written(res, "event: dropped\n")).toBe(1);
+      expect(chunks(res).at(-1)).toContain('"message":"after"');
+    },
+  );
+
+  it("destroys, not ends, when the re-check fails while data is unsent", async () => {
+    const res = slowRes();
+    service.subscribe("t1", asRes(res), undefined, vi.fn().mockResolvedValue(false), {
+      userId: "u1",
+      max: 1,
+    });
+    emit(1);
+
+    await vi.advanceTimersByTimeAsync(15000);
+
+    expect(res.destroy).toHaveBeenCalledTimes(1);
+    expect(res.end).not.toHaveBeenCalled();
+    expect(service.activeStreamsFor("u1")).toBe(0);
   });
 
   it("loses nothing of a batch of 1000 entries below the limit, even before the reader takes any of it", () => {

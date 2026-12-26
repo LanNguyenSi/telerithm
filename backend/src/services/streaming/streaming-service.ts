@@ -23,9 +23,10 @@ type StreamLimit = { userId: string; max: number };
 // one connection holds at most this much plus one event.
 const MAX_UNSENT_BYTES = 4 * 1024 * 1024;
 
-// How much of that is handed to the response at a time; the rest waits here.
-// A whole ingest batch handed over at once is one socket write, which reports
-// nothing until all of it is sent, so a slow reader would look stalled.
+// How much of that is handed to the response at a time, and the largest single
+// write; the rest waits here. A socket write reports nothing until all of it is
+// sent, so a whole ingest batch or one large event handed over at once would
+// make a slow reader look stalled.
 const WRITE_AHEAD_BYTES = 64 * 1024;
 
 export class StreamingService {
@@ -103,9 +104,12 @@ export class StreamingService {
     activeConnections.inc();
 
     let closed = false;
-    // Lines accepted for this connection and not handed to `res` yet.
-    const queued: string[] = [];
-    // Bytes accepted and not taken yet: the queued lines and the ones `res`
+    // Slices accepted for this connection and not handed to `res` yet: added to
+    // `incoming`, taken from the end of `outgoing`, its reversed predecessor.
+    // `shift()` on one array would copy the whole backlog on every call.
+    let incoming: Buffer[] = [];
+    let outgoing: Buffer[] = [];
+    // Bytes accepted and not taken yet: the queued slices and the ones `res`
     // holds (`handedOver`), until the callback of their write.
     let unsent = 0;
     let handedOver = 0;
@@ -113,17 +117,27 @@ export class StreamingService {
     // Above the limit at the last heartbeat and nothing taken since.
     let stalled = false;
 
+    const nextSlice = (): Buffer | undefined => {
+      if (outgoing.length === 0) {
+        outgoing = incoming.reverse();
+        incoming = [];
+      }
+      return outgoing.pop();
+    };
+
     const flush = () => {
-      while (handedOver < WRITE_AHEAD_BYTES && queued.length > 0) {
-        const line = queued.shift() as string;
-        const bytes = Buffer.byteLength(line);
-        handedOver += bytes;
-        res.write(line, (error) => {
+      while (handedOver < WRITE_AHEAD_BYTES) {
+        const slice = nextSlice();
+        if (slice === undefined) {
+          return;
+        }
+        handedOver += slice.length;
+        res.write(slice, (error) => {
           if (error || closed) {
             return;
           }
-          handedOver -= bytes;
-          unsent -= bytes;
+          handedOver -= slice.length;
+          unsent -= slice.length;
           stalled = false;
           flush();
           reportDropped();
@@ -137,8 +151,12 @@ export class StreamingService {
         return false;
       }
       for (const line of [`event: ${event}\n`, `data: ${data}\n\n`]) {
-        queued.push(line);
-        unsent += Buffer.byteLength(line);
+        const bytes = Buffer.from(line);
+        unsent += bytes.length;
+        for (let at = 0; at < bytes.length; at += WRITE_AHEAD_BYTES) {
+          // A copy, so the sent part of a large event can be freed.
+          incoming.push(Buffer.from(bytes.subarray(at, at + WRITE_AHEAD_BYTES)));
+        }
       }
       flush();
       return true;
@@ -189,7 +207,8 @@ export class StreamingService {
       }
       closed = true;
       // Write callbacks `res` still holds keep this scope alive.
-      queued.length = 0;
+      incoming = [];
+      outgoing = [];
       releaseSlot();
       activeConnections.dec();
       clearInterval(heartbeat);
@@ -203,8 +222,8 @@ export class StreamingService {
       }
     };
 
-    // For a reader that takes nothing: `end()` would wait behind the unread
-    // data and keep it in memory.
+    // For unsent data that may never be read: `end()` would wait behind it and
+    // keep it in memory.
     const disconnect = () => {
       if (release()) {
         res.destroy();
@@ -232,7 +251,13 @@ export class StreamingService {
             return;
           }
           if (!stillAllowed) {
-            close();
+            // `end()` would leave unsent data with a client that may never
+            // read it, after its slot is free.
+            if (unsent > 0) {
+              disconnect();
+            } else {
+              close();
+            }
             return;
           }
           ping();

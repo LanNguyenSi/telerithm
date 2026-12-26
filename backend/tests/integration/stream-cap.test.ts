@@ -420,39 +420,54 @@ describe("GET /api/v1/stream/logs unsent data", () => {
   }
 
   // More than the limit and the kernel buffers together hold.
-  async function fill() {
+  async function manyEvents() {
     for (let round = 0; round < 5; round++) {
       emit(100, 64 * 1024);
       await settle(100);
     }
   }
 
+  async function oneLargeEvent() {
+    emit(1, 9 * 1024 * 1024);
+    await settle(100);
+  }
+
   it.each([
-    { reader: "takes nothing", bytes: 0, gone: true },
-    { reader: "takes part of the backlog", bytes: 1.5 * 1024 * 1024, gone: false },
-  ])("after two heartbeats a reader that $reader is disconnected: $gone", async ({ bytes, gone }) => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const { client, socket } = await pausedClient();
-    try {
-      await fill();
+    { reader: "takes nothing", backlog: "many events", fill: manyEvents, bytes: 0, gone: true },
+    { reader: "takes part", backlog: "many events", fill: manyEvents, bytes: 1024 * 1024, gone: false },
+    {
+      reader: "takes part",
+      backlog: "one large event",
+      fill: oneLargeEvent,
+      bytes: 1024 * 1024,
+      gone: false,
+    },
+  ])(
+    "a reader that $reader of $backlog between heartbeats is disconnected: $gone",
+    async ({ fill, bytes, gone }) => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const { client, socket } = await pausedClient();
+      try {
+        await fill();
 
-      await vi.advanceTimersByTimeAsync(15000);
-      if (bytes > 0) await read(client, bytes);
-      await settle(200);
-      await vi.advanceTimersByTimeAsync(15000);
-      await settle(200);
+        for (let beat = 0; beat < 3; beat++) {
+          await vi.advanceTimersByTimeAsync(15000);
+          if (bytes > 0) await read(client, bytes);
+          await settle(200);
+        }
 
-      // `destroyed` with the peer not reading: the unsent data is let go.
-      expect(socket.destroyed).toBe(gone);
-      expect(gauge.open).toBe(gone ? 0 : 1);
-      expect(events.listenerCount("log:new")).toBe(gone ? 0 : 1);
-      if (gone) {
-        for (let i = 0; i < 3; i++) expect((await keep(byHeader("sess_a"))).status).toBe(200);
+        // `destroyed` with the peer not reading: the unsent data is let go.
+        expect(socket.destroyed).toBe(gone);
+        expect(gauge.open).toBe(gone ? 0 : 1);
+        expect(events.listenerCount("log:new")).toBe(gone ? 0 : 1);
+        if (gone) {
+          for (let i = 0; i < 3; i++) expect((await keep(byHeader("sess_a"))).status).toBe(200);
+        }
+      } finally {
+        client.destroy();
       }
-    } finally {
-      client.destroy();
-    }
-  });
+    },
+  );
 
   it("delivers a batch of 1000 entries below the limit in full to a reader that keeps up", async () => {
     const stream = await keep(byHeader("sess_a"));
