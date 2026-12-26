@@ -19,6 +19,15 @@ type Revalidate = () => Promise<boolean>;
 // (`config.maxStreamsPerUser`), which holds the only default.
 type StreamLimit = { userId: string; max: number };
 
+// Bytes a connection may hold unsent before further log events are dropped, so
+// one connection holds at most this much plus one event.
+const MAX_UNSENT_BYTES = 4 * 1024 * 1024;
+
+// How much of that is handed to the response at a time; the rest waits here.
+// A whole ingest batch handed over at once is one socket write, which reports
+// nothing until all of it is sent, so a slow reader would look stalled.
+const WRITE_AHEAD_BYTES = 64 * 1024;
+
 export class StreamingService {
   // Open streams per user id, in this process only. An entry exists only while
   // its count is above zero.
@@ -93,6 +102,55 @@ export class StreamingService {
 
     activeConnections.inc();
 
+    let closed = false;
+    // Lines accepted for this connection and not handed to `res` yet.
+    const queued: string[] = [];
+    // Bytes accepted and not taken yet: the queued lines and the ones `res`
+    // holds (`handedOver`), until the callback of their write.
+    let unsent = 0;
+    let handedOver = 0;
+    let dropped = 0;
+    // Above the limit at the last heartbeat and nothing taken since.
+    let stalled = false;
+
+    const flush = () => {
+      while (handedOver < WRITE_AHEAD_BYTES && queued.length > 0) {
+        const line = queued.shift() as string;
+        const bytes = Buffer.byteLength(line);
+        handedOver += bytes;
+        res.write(line, (error) => {
+          if (error || closed) {
+            return;
+          }
+          handedOver -= bytes;
+          unsent -= bytes;
+          stalled = false;
+          flush();
+          reportDropped();
+        });
+      }
+    };
+
+    // The only way onto the connection. False: over the limit, nothing added.
+    const send = (event: string, data: string): boolean => {
+      if (unsent > MAX_UNSENT_BYTES) {
+        return false;
+      }
+      for (const line of [`event: ${event}\n`, `data: ${data}\n\n`]) {
+        queued.push(line);
+        unsent += Buffer.byteLength(line);
+      }
+      flush();
+      return true;
+    };
+
+    // Tells the reader about the gap, ahead of anything sent after it.
+    const reportDropped = () => {
+      if (dropped > 0 && send("dropped", JSON.stringify({ count: dropped }))) {
+        dropped = 0;
+      }
+    };
+
     const onLog = (log: LogEntry) => {
       if (log.teamId !== teamId) {
         return;
@@ -117,29 +175,55 @@ export class StreamingService {
         }
       }
 
-      res.write(`event: log:new\n`);
-      res.write(`data: ${JSON.stringify(log)}\n\n`);
+      if (!send("log:new", JSON.stringify(log))) {
+        dropped += 1;
+      }
     };
 
     this.events.on("log:new", onLog);
 
-    let closed = false;
-    const close = () => {
+    // False when the stream was closed before.
+    const release = (): boolean => {
       if (closed) {
-        return;
+        return false;
       }
       closed = true;
+      // Write callbacks `res` still holds keep this scope alive.
+      queued.length = 0;
       releaseSlot();
       activeConnections.dec();
       clearInterval(heartbeat);
       this.events.off("log:new", onLog);
-      res.end();
+      return true;
     };
 
+    const close = () => {
+      if (release()) {
+        res.end();
+      }
+    };
+
+    // For a reader that takes nothing: `end()` would wait behind the unread
+    // data and keep it in memory.
+    const disconnect = () => {
+      if (release()) {
+        res.destroy();
+      }
+    };
+
+    const ping = () => send("ping", "{}");
+
     const heartbeat = setInterval(() => {
+      // Ahead of the re-check, so a slow database does not delay it.
+      if (unsent > MAX_UNSENT_BYTES) {
+        if (stalled) {
+          disconnect();
+          return;
+        }
+        stalled = true;
+      }
       if (!revalidate) {
-        res.write(`event: ping\n`);
-        res.write(`data: {}\n\n`);
+        ping();
         return;
       }
       revalidate().then(
@@ -151,14 +235,12 @@ export class StreamingService {
             close();
             return;
           }
-          res.write(`event: ping\n`);
-          res.write(`data: {}\n\n`);
+          ping();
         },
         () => {
           // Lookup failed: not a verdict. Keep the stream, try again next beat.
           if (!closed) {
-            res.write(`event: ping\n`);
-            res.write(`data: {}\n\n`);
+            ping();
           }
         },
       );
