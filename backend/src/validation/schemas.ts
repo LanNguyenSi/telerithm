@@ -302,17 +302,82 @@ const subscriptionChannelSchema = z
   .enum(["EMAIL", "WEBHOOK", "SLACK", "MSTEAMS"])
   .refine((channel) => channel !== "EMAIL", { message: EMAIL_CHANNEL_UNSUPPORTED_MESSAGE });
 
-export const createSubscriptionSchema = z.object({
-  teamId: z.string().min(1),
-  ruleId: z.string().optional(),
-  channel: subscriptionChannelSchema,
-  config: z.record(z.string(), z.unknown()),
-  severities: z.array(z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW"])).optional(),
+// The channel decides which config keys exist and how long their values may
+// be. Every value is a string: a URL at most 2048 characters, the signing
+// secret at most 256, the EMAIL address at most 320 (the practical bound for
+// one address; no other email field is length-capped). Unknown keys, other
+// value types and longer strings answer 400. The rules cover writes only: a
+// row stored before them keeps its keys and is still delivered, because the
+// dispatcher reads only the keys of its channel.
+export const SUBSCRIPTION_CONFIG_MAX_URL_LENGTH = 2048;
+export const SUBSCRIPTION_CONFIG_MAX_SECRET_LENGTH = 256;
+export const SUBSCRIPTION_CONFIG_MAX_EMAIL_LENGTH = 320;
+
+const SUBSCRIPTION_CONFIG_KEYS_BY_CHANNEL: Record<string, readonly string[]> = {
+  WEBHOOK: ["url", "secret"],
+  SLACK: ["webhook_url"],
+  MSTEAMS: ["webhook_url"],
+  EMAIL: ["email"],
+};
+
+const SUBSCRIPTION_CONFIG_KEYS = [...new Set(Object.values(SUBSCRIPTION_CONFIG_KEYS_BY_CHANNEL).flat())];
+
+const SUBSCRIPTION_CONFIG_MAX_LENGTH: Record<string, number> = {
+  url: SUBSCRIPTION_CONFIG_MAX_URL_LENGTH,
+  webhook_url: SUBSCRIPTION_CONFIG_MAX_URL_LENGTH,
+  secret: SUBSCRIPTION_CONFIG_MAX_SECRET_LENGTH,
+  email: SUBSCRIPTION_CONFIG_MAX_EMAIL_LENGTH,
+};
+
+// One error string for the first rule the config breaks, or null when it holds.
+// Without a channel only the rules that hold for every channel are checked: a
+// PUT that carries a config but no channel does not know the stored channel yet,
+// so the route checks the config it will store against the channel it resolves.
+export function subscriptionConfigError(
+  channel: string | undefined,
+  config: Record<string, unknown>,
+): string | null {
+  const channelKeys = channel === undefined ? undefined : SUBSCRIPTION_CONFIG_KEYS_BY_CHANNEL[channel];
+  const allowed = channelKeys ?? SUBSCRIPTION_CONFIG_KEYS;
+  for (const [key, value] of Object.entries(config)) {
+    if (!allowed.includes(key)) {
+      const where = channel === undefined ? "" : ` for channel ${channel}`;
+      return `Unknown subscription config key "${key}"${where}; allowed keys: ${allowed.join(", ")}`;
+    }
+    if (typeof value !== "string") {
+      return `The subscription config key "${key}" must be a string`;
+    }
+    const max = SUBSCRIPTION_CONFIG_MAX_LENGTH[key];
+    if (max !== undefined && value.length > max) {
+      return `The subscription config key "${key}" must be at most ${max} characters`;
+    }
+  }
+  return null;
+}
+
+// The PUT body can only be checked without the channel (the create schema below
+// checks its config against the channel in the same body).
+const subscriptionConfigSchema = z.record(z.string(), z.unknown()).superRefine((config, ctx) => {
+  const error = subscriptionConfigError(undefined, config);
+  if (error !== null) ctx.addIssue({ code: z.ZodIssueCode.custom, message: error });
 });
+
+export const createSubscriptionSchema = z
+  .object({
+    teamId: z.string().min(1),
+    ruleId: z.string().optional(),
+    channel: subscriptionChannelSchema,
+    config: z.record(z.string(), z.unknown()),
+    severities: z.array(z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW"])).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const error = subscriptionConfigError(data.channel, data.config);
+    if (error !== null) ctx.addIssue({ code: z.ZodIssueCode.custom, message: error, path: ["config"] });
+  });
 
 export const updateSubscriptionSchema = z.object({
   channel: subscriptionChannelSchema.optional(),
-  config: z.record(z.string(), z.unknown()).optional(),
+  config: subscriptionConfigSchema.optional(),
   severities: z.array(z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW"])).optional(),
   enabled: z.boolean().optional(),
 });

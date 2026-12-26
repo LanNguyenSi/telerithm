@@ -6,6 +6,13 @@ vi.mock("../../src/logger.js", () => ({
   createChildLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 
+// SubscriptionService.create reads the per-user per-team cap from the config
+// module; this file covers the reads, so a bare mock is enough (the cap itself
+// is tested through POST /subscriptions).
+vi.mock("../../src/config/index.js", () => ({
+  config: { subscriptionsMaxPerUserPerTeam: 20 },
+}));
+
 vi.mock("../../src/repositories/prisma.js", () => ({
   prisma: { alertSubscription: { findMany } },
 }));
