@@ -97,6 +97,8 @@ Leave `OPENAI_API_KEY` unset. The NLQ endpoint still works; it falls back to `tr
 
 All logs arrive over HTTP at `POST /api/v1/ingest/:sourceId` with the source's `X-API-Key`. The body is `{ "logs": [...] }` or the bare array; each entry is an object (`timestamp`, `level`, `service`, `host`, `message`, `fields`) or a raw string. `POST /api/v1/ingest/:sourceId/raw` takes a `text/plain` body with one log line per line ([api.md](api.md#ingest-request-bodies)). Raw strings in RFC 5424 or RFC 3164 syslog, JSON or plain text are parsed, using the optional `format` field or auto-detection (`backend/src/validation/schemas.ts`, `backend/src/parser/log-parser.ts`).
 
+An entry whose timestamp lies more than 24 hours in the future or more than 30 days in the past at the moment it arrives is stored at that moment and keeps its own timestamp in `fields.original_timestamp`; it still counts as accepted, so the sender is told nothing. This is what a sender with a wrong clock and a backfill of logs older than the 30-day retention both run into: their logs are searchable, counted in alert windows and expiring from the time they arrive, not from the time they were written. An RFC 3164 line names no year: it is read with the current UTC year, or with the previous year when that reading would come more than 24 hours in the future ([api.md](api.md#ingest-request-bodies) states the window in full).
+
 A source's type (`HTTP`, `SYSLOG_UDP`, `SYSLOG_TCP`, `FILEBEAT`, `DOCKER`, `CLOUDWATCH`, from `backend/src/types/domain.ts`) is a label stored on the source. It does not change how logs arrive; the backend listens only on HTTP.
 
 Senders that ship with the repository:

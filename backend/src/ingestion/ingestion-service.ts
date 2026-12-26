@@ -3,7 +3,7 @@ import { ClickHouseError } from "@clickhouse/client";
 import type { IngestRequestPayload, IngestResponse, LogEntry } from "../types/domain.js";
 import { LogRepository } from "../repositories/log-repository.js";
 import { TeamService } from "../services/team/team-service.js";
-import { LogParser } from "../parser/log-parser.js";
+import { LogParser, MAX_FUTURE_SKEW_MS } from "../parser/log-parser.js";
 import { IssueService } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
 import { createChildLogger } from "../logger.js";
@@ -59,6 +59,29 @@ export class IngestContentRejectedError extends Error {
   }
 }
 
+// The past edge of the ingest time window. An entry further back than this at
+// ingest time would be stored older than the 30-day retention of the logs
+// table, so it is stored at the batch's receive time instead. The future edge
+// is the parser's MAX_FUTURE_SKEW_MS, shared because the RFC 3164 year is
+// chosen against it; together they hold one batch within 31 days, so the
+// partitions of one insert stay under ClickHouse's parts limit (code 252).
+const PAST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+// The field that keeps the timestamp a replaced entry carried.
+const ORIGINAL_TIMESTAMP_FIELD = "original_timestamp";
+
+// A timestamp that does not parse has no ISO form, so its text is kept as it
+// came, cut to this many characters.
+const ORIGINAL_TIMESTAMP_MAX_CHARS = 100;
+
+// The value kept for a replaced entry: the parsed instant as an ISO string, or
+// the text as sent when the timestamp is no date. A Date that has a time value
+// always has an ISO form, so these two cases are the whole input space.
+function keptTimestamp(parsed: Date, sent: string): string {
+  if (Number.isNaN(parsed.getTime())) return sent.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS);
+  return parsed.toISOString();
+}
+
 export class IngestionService {
   readonly events = new EventEmitter();
   private readonly parser = new LogParser();
@@ -110,6 +133,37 @@ export class IngestionService {
     // before anything is written or tracked.
     if (accepted.length > MAX_INGEST_BATCH) {
       throw new IngestBatchTooLargeError(MAX_INGEST_BATCH);
+    }
+
+    // The ingest time window, in one pass over the accepted entries, after the
+    // batch cap and before anything is written, emitted or tracked: an entry
+    // whose timestamp lies further than MAX_FUTURE_SKEW_MS ahead of or
+    // PAST_WINDOW_MS behind the batch's receive time is stored at that receive
+    // time, and the value it carried goes to `fields.original_timestamp`. The
+    // receive time is read once here, so the replaced entries of one batch all
+    // carry the same timestamp. A field of that name the sender sent is kept as
+    // sent, and a `fields` that is not a plain object (a JSON array, which
+    // storage already refuses for its own reason) is left as it is, so nothing
+    // here turns an accepted entry into a new failure. A replaced entry stays
+    // accepted and adds nothing to `errors`. The caller's own `fields` object is
+    // never written to: the entry gets a copy with the one key added.
+    const receivedAt = new Date();
+    const receiveTime = receivedAt.toISOString();
+    const oldestAcceptedMs = receivedAt.getTime() - PAST_WINDOW_MS;
+    const newestAcceptedMs = receivedAt.getTime() + MAX_FUTURE_SKEW_MS;
+    for (const entry of accepted) {
+      const sent = entry.timestamp;
+      const parsed = new Date(sent);
+      const sentMs = parsed.getTime();
+      if (!Number.isNaN(sentMs) && sentMs >= oldestAcceptedMs && sentMs <= newestAcceptedMs) {
+        continue;
+      }
+      entry.timestamp = receiveTime;
+      const fields: unknown = entry.fields;
+      if (typeof fields !== "object" || fields === null || Array.isArray(fields)) continue;
+      const carried = fields as Record<string, string | number | boolean>;
+      if (ORIGINAL_TIMESTAMP_FIELD in carried) continue;
+      entry.fields = { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: keptTimestamp(parsed, sent) };
     }
 
     if (accepted.length > 0) {

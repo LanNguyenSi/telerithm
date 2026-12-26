@@ -4,6 +4,41 @@ import { generateLogId } from "../utils/id.js";
 const RFC3164_PATTERN = /^<\d+>([A-Z][a-z]{2}\s+\d+\s[\d:]+)\s(\S+)\s([^:]+):\s?(.*)$/;
 const RFC5424_PATTERN = /^<\d+>1\s([^\s]+)\s([^\s]+)\s([^\s]+)\s([^\s]+)\s([^\s]+)\s-?\s?(.*)$/;
 
+// How far ahead of the receive time an accepted timestamp may lie. The parser
+// needs it because an RFC 3164 line carries no year: read with the current
+// year, a line that would come more than this far in the future is from the
+// previous year. IngestionService.ingest applies the same bound to every
+// accepted entry as the future edge of its time window.
+export const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
+
+// A timestamp that does not parse stays the text it came as instead of
+// throwing: IngestionService.ingest recognises a value it cannot read, stores
+// the entry at the batch's receive time and keeps that text for it.
+function isoOrText(value: unknown): string {
+  if (typeof value !== "string") return new Date().toISOString();
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toISOString();
+}
+
+// RFC 3164 names no year, and the line is read as UTC, so the year is the UTC
+// year of the receive time. A reading more than MAX_FUTURE_SKEW_MS ahead of
+// that time cannot be this year's, so the line is read with the previous year
+// instead. That year may not have the day the line names (29 February); Date
+// reads such a day as the next one, which stays a valid instant. A reading
+// that is still no valid date stays the line's own text, which
+// IngestionService.ingest stores at the receive time.
+function rfc3164Timestamp(stamp: string, now: Date): string {
+  const year = now.getUTCFullYear();
+  const thisYear = new Date(`${year} ${stamp} UTC`);
+  if (!Number.isNaN(thisYear.getTime()) && thisYear.getTime() - now.getTime() > MAX_FUTURE_SKEW_MS) {
+    const previousYear = new Date(`${year - 1} ${stamp} UTC`);
+    if (!Number.isNaN(previousYear.getTime())) {
+      return previousYear.toISOString();
+    }
+  }
+  return Number.isNaN(thisYear.getTime()) ? stamp : thisYear.toISOString();
+}
+
 function normalizeLevel(input?: string): LogLevel {
   const value = (input ?? "info").toLowerCase();
   if (["debug", "info", "warn", "error", "fatal"].includes(value)) {
@@ -55,9 +90,7 @@ export class LogParser {
         id: generateLogId(),
         teamId,
         sourceId,
-        timestamp: new Date(
-          typeof record.timestamp === "string" ? record.timestamp : Date.now(),
-        ).toISOString(),
+        timestamp: isoOrText(record.timestamp),
         level: normalizeLevel(typeof record.level === "string" ? record.level : undefined),
         service: typeof record.service === "string" ? record.service : "unknown",
         host: typeof record.host === "string" ? record.host : "unknown",
@@ -80,7 +113,7 @@ export class LogParser {
       id: generateLogId(),
       teamId,
       sourceId,
-      timestamp: new Date(`${new Date().getFullYear()} ${timestamp} UTC`).toISOString(),
+      timestamp: rfc3164Timestamp(timestamp, new Date()),
       level: normalizeLevel(message),
       service,
       host,
@@ -99,7 +132,7 @@ export class LogParser {
       id: generateLogId(),
       teamId,
       sourceId,
-      timestamp: new Date(timestamp).toISOString(),
+      timestamp: isoOrText(timestamp),
       level: normalizeLevel(message),
       service: appName,
       host,

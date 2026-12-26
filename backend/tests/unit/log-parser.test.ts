@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LogParser } from "../../src/parser/log-parser.js";
+import type { LogFormat } from "../../src/types/domain.js";
 
 describe("LogParser", () => {
   const parser = new LogParser();
@@ -199,5 +200,110 @@ describe("LogParser — normalizeLevel edge cases", () => {
     const json = JSON.stringify({ message: "test", level: "unknown-level" });
     const [entry] = parser.parseRaw(json, "json", "t1", "s1");
     expect(entry.level).toBe("info");
+  });
+});
+
+describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
+  const parser = new LogParser();
+
+  beforeEach(() => {
+    // Only Date is faked: nothing here waits on a timer.
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // An RFC 3164 line names no year, so it is read as UTC with the current UTC
+  // year, and with the previous year when that reading would come more than
+  // 24 hours after the receive time. Each row is the regression it catches:
+  // the year rule itself, its boundary one millisecond off, and a previous
+  // year without 29 February (that day is then read as the following one, so
+  // the line stays a valid date and is never dropped).
+  it.each([
+    {
+      name: "keeps the current year for a line already in the past",
+      now: "2026-06-15T12:00:00.000Z",
+      stamp: "Jan 01 00:00:00",
+      expected: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      name: "keeps the current year exactly 24 hours ahead",
+      now: "2026-06-15T12:00:00.000Z",
+      stamp: "Jun 16 12:00:00",
+      expected: "2026-06-16T12:00:00.000Z",
+    },
+    {
+      name: "takes the previous year 24 hours and 1 millisecond ahead",
+      now: "2026-06-15T12:00:00.000Z",
+      stamp: "Jun 16 12:00:01",
+      expected: "2025-06-16T12:00:01.000Z",
+    },
+    {
+      name: "takes the previous year across the turn of the year",
+      now: "2027-01-02T00:00:00.000Z",
+      stamp: "Dec 31 23:00:00",
+      expected: "2026-12-31T23:00:00.000Z",
+    },
+    {
+      name: "reads 29 February ahead of a leap year with the previous year, which lacks that day",
+      now: "2028-01-15T00:00:00.000Z",
+      stamp: "Feb 29 12:00:00",
+      expected: "2027-03-01T12:00:00.000Z",
+    },
+    {
+      name: "reads 29 February of a non-leap current year as the next day of the previous year",
+      now: "2027-01-15T00:00:00.000Z",
+      stamp: "Feb 29 12:00:00",
+      expected: "2026-03-01T12:00:00.000Z",
+    },
+  ])("$name", ({ now, stamp, expected }) => {
+    vi.setSystemTime(new Date(now));
+    const [entry] = parser.parseRaw(`<34>${stamp} mymachine su: msg`, "syslog_rfc3164", "t1", "s1");
+    expect(entry.timestamp).toBe(expected);
+  });
+
+  it("fills the year from UTC, not from the local zone of the server", () => {
+    // UTC+14: at this instant the local year is already 2027 while the UTC
+    // year is still 2026. The line is read as UTC, so 2026 is its year (with
+    // the local one the line would come 30 minutes into the future).
+    const savedZone = process.env.TZ;
+    process.env.TZ = "Pacific/Kiritimati";
+    try {
+      vi.setSystemTime(new Date("2026-12-31T23:30:00.000Z"));
+      const [entry] = parser.parseRaw("<34>Jan 01 00:00:00 mymachine su: msg", "syslog_rfc3164", "t1", "s1");
+      expect(entry.timestamp).toBe("2026-01-01T00:00:00.000Z");
+    } finally {
+      if (savedZone === undefined) delete process.env.TZ;
+      else process.env.TZ = savedZone;
+    }
+  });
+
+  // A timestamp the parser cannot read stays the text it came as instead of
+  // throwing, so the entry is still accepted and the ingest time window stores
+  // it at the receive time. Catches: a parse throw that drops the entry.
+  it.each([
+    {
+      name: "RFC 3164",
+      format: "syslog_rfc3164" as LogFormat,
+      raw: "<34>Xyz 99 12:00:00 mymachine su: msg",
+      expected: "Xyz 99 12:00:00",
+    },
+    {
+      name: "RFC 5424",
+      format: "syslog_rfc5424" as LogFormat,
+      raw: "<165>1 2003-13-45T99:99:99Z mymachine evntslog - ID47 - msg",
+      expected: "2003-13-45T99:99:99Z",
+    },
+    {
+      name: "JSON with a year outside 0000 to 9999",
+      format: "json" as LogFormat,
+      raw: JSON.stringify({ message: "x", timestamp: "99999-01-01T00:00:00Z" }),
+      expected: "99999-01-01T00:00:00Z",
+    },
+  ])("keeps a $name timestamp that is no date as its text", ({ format, raw, expected }) => {
+    const [entry] = parser.parseRaw(raw, format, "t1", "s1");
+    expect(entry.timestamp).toBe(expected);
   });
 });
