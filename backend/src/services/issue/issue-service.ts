@@ -1,4 +1,5 @@
-import { Prisma, type IssueStatus } from "@prisma/client";
+import type { IssueStatus } from "@prisma/client";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { prisma } from "../../repositories/prisma.js";
 import { computeFingerprint, normalizeMessage } from "../ingestion/fingerprint.js";
 import { createChildLogger } from "../../logger.js";
@@ -24,6 +25,9 @@ export function cutShortText(text: string, maxChars: number = SHORT_TEXT_MAX_CHA
 // Issues with a lastSeen older than this are deleted by the expiry worker
 // (issue-expiry-worker.ts), except issues that are assigned or IGNORED.
 export const ISSUE_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+
+// How much message text is fingerprinted before the event loop gets a turn.
+const MAX_CHARS_PER_TURN = 256 * 1024;
 
 // One error or fatal entry of a batch as trackErrors needs it.
 export interface IssueErrorInput {
@@ -66,7 +70,14 @@ export class IssueService {
     // Group the batch by fingerprint: the occurrence count and the level,
     // service and title of the first entry that carried it.
     const groups = new Map<string, { occurrences: number; level: string; service: string; title: string }>();
+    let unyielded = 0;
     for (const entry of errors) {
+      // Fingerprints of long messages take time; let other requests run.
+      unyielded += entry.message.length;
+      if (unyielded > MAX_CHARS_PER_TURN) {
+        unyielded = 0;
+        await nextTurn();
+      }
       const fingerprint = computeFingerprint(entry.level, entry.service, entry.message);
       const seen = groups.get(fingerprint);
       if (seen) {
@@ -118,9 +129,14 @@ export class IssueService {
       // and no further statement runs.
       if (!teamFull) {
         try {
-          // take bounds the count: a team far over the limit is still answered
-          // by a bounded read, not a scan of every row.
-          const owned = await prisma.issue.count({ where: { teamId }, take: config.issuesMaxPerTeam });
+          // take bounds the count for a team far over the limit. Prisma orders
+          // a count with take, by id unless told otherwise, which would sort
+          // all rows of the team; by fingerprint it walks the unique index.
+          const owned = await prisma.issue.count({
+            where: { teamId },
+            orderBy: { fingerprint: "asc" },
+            take: config.issuesMaxPerTeam,
+          });
           if (owned >= config.issuesMaxPerTeam) teamFull = true;
         } catch (err) {
           log.error({ err, teamId, fingerprint }, "Failed to count team issues");
@@ -133,33 +149,29 @@ export class IssueService {
       }
 
       try {
-        await prisma.issue.create({
-          data: {
-            teamId,
-            fingerprint,
-            title: group.title,
-            level: group.level,
-            service: group.service,
-            status: "NEW",
-            firstSeen: now,
-            lastSeen: now,
-            eventCount: group.occurrences,
-          },
+        // Two batches can create the same new fingerprint at once: the one
+        // whose insert was skipped counts its occurrences on the other's row.
+        const { count: created } = await prisma.issue.createMany({
+          data: [
+            {
+              teamId,
+              fingerprint,
+              title: group.title,
+              level: group.level,
+              service: group.service,
+              status: "NEW",
+              firstSeen: now,
+              lastSeen: now,
+              eventCount: group.occurrences,
+            },
+          ],
+          skipDuplicates: true,
         });
+        if (created === 0 && !(await this.countOccurrence(teamId, fingerprint, now, group.occurrences))) {
+          log.error({ teamId, fingerprint }, "Failed to count occurrence on existing issue");
+        }
       } catch (err) {
-        // Two batches can create the same new fingerprint at once: the loser
-        // of the unique constraint counts its occurrences on the row the
-        // winner made.
-        if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2002") {
-          log.error({ err, teamId, fingerprint }, "Failed to create issue");
-          continue;
-        }
-        try {
-          const counted = await this.countOccurrence(teamId, fingerprint, now, group.occurrences);
-          if (!counted) log.error({ teamId, fingerprint }, "Failed to count occurrence on existing issue");
-        } catch (err2) {
-          log.error({ err: err2, teamId, fingerprint }, "Failed to count issue occurrence");
-        }
+        log.error({ err, teamId, fingerprint }, "Failed to create issue");
       }
     }
 

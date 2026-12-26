@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Prisma } from "@prisma/client";
 
-const { mockFindMany, mockUpdateMany, mockCount, mockCreate, mockDeleteMany, mockLogError, mockLogInfo } =
+const { mockFindMany, mockUpdateMany, mockCount, mockCreateMany, mockDeleteMany, mockLogError, mockLogInfo } =
   vi.hoisted(() => ({
     mockFindMany: vi.fn(),
     mockUpdateMany: vi.fn(),
     mockCount: vi.fn(),
-    mockCreate: vi.fn(),
+    mockCreateMany: vi.fn(),
     mockDeleteMany: vi.fn(),
     mockLogError: vi.fn(),
     mockLogInfo: vi.fn(),
@@ -32,7 +31,7 @@ vi.mock("../../src/repositories/prisma.js", () => ({
       findMany: mockFindMany,
       updateMany: mockUpdateMany,
       count: mockCount,
-      create: mockCreate,
+      createMany: mockCreateMany,
       deleteMany: mockDeleteMany,
     },
   },
@@ -46,13 +45,6 @@ const TEAM = "team-1";
 // these two are the shared stand-ins for "known" and "new".
 const KNOWN_FP = computeFingerprint("error", "api", "known boom");
 const NEW_FP = computeFingerprint("error", "api", "new boom");
-
-function p2002(): Prisma.PrismaClientKnownRequestError {
-  return new Prisma.PrismaClientKnownRequestError(
-    "Unique constraint failed on the fields: (`teamId`,`fingerprint`)",
-    { code: "P2002", clientVersion: "6.19.0", meta: { target: ["teamId", "fingerprint"] } },
-  );
-}
 
 // The default stand-in: no fingerprint is known, both conditional updates
 // match nothing (so a fingerprint is treated as new), the team is well under
@@ -69,7 +61,7 @@ describe("IssueService.trackErrors", () => {
     mockFindMany.mockResolvedValue([]);
     mockUpdateMany.mockResolvedValue({ count: 0 });
     mockCount.mockResolvedValue(0);
-    mockCreate.mockResolvedValue({});
+    mockCreateMany.mockResolvedValue({ count: 1 });
     service = new IssueService();
   });
 
@@ -90,17 +82,20 @@ describe("IssueService.trackErrors", () => {
       select: { fingerprint: true },
     });
     expect(mockCount).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        teamId: TEAM,
-        fingerprint: computeFingerprint("error", "api", "boom"),
-        title: "boom",
-        level: "error",
-        service: "api",
-        status: "NEW",
-        eventCount: 3,
-      }),
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    expect(mockCreateMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          teamId: TEAM,
+          fingerprint: computeFingerprint("error", "api", "boom"),
+          title: "boom",
+          level: "error",
+          service: "api",
+          status: "NEW",
+          eventCount: 3,
+        }),
+      ],
+      skipDuplicates: true,
     });
   });
 
@@ -120,7 +115,7 @@ describe("IssueService.trackErrors", () => {
       data: { lastSeen: expect.any(Date), eventCount: { increment: 2 }, status: "ONGOING" },
     });
     expect(mockCount).not.toHaveBeenCalled();
-    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
   });
 
   // An IGNORED issue that occurs again keeps its status: the first update
@@ -134,6 +129,7 @@ describe("IssueService.trackErrors", () => {
 
     const result = await service.trackErrors(TEAM, [
       { level: "error", service: "api", message: "known boom" },
+      { level: "error", service: "api", message: "known boom" },
       { level: "error", service: "api", message: "new boom" },
     ]);
 
@@ -142,16 +138,20 @@ describe("IssueService.trackErrors", () => {
     expect(mockUpdateMany).toHaveBeenCalledTimes(2);
     expect(mockUpdateMany).toHaveBeenNthCalledWith(1, {
       where: { teamId: TEAM, fingerprint: KNOWN_FP, status: { not: "IGNORED" } },
-      data: { lastSeen: expect.any(Date), eventCount: { increment: 1 }, status: "ONGOING" },
+      data: { lastSeen: expect.any(Date), eventCount: { increment: 2 }, status: "ONGOING" },
     });
     expect(mockUpdateMany).toHaveBeenNthCalledWith(2, {
       where: { teamId: TEAM, fingerprint: KNOWN_FP },
-      data: { lastSeen: expect.any(Date), eventCount: { increment: 1 } },
+      data: { lastSeen: expect.any(Date), eventCount: { increment: 2 } },
     });
     // The new fingerprint hit the limit: bounded count, no create.
     expect(mockCount).toHaveBeenCalledTimes(1);
-    expect(mockCount).toHaveBeenCalledWith({ where: { teamId: TEAM }, take: 10 });
-    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockCount).toHaveBeenCalledWith({
+      where: { teamId: TEAM },
+      orderBy: { fingerprint: "asc" },
+      take: 10,
+    });
+    expect(mockCreateMany).not.toHaveBeenCalled();
   });
 
   const newFingerprint: Array<{ name: string; owned: number; expectCreated: boolean }> = [
@@ -167,16 +167,21 @@ describe("IssueService.trackErrors", () => {
 
     expect(mockCount).toHaveBeenCalledTimes(1);
     // A bounded count: a team far above the limit is not scanned row by row.
-    expect(mockCount).toHaveBeenCalledWith({ where: { teamId: TEAM }, take: 10 });
+    expect(mockCount).toHaveBeenCalledWith({
+      where: { teamId: TEAM },
+      orderBy: { fingerprint: "asc" },
+      take: 10,
+    });
     if (expectCreated) {
       expect(result).toEqual({ notRecorded: 0 });
-      expect(mockCreate).toHaveBeenCalledTimes(1);
-      expect(mockCreate).toHaveBeenCalledWith({
-        data: expect.objectContaining({ fingerprint: NEW_FP, status: "NEW", eventCount: 1 }),
+      expect(mockCreateMany).toHaveBeenCalledTimes(1);
+      expect(mockCreateMany).toHaveBeenCalledWith({
+        data: [expect.objectContaining({ fingerprint: NEW_FP, status: "NEW", eventCount: 1 })],
+        skipDuplicates: true,
       });
     } else {
       expect(result).toEqual({ notRecorded: 1 });
-      expect(mockCreate).not.toHaveBeenCalled();
+      expect(mockCreateMany).not.toHaveBeenCalled();
     }
   });
 
@@ -200,13 +205,16 @@ describe("IssueService.trackErrors", () => {
 
     expect(result).toEqual({ notRecorded: 5 });
     expect(mockFindMany).toHaveBeenCalledWith({
-      where: { teamId: TEAM, fingerprint: { in: expect.arrayContaining([computeFingerprint("error", "api", "boom a")]) } },
+      where: {
+        teamId: TEAM,
+        fingerprint: { in: expect.arrayContaining([computeFingerprint("error", "api", "boom a")]) },
+      },
       select: { fingerprint: true },
     });
     expect(mockFindMany).toHaveBeenCalledTimes(1);
     expect(mockCount).toHaveBeenCalledTimes(1);
     expect(mockUpdateMany).not.toHaveBeenCalled();
-    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
   });
 
   it("counts before every create, so a team one below the limit gets one of two new fingerprints", async () => {
@@ -219,7 +227,7 @@ describe("IssueService.trackErrors", () => {
     ]);
 
     expect(result).toEqual({ notRecorded: 2 });
-    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
   });
 
   // A failed update says nothing about whether the row exists, and a failed
@@ -247,9 +255,15 @@ describe("IssueService.trackErrors", () => {
     ]);
 
     expect(result).toEqual({ notRecorded: 0 });
-    expect(mockCreate).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ title: "good one" }) });
-    expect(mockLogError).toHaveBeenCalledWith(expect.objectContaining({ err: expect.any(Error), teamId: TEAM }), text);
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    expect(mockCreateMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ title: "good one" })],
+      skipDuplicates: true,
+    });
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error), teamId: TEAM }),
+      text,
+    );
   });
 
   // A batch with both a known and a new fingerprint: the known one costs one
@@ -274,9 +288,10 @@ describe("IssueService.trackErrors", () => {
       data: { lastSeen: expect.any(Date), eventCount: { increment: 2 }, status: "ONGOING" },
     });
     expect(mockCount).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledWith({
-      data: expect.objectContaining({ fingerprint: NEW_FP, eventCount: 1 }),
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    expect(mockCreateMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ fingerprint: NEW_FP, eventCount: 1 })],
+      skipDuplicates: true,
     });
   });
 
@@ -292,11 +307,14 @@ describe("IssueService.trackErrors", () => {
     expect(result).toEqual({ notRecorded: 0 });
     expect(mockUpdateMany).toHaveBeenCalledTimes(2);
     expect(mockCount).toHaveBeenCalledTimes(1);
-    expect(mockCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ fingerprint: NEW_FP }) });
+    expect(mockCreateMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ fingerprint: NEW_FP })],
+      skipDuplicates: true,
+    });
   });
 
   it("counts the occurrences on the existing row when a concurrent create wins the unique constraint", async () => {
-    mockCreate.mockRejectedValueOnce(p2002());
+    mockCreateMany.mockResolvedValueOnce({ count: 0 });
     mockUpdateMany.mockResolvedValueOnce({ count: 1 });
 
     const result = await service.trackErrors(TEAM, [
@@ -305,7 +323,7 @@ describe("IssueService.trackErrors", () => {
     ]);
 
     expect(result).toEqual({ notRecorded: 0 });
-    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
     expect(mockUpdateMany).toHaveBeenCalledTimes(1);
     expect(mockUpdateMany).toHaveBeenCalledWith({
       where: { teamId: TEAM, fingerprint: NEW_FP, status: { not: "IGNORED" } },
@@ -317,7 +335,7 @@ describe("IssueService.trackErrors", () => {
   // (both updates match nothing): the event is lost, so it must be logged, and
   // it must not be silently reported as recorded.
   it("logs the failure when the unique-constraint loser finds no row to count on", async () => {
-    mockCreate.mockRejectedValueOnce(p2002());
+    mockCreateMany.mockResolvedValueOnce({ count: 0 });
     mockUpdateMany.mockResolvedValue({ count: 0 });
 
     const result = await service.trackErrors(TEAM, [{ level: "error", service: "api", message: "new boom" }]);
@@ -330,7 +348,9 @@ describe("IssueService.trackErrors", () => {
   });
 
   it("logs a failing write of one fingerprint and records the others in the same batch", async () => {
-    mockCreate.mockRejectedValueOnce(new Error("postgres connection lost")).mockResolvedValueOnce({});
+    mockCreateMany
+      .mockRejectedValueOnce(new Error("postgres connection lost"))
+      .mockResolvedValueOnce({ count: 1 });
 
     const result = await service.trackErrors(TEAM, [
       { level: "error", service: "api", message: "bad one" },
@@ -338,7 +358,7 @@ describe("IssueService.trackErrors", () => {
     ]);
 
     expect(result).toEqual({ notRecorded: 0 });
-    expect(mockCreate).toHaveBeenCalledTimes(2);
+    expect(mockCreateMany).toHaveBeenCalledTimes(2);
     expect(mockLogError).toHaveBeenCalledWith(
       expect.objectContaining({ err: expect.any(Error), teamId: TEAM }),
       "Failed to create issue",
@@ -361,7 +381,24 @@ describe("IssueService.trackErrors", () => {
     );
     expect(mockUpdateMany).not.toHaveBeenCalled();
     expect(mockCount).not.toHaveBeenCalled();
-    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it("gives other work a turn while it fingerprints a batch of long messages", async () => {
+    const order: string[] = [];
+    mockFindMany.mockImplementationOnce(async () => {
+      order.push("read of known fingerprints");
+      return [];
+    });
+    setImmediate(() => order.push("other work"));
+
+    const long = "x".repeat(200_000);
+    await service.trackErrors(TEAM, [
+      { level: "error", service: "api", message: long },
+      { level: "error", service: "api", message: long },
+    ]);
+
+    expect(order).toEqual(["other work", "read of known fingerprints"]);
   });
 
   const titles: Array<{ name: string; message: string; title: string }> = [
@@ -383,7 +420,10 @@ describe("IssueService.trackErrors", () => {
     async ({ message, title }) => {
       await service.trackErrors(TEAM, [{ level: "error", service: "api", message }]);
 
-      expect(mockCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ title }) });
+      expect(mockCreateMany).toHaveBeenCalledWith({
+        data: [expect.objectContaining({ title })],
+        skipDuplicates: true,
+      });
     },
   );
 });

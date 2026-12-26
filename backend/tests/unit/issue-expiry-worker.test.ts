@@ -22,11 +22,7 @@ vi.mock("../../src/services/issue/issue-service.js", () => ({
   }),
 }));
 
-import {
-  IssueExpiryWorker,
-  ISSUE_EXPIRY_FIRST_RUN_MS,
-  ISSUE_EXPIRY_INTERVAL_MS,
-} from "../../src/services/issue/issue-expiry-worker.js";
+import { IssueExpiryWorker } from "../../src/services/issue/issue-expiry-worker.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -50,14 +46,14 @@ describe("IssueExpiryWorker", () => {
     worker.start();
 
     // Nothing before the first minute, and the minute itself is not early.
-    vi.advanceTimersByTime(ISSUE_EXPIRY_FIRST_RUN_MS - 1);
+    vi.advanceTimersByTime(MINUTE - 1);
     expect(mockDeleteStale).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(1);
     expect(mockDeleteStale).toHaveBeenCalledTimes(1);
 
     // The hourly pass starts on its own schedule, not on the first run's.
-    vi.advanceTimersByTime(HOUR - ISSUE_EXPIRY_FIRST_RUN_MS - 1);
+    vi.advanceTimersByTime(HOUR - MINUTE - 1);
     expect(mockDeleteStale).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(1);
     expect(mockDeleteStale).toHaveBeenCalledTimes(2);
