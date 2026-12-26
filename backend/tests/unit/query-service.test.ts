@@ -288,8 +288,7 @@ describe("QueryService — natural search mode", () => {
 });
 
 describe("QueryService — natural search time range bounds", () => {
-  // The mocked config's maxLookbackMs (7 days), as a fixed pair of instants:
-  // the expected clamped start is always "2026-03-26T00:00:00.000Z".
+  // The mocked config's maxLookbackMs is 7 days.
   const REQUEST_START = "2026-04-01T00:00:00.000Z";
   const REQUEST_END = "2026-04-01T12:00:00.000Z";
   // clampTimeRange reads the current time from Date.now(); every instant in
@@ -352,6 +351,26 @@ describe("QueryService — natural search time range bounds", () => {
       inferred: { startTime: "2026-01-01T00:00:00.000Z", endTime: "2026-12-31T00:00:00.000Z" },
       expectedStart: "2026-04-24T09:00:00.000Z",
       expectedEnd: NOW,
+    },
+    {
+      name: "keeps a start inside the lookback when only the end is capped at the current time",
+      inferred: { startTime: "2026-04-29T09:00:00.000Z", endTime: "2026-05-31T09:00:00.000Z" },
+      expectedStart: "2026-04-29T09:00:00.000Z",
+      expectedEnd: NOW,
+    },
+    {
+      name: "caps the end of an over-long range that starts exactly at the current time",
+      inferred: { startTime: NOW, endTime: "2026-05-31T09:00:00.000Z" },
+      expectedStart: NOW,
+      expectedEnd: NOW,
+    },
+    {
+      name: "uses the request range when an AI start lies before year 0",
+      inferred: { startTime: "-000001-12-25T00:00:00Z", endTime: "0000-01-01T00:00:00Z" },
+      requestStart: REQUEST_START,
+      requestEnd: REQUEST_END,
+      expectedStart: REQUEST_START,
+      expectedEnd: REQUEST_END,
     },
     {
       name: "never changes an inside-lookback range that ends in the future",
