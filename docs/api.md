@@ -1,6 +1,6 @@
 # API
 
-The OpenAPI 3 spec (`backend/src/api/openapi.ts`, served at `GET /openapi.json` and rendered at `GET /docs`) covers the health, auth, team, source, ingest, log search, saved-view, NLQ, alert-rule and incident-list, dashboard and streaming routes. Subscriptions, issues, maintenance windows, incident actions and the incident timeline, rule mute and unmute, invites, admin routes, `GET /auth/settings`, `POST /ingest/:sourceId/raw` and `GET /logs/:id` are not in the spec yet; this page lists them. It also covers rate limiting.
+The OpenAPI 3 spec (`backend/src/api/openapi.ts`, served at `GET /openapi.json` and rendered at `GET /docs`) covers the health, auth, team, source, ingest (both routes), log search, saved-view, NLQ, alert-rule and incident-list, dashboard and streaming routes. Subscriptions, issues, maintenance windows, incident actions and the incident timeline, rule mute and unmute, invites, admin routes, `GET /auth/settings` and `GET /logs/:id` are not in the spec yet; this page lists them. It also covers rate limiting.
 
 ## Endpoints
 
@@ -68,7 +68,7 @@ curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID/raw \
 
 `$SOURCE_ID` and `$API_KEY` are the source's id and ingest key in the shell environment; the key goes to curl through a config on a file descriptor (bash: `printf` is a builtin) rather than a `-H` argument, because a command line is readable by every local process through `ps` or `/proc/<pid>/cmdline` (the same rule as in [scripts/README.md](../scripts/README.md#configuration-options)).
 
-Both routes answer `401` without an `X-API-Key` header and `403` for a wrong key or a key that belongs to another source.
+Both routes answer `401` without an `X-API-Key` header and `403` for a wrong key or a key that belongs to another source. The two routes share one error answer for everything the service layer reports: a batch over the cap is the `413` above, a source id that resolves to no row answers `404 {"error":"Source not found"}` (the key matched a live source, so in practice this is a race with a source delete), and every other failure answers `503` with a `Retry-After: 5` header (a fixed 5 seconds; the server cannot predict when the store is back) and the fixed body `{"error":"Ingest is temporarily unavailable, try again later"}`. "Every other failure" means a storage failure: Postgres, ClickHouse, Redis or their drivers failing on the batch insert, on the source lookup, or on the API-key lookup in front of both routes (a database failure there is this `503`, never a `403` or `404`: the caller's credentials may be fine and the shipper must retry). No database, cache or driver text ever reaches the response; the real error is written to the backend log only. `503` is deliberate: the shipped Fluentd configuration retries `429` and `503` and nothing else, so a `500` would drop the batch. A Redis failure while the dashboard cache is invalidated after the insert does not fail the request at all: the rows are already stored, so the ingest answers `202` as usual and only the cached overview stays stale until its own expiry (the failure is logged).
 
 ### Incident actions
 

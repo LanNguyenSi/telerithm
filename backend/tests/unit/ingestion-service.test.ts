@@ -11,6 +11,7 @@ const {
   mockTrackError,
   mockIngestBatchInc,
   mockIngestLogsInc,
+  mockLogError,
 } = vi.hoisted(() => ({
   mockFindSourceById: vi.fn(),
   mockLogRepoInsert: vi.fn(),
@@ -18,14 +19,17 @@ const {
   mockTrackError: vi.fn(),
   mockIngestBatchInc: vi.fn(),
   mockIngestLogsInc: vi.fn(),
+  mockLogError: vi.fn(),
 }));
 
 vi.mock("../../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },
+  // One shared error spy: the service builds its child logger at import time,
+  // so the cache-failure test below can see the error it logs.
   createChildLogger: () => ({
     info: vi.fn(),
     warn: vi.fn(),
-    error: vi.fn(),
+    error: mockLogError,
     debug: vi.fn(),
   }),
 }));
@@ -57,7 +61,7 @@ vi.mock("../../src/metrics/index.js", () => ({
   ingestLogsTotal: { inc: mockIngestLogsInc },
 }));
 
-import { IngestionService, IngestBatchTooLargeError } from "../../src/ingestion/ingestion-service.js";
+import { IngestionService, IngestBatchTooLargeError, SourceNotFoundError } from "../../src/ingestion/ingestion-service.js";
 import { MAX_INGEST_BATCH } from "../../src/validation/schemas.js";
 
 // ---------------------------------------------------------------------------
@@ -262,12 +266,43 @@ describe("IngestionService.ingest", () => {
     mockFindSourceById.mockResolvedValue(null);
 
     await expect(service.ingest("missing-source", { logs: [{ message: "hi" }] })).rejects.toThrow(
+      SourceNotFoundError,
+    );
+    await expect(service.ingest("missing-source", { logs: [{ message: "hi" }] })).rejects.toThrow(
       "Source not found",
     );
 
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
     expect(mockCacheDelete).not.toHaveBeenCalled();
     expect(mockIngestBatchInc).not.toHaveBeenCalled();
+  });
+
+  it("still answers the batch when the cache delete after the insert fails: rows written, events emitted, errors tracked, failure logged", async () => {
+    // The rows are in ClickHouse by then; failing the request would make the
+    // shipper resend logs that are already stored, so only the cached
+    // overview suffers and the failure is only logged.
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockRejectedValue(new Error("redis ECONNREFUSED"));
+
+    const emitted: unknown[] = [];
+    service.events.on("log:new", (entry) => emitted.push(entry));
+
+    const result = await service.ingest(SOURCE_ID, {
+      logs: [{ level: "error", message: "boom" }],
+    });
+
+    expect(result).toMatchObject({ accepted: 1, rejected: 0 });
+    expect(mockLogRepoInsert).toHaveBeenCalledOnce();
+    expect(emitted).toHaveLength(1);
+    await flushChain();
+    expect(mockTrackError).toHaveBeenCalledOnce();
+    expect(mockIngestBatchInc).toHaveBeenCalledWith({ status: "ok" });
+    expect(mockIngestLogsInc).toHaveBeenCalledWith(1);
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.objectContaining({ key: `dashboard:overview:${TEAM_ID}` }),
+      expect.any(String),
+    );
   });
 
   it("collects a per-item error and continues when a raw string log entry fails to parse, without dropping valid entries", async () => {

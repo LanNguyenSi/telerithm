@@ -18,6 +18,7 @@ const { events, gauge, redisEntries } = await vi.hoisted(async () => {
 
 vi.mock("../../src/ingestion/ingestion-service.js", () => ({
   IngestBatchTooLargeError: class IngestBatchTooLargeError extends Error {},
+  SourceNotFoundError: class SourceNotFoundError extends Error {},
   IngestionService: class {
     events = events;
     ingest = vi.fn();

@@ -205,6 +205,38 @@ export const openApiSpec = {
           },
           401: { description: "Missing API key" },
           403: { description: "Invalid API key" },
+          404: { description: "Source not found" },
+          413: { description: "More parsed log entries than the batch cap allows" },
+          503: {
+            description: "Storage temporarily unavailable; Retry-After header, send the batch again later",
+          },
+        },
+      },
+    },
+    "/ingest/{sourceId}/raw": {
+      post: {
+        summary: "Ingest raw log lines (one line per log entry)",
+        tags: ["Ingest"],
+        security: [{ apiKeyAuth: [] }],
+        parameters: [{ name: "sourceId", in: "path", required: true, schema: { type: "string" } }],
+        requestBody: {
+          required: true,
+          content: { "text/plain": { schema: { type: "string" } } },
+        },
+        responses: {
+          202: {
+            description: "Logs accepted",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/IngestResponse" } } },
+          },
+          400: { description: "Empty body" },
+          401: { description: "Missing API key" },
+          403: { description: "Invalid API key" },
+          404: { description: "Source not found" },
+          413: { description: "More lines than the batch cap allows" },
+          415: { description: "Content type is not text/*" },
+          503: {
+            description: "Storage temporarily unavailable; Retry-After header, send the batch again later",
+          },
         },
       },
     },

@@ -22,6 +22,16 @@ export class IngestBatchTooLargeError extends Error {
   }
 }
 
+// The source id on the ingest URL resolves to no row. Typed so the router can
+// answer 404 for it: a database failure on the same lookup throws its own
+// error instead and must not be reported as a missing source.
+export class SourceNotFoundError extends Error {
+  constructor() {
+    super("Source not found");
+    this.name = "SourceNotFoundError";
+  }
+}
+
 export class IngestionService {
   readonly events = new EventEmitter();
   private readonly parser = new LogParser();
@@ -32,7 +42,7 @@ export class IngestionService {
   async ingest(sourceId: string, payload: IngestRequestPayload): Promise<IngestResponse> {
     const source = await this.teamService.findSourceById(sourceId);
     if (!source) {
-      throw new Error("Source not found");
+      throw new SourceNotFoundError();
     }
 
     const batchId = payload.batchId ?? generateId();
@@ -83,7 +93,14 @@ export class IngestionService {
       // a `.delete(...)` call is exactly what the route-registration AST
       // guard in router-write-role.test.ts watches for.)
       const overviewCacheKey = `dashboard:overview:${source.teamId}`;
-      await cache.delete(overviewCacheKey);
+      // The rows are already stored: a cache failure must not fail the
+      // request (the log ships as if nothing was ingested), it only leaves
+      // the cached overview stale until its own expiry. Log and carry on.
+      try {
+        await cache.delete(overviewCacheKey);
+      } catch (err) {
+        log.error({ err, key: overviewCacheKey }, "Cache invalidation after ingest failed");
+      }
       for (const entry of accepted) {
         this.events.emit("log:new", entry);
       }

@@ -17,14 +17,20 @@ const { mockIngest, mockLookup } = vi.hoisted(() => ({ mockIngest: vi.fn(), mock
 // ownership check.
 vi.mock("node:dns/promises", () => ({ lookup: mockLookup }));
 
-// The router translates IngestBatchTooLargeError (imported from the mocked
-// module) into 413, so the mock must export the class too; the message
-// template mirrors ingestion-service.ts.
+// The router translates IngestBatchTooLargeError and SourceNotFoundError
+// (imported from the mocked module) into 413 and 404, so the mock must export
+// both classes; the message templates mirror ingestion-service.ts.
 vi.mock("../../src/ingestion/ingestion-service.js", () => ({
   IngestBatchTooLargeError: class IngestBatchTooLargeError extends Error {
     constructor(maxEntries: number) {
       super(`Too many log entries: an ingest request is capped at ${maxEntries} parsed entries`);
       this.name = "IngestBatchTooLargeError";
+    }
+  },
+  SourceNotFoundError: class SourceNotFoundError extends Error {
+    constructor() {
+      super("Source not found");
+      this.name = "SourceNotFoundError";
     }
   },
   IngestionService: class {
@@ -107,7 +113,7 @@ vi.mock("../../src/repositories/redis.js", () => ({
 
 import { prisma } from "../../src/repositories/prisma.js";
 import { config } from "../../src/config/index.js";
-import { IngestBatchTooLargeError } from "../../src/ingestion/ingestion-service.js";
+import { IngestBatchTooLargeError, SourceNotFoundError } from "../../src/ingestion/ingestion-service.js";
 import { MAX_INGEST_BATCH, SUBSCRIPTION_CONFIG_MAX_URL_LENGTH } from "../../src/validation/schemas.js";
 
 type Mock = ReturnType<typeof vi.fn>;
@@ -221,15 +227,6 @@ describe("POST /api/v1/ingest/:sourceId/raw", () => {
     expect(mockIngest).not.toHaveBeenCalled();
   });
 
-  it("answers 404 when the source does not exist", async () => {
-    mockIngest.mockRejectedValue(new Error("Source not found"));
-
-    const res = await raw().set("Content-Type", "text/plain").send("line");
-
-    expect(res.status).toBe(404);
-    expect(res.body.error).toBe("Source not found");
-  });
-
   it("answers 413 with the limit and ingests nothing for one line more than the cap", async () => {
     const body = Array.from({ length: MAX_INGEST_BATCH + 1 }, (_, i) => `line ${i}`).join("\n");
 
@@ -296,6 +293,71 @@ describe("POST /api/v1/ingest/:sourceId with a bare JSON array", () => {
 
     expect(res.status).toBe(413);
     expect(res.body.error).toContain(String(MAX_INGEST_BATCH));
+  });
+});
+
+// The shared error answer of both ingest routes: the cap stays 413, an
+// unknown source is 404, every other failure (Postgres, ClickHouse, Redis or
+// their drivers, on the key lookup or during the ingest) is a logged 503 with
+// a Retry-After and a fixed text, so a shipper retries the batch. A 500 would
+// not be retried by the shipped Fluentd configuration, which retries only
+// 429 and 503. The 5 s Retry-After value is the contract stated in docs/api.md.
+describe("ingest failure answers, shared by both routes", () => {
+  const routes: Array<[string, () => supertest.Test]> = [
+    ["/ingest/:sourceId", () => app.post("/api/v1/ingest/src-1").set("X-API-Key", "lf_key").send({ logs: ["x"] })],
+    [
+      "/ingest/:sourceId/raw",
+      () =>
+        app
+          .post("/api/v1/ingest/src-1/raw")
+          .set("X-API-Key", "lf_key")
+          .set("Content-Type", "text/plain")
+          .send("line"),
+    ],
+  ];
+  const unavailable = { error: "Ingest is temporarily unavailable, try again later" };
+
+  it.each(routes)("%s: a storage failure during the ingest answers 503 with Retry-After, no driver text in the body", async (_label, send) => {
+    mockIngest.mockRejectedValue(new Error("clickhouse connect ECONNREFUSED 10.0.0.5:8123"));
+
+    const res = await send();
+
+    expect(res.status).toBe(503);
+    expect(res.headers["retry-after"]).toBe("5");
+    expect(res.body).toEqual(unavailable);
+    expect(JSON.stringify(res.body)).not.toContain("ECONNREFUSED");
+  });
+
+  it.each(routes)("%s: a database failure while the API key is looked up answers the same 503, before any ingest", async (_label, send) => {
+    db.logSource.findUnique.mockRejectedValue(new Error("postgres connect ECONNREFUSED 10.0.0.6:5432"));
+
+    const res = await send();
+
+    expect(res.status).toBe(503);
+    expect(res.headers["retry-after"]).toBe("5");
+    expect(res.body).toEqual(unavailable);
+    expect(JSON.stringify(res.body)).not.toContain("ECONNREFUSED");
+    expect(mockIngest).not.toHaveBeenCalled();
+  });
+
+  it.each(routes)("%s: an unknown source still answers 404 with its message, not the 503 text", async (_label, send) => {
+    mockIngest.mockRejectedValue(new SourceNotFoundError());
+
+    const res = await send();
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Source not found" });
+    expect(res.headers["retry-after"]).toBeUndefined();
+  });
+
+  it.each(routes)("%s: a key of another source keeps 403, not the 503", async (_label, send) => {
+    db.logSource.findUnique.mockResolvedValue({ id: "src-2", teamId: "t1", name: "other", apiKey: "lf_key" });
+
+    const res = await send();
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "API key does not match source" });
+    expect(mockIngest).not.toHaveBeenCalled();
   });
 });
 
