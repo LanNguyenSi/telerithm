@@ -1,10 +1,11 @@
 import { request, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The per-user cap on GET /stream/logs through the real route, the real
-// StreamingService and real sockets. The cap is 3 here (config mock). The gauge
-// and the log:new listener count show what a stream leaves behind.
+// The per-user cap and the bound on unsent data of GET /stream/logs through the
+// real route, the real StreamingService and real sockets. The cap is 3 here
+// (config mock). The gauge and the log:new listener count show what a stream
+// leaves behind.
 
 const { events, gauge, redisEntries } = await vi.hoisted(async () => {
   const { EventEmitter } = await import("node:events");
@@ -136,7 +137,7 @@ let port: number;
 beforeAll(async () => {
   const { createApp } = await import("../../src/app.js");
   server = await new Promise<Server>((resolve, reject) => {
-    const s = createApp().listen(0);
+    const s = createApp().listen(0, "127.0.0.1");
     s.once("listening", () => resolve(s));
     s.once("error", reject);
   });
@@ -162,8 +163,9 @@ const ROWS = [sessionFor("sess_a", "u1"), sessionFor("sess_b", "u2")];
 function mockSessions(...rows: Array<ReturnType<typeof sessionFor>>) {
   db.session.findUnique.mockImplementation(
     async ({ where }: { where: { tokenHash?: string; id?: string } }) =>
-      rows.find((row) => (where.tokenHash !== undefined ? row.tokenHash === where.tokenHash : row.id === where.id)) ??
-      null,
+      rows.find((row) =>
+        where.tokenHash !== undefined ? row.tokenHash === where.tokenHash : row.id === where.id,
+      ) ?? null,
   );
 }
 
@@ -376,5 +378,112 @@ describe("GET /api/v1/stream/logs per-user cap", () => {
       for (let i = 0; i < 3; i++) expect((await keep(byHeader("sess_a"))).status).toBe(200);
       expect((await byHeader("sess_a")).status).toBe(429);
     });
+  });
+});
+
+describe("GET /api/v1/stream/logs unsent data", () => {
+  const emit = (count: number, bytes: number) => {
+    for (let i = 0; i < count; i++) {
+      events.emit("log:new", { teamId: "t1", message: "x".repeat(bytes), service: "s", host: "h" });
+    }
+  };
+
+  // A client that reads nothing until told to, and the server's end of its
+  // connection.
+  async function pausedClient() {
+    const accepted = new Promise<Socket>((resolve) => server.once("connection", resolve));
+    const client = connect(port, "127.0.0.1");
+    client.on("error", () => {});
+    client.pause();
+    client.write(
+      "GET /api/v1/stream/logs?teamId=t1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sess_a\r\n\r\n",
+    );
+    const socket = await accepted;
+    await vi.waitFor(() => expect(events.listenerCount("log:new")).toBe(1));
+    return { client, socket };
+  }
+
+  // Takes about `bytes` from the connection, or what is left of a cut one, then
+  // stops reading again.
+  async function read(client: Socket, bytes: number) {
+    let taken = 0;
+    await new Promise<void>((resolve) => {
+      if (client.destroyed) return resolve();
+      const stop = () => {
+        client.off("data", onData);
+        client.off("close", stop);
+        client.pause();
+        resolve();
+      };
+      const onData = (chunk: Buffer) => {
+        taken += chunk.length;
+        if (taken >= bytes) stop();
+      };
+      client.on("data", onData);
+      client.on("close", stop);
+      client.resume();
+    });
+  }
+
+  // More than the limit and the kernel buffers together hold.
+  async function manyEvents() {
+    for (let round = 0; round < 5; round++) {
+      emit(100, 64 * 1024);
+      await settle(100);
+    }
+  }
+
+  async function oneLargeEvent() {
+    emit(1, 9 * 1024 * 1024);
+    await settle(100);
+  }
+
+  it.each([
+    { reader: "takes nothing", backlog: "many events", fill: manyEvents, bytes: 0, gone: true },
+    { reader: "takes part", backlog: "many events", fill: manyEvents, bytes: 1024 * 1024, gone: false },
+    {
+      reader: "takes part",
+      backlog: "one large event",
+      fill: oneLargeEvent,
+      bytes: 1024 * 1024,
+      gone: false,
+    },
+  ])(
+    "a reader that $reader of $backlog between heartbeats is disconnected: $gone",
+    async ({ fill, bytes, gone }) => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const { client, socket } = await pausedClient();
+      try {
+        await fill();
+
+        for (let beat = 0; beat < 3; beat++) {
+          await vi.advanceTimersByTimeAsync(15000);
+          if (bytes > 0) await read(client, bytes);
+          await settle(200);
+        }
+
+        // `destroyed` with the peer not reading: the unsent data is let go.
+        expect(socket.destroyed).toBe(gone);
+        expect(gauge.open).toBe(gone ? 0 : 1);
+        expect(events.listenerCount("log:new")).toBe(gone ? 0 : 1);
+        if (gone) {
+          for (let i = 0; i < 3; i++) expect((await keep(byHeader("sess_a"))).status).toBe(200);
+        }
+      } finally {
+        client.destroy();
+      }
+    },
+  );
+
+  it("delivers a batch of 1000 entries below the limit in full to a reader that keeps up", async () => {
+    const stream = await keep(byHeader("sess_a"));
+    let body = "";
+    stream.res.on("data", (chunk) => (body += chunk));
+
+    emit(1000, 3000);
+
+    const count = (name: string) => body.split(`event: ${name}\n`).length - 1;
+    await vi.waitFor(() => expect(count("log:new")).toBe(1000), { timeout: 4000 });
+    expect(count("dropped")).toBe(0);
   });
 });
