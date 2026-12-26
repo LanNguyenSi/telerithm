@@ -146,10 +146,10 @@ export class QueryService {
   // The time range a natural search runs at, from AI range > form context >
   // request range. Whatever pair is finally used (its two ends may come from
   // different sources) must parse at both ends with the start not after the
-  // end, and span at most maxLookbackMs: an over-long pair keeps its end and
-  // starts maxLookbackMs before it. An unusable pair falls back to the
-  // request's own range, bounded the same way; a request range that cannot
-  // itself be checked is passed through unchanged for the repository.
+  // end, and span at most maxLookbackMs after the shortening described on
+  // clampTimeRange. An unusable pair falls back to the request's own range,
+  // bounded the same way; a request range that cannot itself be checked is
+  // passed through unchanged for the repository.
   private boundedTimeRange(
     query: LogQuery,
     translation: NLQTranslation,
@@ -169,26 +169,43 @@ export class QueryService {
     );
   }
 
-  // Returns the pair as ISO strings (a zone-less input gains the zone it was
-  // parsed in) when both ends parse, start is not after end, and the span
-  // fits maxLookbackMs after clamping; null when the pair is unusable,
-  // including a date no ISO formatting can represent.
+  // The instant an ISO string parses to, or null when it does not parse or the
+  // instant's UTC year lies outside 0000 to 9999: an expanded year cannot be
+  // written as a plain ISO string, so ClickHouse would refuse it.
+  private static isoInstantMs(value: string): number | null {
+    const ms = new Date(value).getTime();
+    if (!Number.isFinite(ms)) return null;
+    const year = new Date(ms).getUTCFullYear();
+    return year >= 0 && year <= 9999 ? ms : null;
+  }
+
+  // Returns the pair as UTC ISO strings when both ends parse and the start is
+  // not after the end, null otherwise. A pair longer than maxLookbackMs is
+  // shortened: when its end is after the current time and its start is not,
+  // the end becomes the current time first; a pair still longer than the
+  // limit then starts maxLookbackMs before its end. A pair inside the limit
+  // is never changed, even one that ends in the future, and a pair that
+  // starts after the current time keeps its end.
   private clampTimeRange(
     startTime: string | undefined,
     endTime: string | undefined,
   ): { startTime: string; endTime: string } | null {
     if (startTime === undefined || endTime === undefined) return null;
-    const startMs = new Date(startTime).getTime();
-    const endMs = new Date(endTime).getTime();
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) return null;
-    try {
+    const startMs = QueryService.isoInstantMs(startTime);
+    const endMs = QueryService.isoInstantMs(endTime);
+    if (startMs === null || endMs === null || startMs > endMs) return null;
+    if (endMs - startMs > config.maxLookbackMs) {
+      const nowMs = Date.now();
+      const cappedEndMs = endMs > nowMs && startMs <= nowMs ? nowMs : endMs;
       return {
-        startTime: new Date(Math.max(startMs, endMs - config.maxLookbackMs)).toISOString(),
-        endTime: new Date(endMs).toISOString(),
+        startTime: new Date(Math.max(startMs, cappedEndMs - config.maxLookbackMs)).toISOString(),
+        endTime: new Date(cappedEndMs).toISOString(),
       };
-    } catch {
-      return null;
     }
+    return {
+      startTime: new Date(startMs).toISOString(),
+      endTime: new Date(endMs).toISOString(),
+    };
   }
 
   async explainNaturalQuery(teamId: string, naturalQuery: string) {

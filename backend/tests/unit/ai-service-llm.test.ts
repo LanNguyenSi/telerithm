@@ -345,6 +345,24 @@ describe("AIService — facet hints enter the prompt as bounded data", () => {
       absent: [] as string[],
     },
     {
+      name: "keeps a value that contains one uppercase letter",
+      service: ["svc-Name"],
+      contains: ['Known services in current scope: ["svc-Name"]'],
+      absent: ["svc-name"],
+    },
+    {
+      name: "drops a disallowed or too-long host value and keeps the others",
+      host: ['bad"host', tooLong, "web-01"],
+      contains: ['Known hosts in current scope: ["web-01"]'],
+      absent: ['bad"host', tooLong],
+    },
+    {
+      name: "drops a disallowed or too-long level value and keeps the others",
+      level: ["crit;ical", tooLong, "error"],
+      contains: ['Known levels in current scope: ["error"]'],
+      absent: ["crit;ical", tooLong],
+    },
+    {
       name: "drops a value longer than 64 characters and keeps the others",
       service: ["ok-svc", tooLong],
       contains: ['Known services in current scope: ["ok-svc"]'],

@@ -292,11 +292,20 @@ describe("QueryService — natural search time range bounds", () => {
   // the expected clamped start is always "2026-03-26T00:00:00.000Z".
   const REQUEST_START = "2026-04-01T00:00:00.000Z";
   const REQUEST_END = "2026-04-01T12:00:00.000Z";
+  // clampTimeRange reads the current time from Date.now(); every instant in
+  // these cases is fixed against this one.
+  const NOW = "2026-05-01T09:00:00.000Z";
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(NOW));
     getFacetsMock.mockResolvedValue({ facets: [] });
     searchMock.mockResolvedValue(makeSearchResult({ total: 1, logs: [{ id: "1" }] }));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   type RangeCase = {
@@ -331,10 +340,36 @@ describe("QueryService — natural search time range bounds", () => {
       expectedEnd: "2026-04-02T14:00:00.000Z",
     },
     {
-      name: "clamps an over-long range whose end lies in year 10000, keeping that end",
+      name: "uses the request range when an AI end lies in year 10000",
       inferred: { startTime: "2026-04-02T00:00:00.000Z", endTime: "+010000-01-01T00:00:00Z" },
-      expectedStart: "9999-12-25T00:00:00.000Z",
-      expectedEnd: "+010000-01-01T00:00:00.000Z",
+      requestStart: REQUEST_START,
+      requestEnd: REQUEST_END,
+      expectedStart: REQUEST_START,
+      expectedEnd: REQUEST_END,
+    },
+    {
+      name: "caps an over-long AI range that ends in the future at the current time",
+      inferred: { startTime: "2026-01-01T00:00:00.000Z", endTime: "2026-12-31T00:00:00.000Z" },
+      expectedStart: "2026-04-24T09:00:00.000Z",
+      expectedEnd: NOW,
+    },
+    {
+      name: "never changes an inside-lookback range that ends in the future",
+      inferred: { startTime: "2026-05-01T00:00:00.000Z", endTime: "2026-05-02T00:00:00.000Z" },
+      expectedStart: "2026-05-01T00:00:00.000Z",
+      expectedEnd: "2026-05-02T00:00:00.000Z",
+    },
+    {
+      name: "keeps the end of an over-long range that starts after the current time",
+      inferred: { startTime: "2026-08-01T00:00:00.000Z", endTime: "2026-12-31T00:00:00.000Z" },
+      expectedStart: "2026-12-24T00:00:00.000Z",
+      expectedEnd: "2026-12-31T00:00:00.000Z",
+    },
+    {
+      name: "keeps a range whose start and end are the same instant",
+      inferred: { startTime: "2026-04-02T13:00:00.000Z", endTime: "2026-04-02T13:00:00.000Z" },
+      expectedStart: "2026-04-02T13:00:00.000Z",
+      expectedEnd: "2026-04-02T13:00:00.000Z",
     },
     {
       name: "uses the request range when the AI start does not parse",
@@ -351,6 +386,15 @@ describe("QueryService — natural search time range bounds", () => {
       requestEnd: REQUEST_END,
       expectedStart: REQUEST_START,
       expectedEnd: REQUEST_END,
+    },
+    {
+      name: "reversed AI range falls back to the bounded request range, not the context range",
+      inferred: { startTime: "2026-04-02T14:00:00.000Z", endTime: "2026-04-02T13:00:00.000Z" },
+      context: { startTime: "2026-04-02T00:00:00.000Z", endTime: "2026-04-02T12:00:00.000Z" },
+      requestStart: "2026-03-01T00:00:00.000Z",
+      requestEnd: "2026-04-02T00:00:00.000Z",
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
     },
     {
       name: "clamps a form context range longer than the lookback, keeping its end",

@@ -16,13 +16,13 @@ type NLQTranslation = {
     operator: "eq" | "neq" | "gt" | "lt" | "contains";
     value: string | number;
   }>;
-  inferredTimeRange?: { startTime: string; endTime: string };  // ISO 8601; bounded by MAX_LOOKBACK_MS before any search runs
+  inferredTimeRange?: { startTime: string; endTime: string };  // ISO 8601; the model's raw proposal, bounded only when a search runs (see below)
   textTerms?: string[];
   warnings?: string[];
 };
 ```
 
-Two bounds apply when a `queryType: "natural"` search uses the plan. The prompt the model sees lists each facet's known values as a JSON array limited to values of at most 64 characters made of letters, digits, space and `. _ : / @ -`, the first 20 of them, named as data collected from log rows rather than instructions (`(none)` when no value is left); the check of AI-generated filters keeps using all known values, not this prompt view. And the time range finally used (AI range > form context > request range, either end may come from another source) must parse at both ends with start not after end, otherwise the request's own range is used, and spans at most `MAX_LOOKBACK_MS`: a longer range keeps its end and starts `MAX_LOOKBACK_MS` before it, on the planned search and the relaxed retry alike. See [configuration.md](configuration.md).
+Two bounds apply when a `queryType: "natural"` search uses the plan. The prompt the model sees lists each facet's known values as a JSON array limited to values of at most 64 characters made of letters, digits, space and `. _ : / @ -`, the first 20 of them, named as data collected from log rows rather than instructions (`(none)` when no value is left); a name outside that rule is never offered to the model, so filter on it with the service or host field instead. The check of AI-generated filters keeps using all known values, not this prompt view. And the time range the search runs at (the AI proposal or the request range, either end may come from another source) must parse at both ends with start not after end and a year within 0000 to 9999, otherwise the request's own range is used; it spans at most `MAX_LOOKBACK_MS`, an end after the current time becoming the current time first when the start is not, and only a range still longer than the cap then starting `MAX_LOOKBACK_MS` before its end. The answer keeps `inferredTimeRange` as the model proposed it: only the log search is bounded, on the planned search and the relaxed retry alike. See [configuration.md](configuration.md).
 
 The frontend renders this as editable chips: you see what the AI inferred, and you can drop, edit, or add filters before running the search.
 
