@@ -53,6 +53,10 @@ vi.mock("../../src/config/index.js", () => ({
     maxLookbackMs: 7 * 24 * 60 * 60 * 1000,
     maxPageSize: 500,
     maxSyncRuntimeMs: 1500,
+    // Cap checked by IssueService.trackErrors; the key must be present so
+    // a mocked config never compares against undefined. Default mirrors the
+    // config default.
+    issuesMaxPerTeam: 10000,
     asyncJobsMaxInflightPerTeam: 10,
     asyncJobsMaxInflight: 100,
     notificationTestRateLimitWindowMs: 200,

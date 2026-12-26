@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-26T13:32:20Z, Re-verified the docs whose sources changed with the issue limit and the expiry. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
+
 - 2026-12-26T12:30:44Z, Re-verified the docs whose sources changed with the time window for log entries. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md.
 
 - 2026-12-26T12:00:47Z, a natural search runs at a checked time range of at most `MAX_LOOKBACK_MS` and log values enter the model prompt as bounded data (`backend/src/services/query/query-service.ts`, `backend/src/services/ai/ai-service.ts`, `docs/queries.md`, `docs/configuration.md`, `docs/architecture.md`, `CHANGELOG.md`): the docs that list these sources read against the change. `nlq-pipeline.md` follows the moved `query-service.ts` lines; none of them states how a natural search picks its range or what the prompt holds. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md.

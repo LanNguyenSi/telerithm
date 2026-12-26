@@ -10,18 +10,20 @@ const {
   mockFindSourceById,
   mockLogRepoInsert,
   mockCacheDelete,
-  mockTrackError,
+  mockTrackErrors,
   mockIngestBatchInc,
   mockIngestLogsInc,
   mockLogError,
+  mockLogWarn,
 } = vi.hoisted(() => ({
   mockFindSourceById: vi.fn(),
   mockLogRepoInsert: vi.fn(),
   mockCacheDelete: vi.fn(),
-  mockTrackError: vi.fn(),
+  mockTrackErrors: vi.fn(),
   mockIngestBatchInc: vi.fn(),
   mockIngestLogsInc: vi.fn(),
   mockLogError: vi.fn(),
+  mockLogWarn: vi.fn(),
 }));
 
 vi.mock("../../src/logger.js", () => ({
@@ -30,7 +32,7 @@ vi.mock("../../src/logger.js", () => ({
   // so the cache-failure test below can see the error it logs.
   createChildLogger: () => ({
     info: vi.fn(),
-    warn: vi.fn(),
+    warn: mockLogWarn,
     error: mockLogError,
     debug: vi.fn(),
   }),
@@ -48,9 +50,18 @@ vi.mock("../../src/services/team/team-service.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/issue/issue-service.js", () => ({
+// The service itself is mocked (the tests below drive it through its one
+// call), but the real module is kept for everything else it exports: the
+// ingest path cuts entry fields with its real cutShortText, so the length
+// tests below run the production helper, not a stand-in. Loading the real
+// module pulls its imports, hence the config and prisma mocks next.
+vi.mock("../../src/config/index.js", () => ({ config: { issuesMaxPerTeam: 10000 } }));
+vi.mock("../../src/repositories/prisma.js", () => ({ prisma: {} }));
+
+vi.mock("../../src/services/issue/issue-service.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/services/issue/issue-service.js")>()),
   IssueService: vi.fn().mockImplementation(function () {
-    return { trackError: mockTrackError };
+    return { trackErrors: mockTrackErrors };
   }),
 }));
 
@@ -102,7 +113,7 @@ describe("IngestionService.ingest", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockTrackError.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
     service = new IngestionService();
   });
 
@@ -133,7 +144,7 @@ describe("IngestionService.ingest", () => {
     expect(mockCacheDelete).toHaveBeenCalledWith(`dashboard:overview:${TEAM_ID}`);
     expect(emitted).toHaveLength(1);
     // level "warn" must NOT be tracked as an issue
-    expect(mockTrackError).not.toHaveBeenCalled();
+    expect(mockTrackErrors).not.toHaveBeenCalled();
 
     expect(result.accepted).toBe(1);
     expect(result.rejected).toBe(0);
@@ -143,7 +154,7 @@ describe("IngestionService.ingest", () => {
     expect(mockIngestLogsInc).toHaveBeenCalledWith(1);
   });
 
-  it("tracks an issue (fire-and-forget) when an accepted entry has level error or fatal", async () => {
+  it("records the error and fatal entries of a batch in one detached call", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
@@ -156,27 +167,20 @@ describe("IngestionService.ingest", () => {
     });
     await flushChain();
 
-    expect(mockTrackError).toHaveBeenCalledTimes(2);
-    expect(mockTrackError).toHaveBeenCalledWith(TEAM_ID, "error", "web-app", "boom");
-    expect(mockTrackError).toHaveBeenCalledWith(TEAM_ID, "fatal", "web-app", "oom");
+    expect(mockTrackErrors).toHaveBeenCalledTimes(1);
+    expect(mockTrackErrors).toHaveBeenCalledWith(TEAM_ID, [
+      { level: "error", service: "web-app", message: "boom" },
+      { level: "fatal", service: "web-app", message: "oom" },
+    ]);
   });
 
-  it("runs at most one trackError at a time for a batch of several error entries", async () => {
+  // One call per batch, not one per entry: the batch's error entries arrive as
+  // one array (warn entries excluded), so the whole batch is one round of
+  // bounded issue work. A per-entry call would fire once per error entry.
+  it("makes one call per batch carrying every error entry, not one per entry", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
-
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const order: string[] = [];
-    mockTrackError.mockImplementation(async (_teamId: string, _level: string, _svc: string, msg: string) => {
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      order.push(msg);
-      // resolve on a later macrotask so parallel fan-out would overlap
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      inFlight -= 1;
-    });
 
     await service.ingest(SOURCE_ID, {
       logs: [
@@ -187,16 +191,18 @@ describe("IngestionService.ingest", () => {
         { level: "error", message: "e4" },
       ],
     });
+    await flushChain();
 
-    // ingest must not wait for the detached chain
-    expect(order.length).toBeLessThanOrEqual(1);
-
-    await vi.waitFor(() => expect(mockTrackError).toHaveBeenCalledTimes(4));
-    expect(maxInFlight).toBe(1);
-    expect(order).toEqual(["e1", "e2", "e3", "e4"]);
+    expect(mockTrackErrors).toHaveBeenCalledTimes(1);
+    expect(mockTrackErrors).toHaveBeenCalledWith(TEAM_ID, [
+      { level: "error", service: "web-app", message: "e1" },
+      { level: "error", service: "web-app", message: "e2" },
+      { level: "fatal", service: "web-app", message: "e3" },
+      { level: "error", service: "web-app", message: "e4" },
+    ]);
   });
 
-  it("returns before the error-tracking chain finishes", async () => {
+  it("returns before the detached issue call finishes", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
@@ -205,8 +211,9 @@ describe("IngestionService.ingest", () => {
     const gate = new Promise<void>((resolve) => {
       releaseChain = resolve;
     });
-    mockTrackError.mockImplementation(async () => {
+    mockTrackErrors.mockImplementation(async () => {
       await gate;
+      return { notRecorded: 0 };
     });
 
     const result = await service.ingest(SOURCE_ID, {
@@ -216,44 +223,30 @@ describe("IngestionService.ingest", () => {
       ],
     });
 
-    // The call resolved while the tracking chain is still blocked.
+    // The call resolved while the detached issue call is still blocked.
     expect(result).toMatchObject({ accepted: 2 });
-    expect(mockTrackError).toHaveBeenCalledTimes(1);
+    expect(mockTrackErrors).toHaveBeenCalledTimes(1);
 
     releaseChain();
-    await vi.waitFor(() => expect(mockTrackError).toHaveBeenCalledTimes(2));
+    // Still one call: the batch is a single call, not a chain that fans out.
+    await flushChain();
+    expect(mockTrackErrors).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps calling trackError after one rejects", async () => {
+  it("does not let a rejected issue call reject the ingest call, and logs it", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
-
-    mockTrackError.mockImplementation(async (_teamId: string, _level: string, _svc: string, msg: string) => {
-      if (msg === "bad") throw new Error("issue write failed");
-    });
-
-    await service.ingest(SOURCE_ID, {
-      logs: [
-        { level: "error", message: "ok1" },
-        { level: "error", message: "bad" },
-        { level: "error", message: "ok2" },
-      ],
-    });
-
-    await vi.waitFor(() => expect(mockTrackError).toHaveBeenCalledTimes(3));
-    expect(mockTrackError).toHaveBeenCalledWith(TEAM_ID, "error", "web-app", "ok2");
-  });
-
-  it("does not let a rejected trackError promise reject the ingest call", async () => {
-    mockFindSourceById.mockResolvedValue(makeSource());
-    mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheDelete.mockResolvedValue(undefined);
-    mockTrackError.mockRejectedValue(new Error("issue write failed"));
+    mockTrackErrors.mockRejectedValue(new Error("issue write failed"));
 
     await expect(
       service.ingest(SOURCE_ID, { logs: [{ level: "error", message: "boom" }] }),
     ).resolves.toMatchObject({ accepted: 1 });
+    await flushChain();
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.objectContaining({ teamId: TEAM_ID }),
+      "Failed to track error issues",
+    );
   });
 
   it("preserves an explicit batchId when provided", async () => {
@@ -303,7 +296,7 @@ describe("IngestionService.ingest", () => {
     expect(mockLogRepoInsert).toHaveBeenCalledOnce();
     expect(emitted).toHaveLength(1);
     await flushChain();
-    expect(mockTrackError).toHaveBeenCalledOnce();
+    expect(mockTrackErrors).toHaveBeenCalledOnce();
     expect(mockIngestBatchInc).toHaveBeenCalledWith({ status: "ok" });
     expect(mockIngestLogsInc).toHaveBeenCalledWith(1);
     expect(mockLogError).toHaveBeenCalledWith(
@@ -325,9 +318,7 @@ describe("IngestionService.ingest", () => {
     expect(result.rejected).toBe(1);
     expect(result.errors).toEqual([{ index: 0, error: expect.any(String) }]);
     // the valid entry must still be written
-    expect(mockLogRepoInsert).toHaveBeenCalledWith([
-      expect.objectContaining({ message: "still ok" }),
-    ]);
+    expect(mockLogRepoInsert).toHaveBeenCalledWith([expect.objectContaining({ message: "still ok" })]);
     expect(mockIngestBatchInc).toHaveBeenCalledWith({ status: "partial" });
     expect(mockIngestLogsInc).toHaveBeenCalledWith(1);
   });
@@ -351,7 +342,7 @@ describe("IngestionService.ingest", () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     // level error on every entry: without the parsed-count check the
-    // request would also fan out MAX_INGEST_BATCH + 1 trackError calls.
+    // request would also fan the errors out into an issue-tracking call.
     const expanded = Array.from({ length: MAX_INGEST_BATCH + 1 }, (_, i) => ({
       level: "error",
       message: `boom ${i}`,
@@ -367,7 +358,7 @@ describe("IngestionService.ingest", () => {
     await flushChain();
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
     expect(mockCacheDelete).not.toHaveBeenCalled();
-    expect(mockTrackError).not.toHaveBeenCalled();
+    expect(mockTrackErrors).not.toHaveBeenCalled();
     expect(mockIngestBatchInc).not.toHaveBeenCalled();
     expect(mockIngestLogsInc).not.toHaveBeenCalled();
   });
@@ -418,7 +409,7 @@ describe("IngestionService.ingest", () => {
       expect(thrown.type).toBe("CONTENT_TYPE");
       expect(thrown.message).not.toContain("REJECTED_ROW_SENTINEL");
       expect(mockCacheDelete).not.toHaveBeenCalled();
-      expect(mockTrackError).not.toHaveBeenCalled();
+      expect(mockTrackErrors).not.toHaveBeenCalled();
     },
   );
 
@@ -477,7 +468,7 @@ describe("IngestionService.ingest time window", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockTrackError.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
     mockFindSourceById.mockResolvedValue(makeSource());
@@ -777,5 +768,140 @@ describe("IngestionService.ingest time window", () => {
     expect(entries[29].timestamp).toBe(items[29].timestamp);
     expect(entries[30].timestamp).toBe(NOW_ISO);
     expect(entries[100].timestamp).toBe(NOW_ISO);
+  });
+});
+
+// The per-entry pass of ingest cuts an entry's service and host to 200
+// characters (SHORT_TEXT_MAX_CHARS in issue-service.ts) without splitting a
+// surrogate pair, before the entry is stored, emitted or tracked.
+describe("IngestionService.ingest field length bound", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    service = new IngestionService();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  const rows: Array<{
+    name: string;
+    logs: IngestRequestPayload["logs"];
+    service: string;
+    host: string;
+  }> = [
+    {
+      name: "structured entry with a 250-character service and host",
+      logs: [{ level: "warn", service: "s".repeat(250), host: "h".repeat(250), message: "x" }],
+      service: "s".repeat(200),
+      host: "h".repeat(200),
+    },
+    {
+      name: "structured entry with a 200-character service and host",
+      logs: [{ level: "warn", service: "s".repeat(200), host: "h".repeat(200), message: "x" }],
+      service: "s".repeat(200),
+      host: "h".repeat(200),
+    },
+    {
+      name: "structured entry whose service and host each hold an emoji straddling the 200th character",
+      logs: [
+        {
+          level: "warn",
+          service: "s".repeat(199) + "\u{1F600}" + "z",
+          host: "h".repeat(199) + "\u{1F600}" + "z",
+          message: "x",
+        },
+      ],
+      service: "s".repeat(199),
+      host: "h".repeat(199),
+    },
+    {
+      name: "RFC 5424 line with a 250-character host name and app name",
+      logs: [`<165>1 ${new Date().toISOString()} ${"h".repeat(250)} ${"a".repeat(250)} ID47 - long ids`],
+      service: "a".repeat(200),
+      host: "h".repeat(200),
+    },
+  ];
+
+  it.each(rows)(
+    "stores and emits the $name with cut service and host",
+    async ({ logs, service: wantService, host }) => {
+      const emitted: LogEntry[] = [];
+      service.events.on("log:new", (entry) => emitted.push(entry));
+
+      const result = await service.ingest(SOURCE_ID, { logs });
+
+      expect(result.accepted).toBe(1);
+      expect(stored()[0].service).toBe(wantService);
+      expect(stored()[0].host).toBe(host);
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].service).toBe(wantService);
+      expect(emitted[0].host).toBe(host);
+    },
+  );
+
+  it("tracks the error with the cut service", async () => {
+    await service.ingest(SOURCE_ID, {
+      logs: [{ level: "error", service: "s".repeat(250), message: "boom" }],
+    });
+    await flushChain();
+
+    expect(mockTrackErrors).toHaveBeenCalledWith(TEAM_ID, [
+      { level: "error", service: "s".repeat(200), message: "boom" },
+    ]);
+  });
+});
+
+// One warning per batch for the error events whose issue was not recorded
+// because the team reached ISSUES_MAX_PER_TEAM issues (the refusal comes from
+// IssueService.trackErrors, which reports the count here). The warning carries
+// the team id and the count and no entry message.
+describe("IngestionService.ingest unrecorded-issue warning", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    service = new IngestionService();
+  });
+
+  const rows: Array<{ name: string; notRecorded: number }> = [
+    { name: "does not warn when every error is recorded", notRecorded: 0 },
+    { name: "warns once with the count when one error is refused", notRecorded: 1 },
+    { name: "warns once with the count when both errors of the batch are refused", notRecorded: 2 },
+  ];
+
+  it.each(rows)("$name", async ({ notRecorded }) => {
+    mockTrackErrors.mockResolvedValue({ notRecorded });
+
+    await service.ingest(SOURCE_ID, {
+      logs: [
+        { level: "error", message: "e1 secret payload" },
+        { level: "error", message: "e2 secret payload" },
+        { level: "warn", message: "not an error" },
+      ],
+    });
+    await flushChain();
+
+    // One call for the batch, whatever how many of its errors were refused.
+    expect(mockTrackErrors).toHaveBeenCalledTimes(1);
+    if (notRecorded > 0) {
+      expect(mockLogWarn).toHaveBeenCalledTimes(1);
+      const [fields, text] = mockLogWarn.mock.calls[0] as [Record<string, unknown>, string];
+      expect(fields).toEqual({ teamId: TEAM_ID, notRecorded });
+      expect(text).toEqual(expect.not.stringContaining("secret payload"));
+      expect(text).toEqual(expect.not.stringContaining("not an error"));
+    } else {
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    }
   });
 });

@@ -3,7 +3,7 @@ type: module
 title: Alert evaluation and incident lifecycle - how rules become incidents and what the cross-file couplings are
 description: AlertEvaluationWorker (one per backend process, 60 s, no cross-process lock) turns enabled AlertRule rows into OPEN MEDIUM AlertIncident rows and hands them to NotificationDispatcher fire-and-forget; humans author rules and move incidents through writeRoute-gated actions in router.ts and AlertService. Covers the couplings docs/architecture.md's Alerting section does not state - rule authoring through the three rule write routes and what they refuse (ANOMALY_DETECTED, a non-default queryType), the demo seed, the fixed MEDIUM severity against subscription severity filters, team scoping through the rule relation, unescaped ILIKE wildcards, skipped evaluations that are not made up, and what the metrics count.
 tags: [alerting, incidents, worker, notifications, maintenance-windows]
-timestamp: 2026-12-26T11:55:48Z
+timestamp: 2026-12-26T13:32:20Z
 sources:
   - backend/src/services/alert/alert-evaluation-worker.ts
   - backend/src/services/alert/alert-service.ts
@@ -32,7 +32,7 @@ sources:
 
 ## Entry points
 
-- `server.ts` builds the worker with no argument (`backend/src/server.ts:37#"const alertWorker = new AlertEvaluationWorker();"`), so the interval is the constructor default of 60 seconds (`backend/src/services/alert/alert-evaluation-worker.ts:50#"constructor(private readonly intervalMs = 60_000) {}"`); no env var changes it. `start()` runs in the `listen` callback (`backend/src/server.ts:41#"alertWorker.start();"`), evaluates once immediately and then on the timer (`backend/src/services/alert/alert-evaluation-worker.ts:55-57#"this.evaluate();"`); shutdown calls `stop()` (`backend/src/server.ts:49#"alertWorker.stop();"`).
+- `server.ts` builds the worker with no argument (`backend/src/server.ts:38#"const alertWorker = new AlertEvaluationWorker();"`), so the interval is the constructor default of 60 seconds (`backend/src/services/alert/alert-evaluation-worker.ts:50#"constructor(private readonly intervalMs = 60_000) {}"`); no env var changes it. `start()` runs in the `listen` callback (`backend/src/server.ts:43#"alertWorker.start();"`), evaluates once immediately and then on the timer (`backend/src/services/alert/alert-evaluation-worker.ts:55-57#"this.evaluate();"`); shutdown calls `stop()` (`backend/src/server.ts:51#"alertWorker.stop();"`).
 - Routes: `GET /alerts/rules` (`backend/src/api/rest/router.ts:1292#"/alerts/rules"`) and `GET /alerts/incidents` (`backend/src/api/rest/router.ts:1308#"/alerts/incidents"`) for members; rule create, edit and delete (`backend/src/api/rest/router.ts:1379#"/alerts/rules", teamFromBody(createAlertRuleSchema)"`, `backend/src/api/rest/router.ts:1391#"/alerts/rules/:id","`, `backend/src/api/rest/router.ts:1406#"/alerts/rules/:id","`), rule mute and unmute (`backend/src/api/rest/router.ts:1337#"/alerts/rules/:id/mute"`, `backend/src/api/rest/router.ts:1356#"/alerts/rules/:id/unmute"`), maintenance-window create and delete, and incident acknowledge, resolve and reopen through `writeRoute`; the paginated incident timeline for members (`backend/src/api/rest/router.ts:1881#"/alerts/incidents/:id/timeline"`, `limit` default 100 up to `config.maxPageSize`, a `createdAt`+`id` keyset `cursor` that embeds the incident id and must decode (undecodable, foreign-incident or out-of-range-timestamp cursors are refused) or the route answers 400, and a `{ events, nextCursor }` body whose `nextCursor` is null on the last page).
 
 ## One evaluation run

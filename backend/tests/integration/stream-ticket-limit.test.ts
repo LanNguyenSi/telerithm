@@ -51,6 +51,10 @@ vi.mock("../../src/config/index.js", () => ({
     naturalQueryRateLimitMax: 1000,
     alertRulesMaxPerTeam: 100,
     subscriptionsMaxPerUserPerTeam: 20,
+    // Cap checked by IssueService.trackErrors; the key must be present so
+    // a mocked config never compares against undefined. Default mirrors the
+    // config default.
+    issuesMaxPerTeam: 10000,
   },
 }));
 

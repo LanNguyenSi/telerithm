@@ -232,6 +232,11 @@ const configSchema = z.object({
   // kept across ticks rotates the rules so every enabled rule is evaluated once
   // per pass of ceil(rules / budget) ticks (see alert-evaluation-worker.ts).
   alertEvalMaxRulesPerTick: coercedIntSchema.positive().default(1000),
+  // Issues one team may own. At the cap an error with a new fingerprint
+  // creates no issue; a known fingerprint is still counted and updated. The
+  // check counts and then creates in two steps, so concurrent batches can
+  // exceed the cap by the batches in flight (see issue-service.ts).
+  issuesMaxPerTeam: coercedIntSchema.positive().default(10000),
   // Static token for GET /metrics and the per-dependency detail of
   // GET /api/v1/health (Authorization: Bearer). Unset or empty: /metrics
   // answers 404 (disabled) and health answers without the checks object; an
@@ -297,6 +302,7 @@ function loadConfig(): Config {
     alertRulesMaxPerTeam: process.env.ALERT_RULES_MAX_PER_TEAM,
     subscriptionsMaxPerUserPerTeam: process.env.SUBSCRIPTIONS_MAX_PER_USER_PER_TEAM,
     alertEvalMaxRulesPerTick: process.env.ALERT_EVAL_MAX_RULES_PER_TICK,
+    issuesMaxPerTeam: process.env.ISSUES_MAX_PER_TEAM,
     metricsToken: process.env.METRICS_TOKEN,
     trustProxy: process.env.TRUST_PROXY,
   });

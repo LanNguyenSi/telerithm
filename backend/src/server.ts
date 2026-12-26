@@ -5,6 +5,7 @@ import { connectDatabase, disconnectDatabase } from "./repositories/prisma.js";
 import { connectClickHouse, disconnectClickHouse } from "./repositories/clickhouse.js";
 import { connectRedis, disconnectRedis } from "./repositories/redis.js";
 import { AlertEvaluationWorker } from "./services/alert/alert-evaluation-worker.js";
+import { IssueExpiryWorker } from "./services/issue/issue-expiry-worker.js";
 
 async function connectWithRetry(
   name: string,
@@ -35,6 +36,7 @@ async function main() {
 
   const app = createApp();
   const alertWorker = new AlertEvaluationWorker();
+  const issueExpiryWorker = new IssueExpiryWorker();
 
   const server = app.listen(config.port, config.host, () => {
     logger.info({ port: config.port, host: config.host, env: config.nodeEnv }, "Server started");
@@ -72,12 +74,21 @@ async function main() {
     );
   }, 60_000);
 
-  process.on("SIGTERM", () => {
+  // Issue expiry (IssueExpiryWorker): the first delete runs one minute
+  // after start, then one every hour, and is stopped with the other timers below.
+  issueExpiryWorker.start();
+
+  const stopTimers = () => {
     clearInterval(selfMonitor);
+    issueExpiryWorker.stop();
+  };
+
+  process.on("SIGTERM", () => {
+    stopTimers();
     shutdown("SIGTERM");
   });
   process.on("SIGINT", () => {
-    clearInterval(selfMonitor);
+    stopTimers();
     shutdown("SIGINT");
   });
 }

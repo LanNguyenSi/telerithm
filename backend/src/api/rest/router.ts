@@ -2245,25 +2245,33 @@ writeRoute(
   "/issues/:id",
   teamFromResource(loadIssueTeamId, "Issue not found", issueUpdateSchema),
   async ({ req, res, teamId, input }) => {
-    let issue;
-    if (input.status) {
-      issue = await issueService.updateStatus(String(req.params.id), input.status);
-    }
-    if (input.assigneeId !== undefined) {
-      // An assignee must be a member of the issue's team; reject cross-team
-      // or non-member user ids.
-      if (input.assigneeId !== null) {
-        const assigneeMembership = await prisma.teamMember.findUnique({
-          where: { teamId_userId: { teamId, userId: input.assigneeId } },
-        });
-        if (!assigneeMembership) {
-          res.status(400).json({ error: "Assignee is not a member of the issue's team" });
-          return;
-        }
+    try {
+      let issue;
+      if (input.status) {
+        issue = await issueService.updateStatus(String(req.params.id), input.status);
       }
-      issue = await issueService.assign(String(req.params.id), input.assigneeId);
+      if (input.assigneeId !== undefined) {
+        // An assignee must be a member of the issue's team; reject cross-team
+        // or non-member user ids.
+        if (input.assigneeId !== null) {
+          const assigneeMembership = await prisma.teamMember.findUnique({
+            where: { teamId_userId: { teamId, userId: input.assigneeId } },
+          });
+          if (!assigneeMembership) {
+            res.status(400).json({ error: "Assignee is not a member of the issue's team" });
+            return;
+          }
+        }
+        issue = await issueService.assign(String(req.params.id), input.assigneeId);
+      }
+      res.json({ issue });
+    } catch (error) {
+      // The team resolver found the issue, but it can be deleted (for example
+      // by the expiry worker) before the write: P2025 answers the same 404 the
+      // resolver gives an unknown id, instead of a 500.
+      if (handlePrismaError(error, res, { notFound: "Issue not found" })) return;
+      throw error;
     }
-    res.json({ issue });
   },
 );
 
