@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-26T06:41:21Z, backup files are created for their owner only, the deploy targets refuse the placeholder password, and the password rotation prompts (`DEPLOYMENT.md`, `scripts/backup.sh`, `scripts/compose-required-password.test.sh`, `CHANGELOG.md`): the statements on retention, dump format and required variables hold, one line citation of `scripts/backup.sh` moved. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
+
 - 2026-12-24T08:24:56Z, the frontend lint covers the whole package and runs in CI (`ci.yml`, `ENGINEERING.md`, `CONTRIBUTING.md`, `README.md`, the frontend ESLint setup): none of these docs says anything about lint or the frontend CI job, no statement or citation changes. Re-stamped: api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
 
 - 2026-12-24T07:08:33Z, a CHANGELOG entry on failed requests of `/logs` and `/admin`: both docs cite `CHANGELOG.md` only for its `[0.1.1]` section, which is unchanged. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.

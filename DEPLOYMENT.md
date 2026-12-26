@@ -33,7 +33,7 @@ nano .env.production
 
 **Required variables:**
 
-- `POSTGRES_PASSWORD`: Strong password for PostgreSQL
+- `POSTGRES_PASSWORD`: Strong password for PostgreSQL. `.env.production.example` ships the line empty and compose refuses to start with it empty. Use letters and digits (for example the output of `openssl rand -hex 24`): the value is inserted unescaped into `DATABASE_URL`, so characters that are special in a URL break it. On a host whose database already exists, do not just edit this line, see [Rotating the PostgreSQL password](#rotating-the-postgresql-password).
 - `ADMIN_EMAIL`: Email of the instance admin. With `REGISTRATION_MODE=approval` or `invite-only`, the account registered with this address is the only one that becomes active (and instance admin) without approval; with the line empty, nobody becomes admin: no account can be approved and nobody can log in. `.env.production.example` ships the line empty (`ADMIN_EMAIL=`), so open the file and set your own address before the first start. Addresses are not verified, so register that account right after the first start, before the instance is reachable by others.
 
 **Optional:**
@@ -64,7 +64,7 @@ The deploy targets run on `master` only: each one runs `git pull --rebase origin
 
 `docker-compose.prod.yml` is the non-Traefik reference variant and is not what `make deploy` or the steps below use. It has its own Compose project name (`telerithm-standalone`), so running it from the production checkout does not touch the production containers or volumes; it also does not carry the production-only settings (Traefik labels, `OPENAI_*`, `TRUST_PROXY`). Its published ports are bound to the loopback interface only (backend `127.0.0.1:4000:4000`, frontend `127.0.0.1:3000:3000`), so this variant serves plain HTTP reachable only from the host itself, never from the rest of the network. To publish it you have to put a TLS-terminating reverse proxy on the same host in front of it; that proxy reaches the services over `127.0.0.1`. A reverse proxy running in its own container cannot reach the host's loopback ports, so it has to share a Docker network with these services and route to the container addresses (`backend:4000`, `frontend:3000`) instead. Without `TRUST_PROXY` the backend keys its rate limits on the socket peer, so every browser API call except the live tail stream goes through the frontend's `/bff` proxy and shares the frontend container's one bucket of 200 requests per minute; setting `TRUST_PROXY=1` there would let a caller on the host itself, or one behind a proxy on the host that forwards `X-Forwarded-For` on unchanged, choose its own key with that header (see [Rate limiting](docs/api.md#rate-limiting)). It takes its public URLs from two variables in `.env.production` instead of from edits to the file: `PUBLIC_API_URL` (the public API base, for example `https://telerithm.example.com/api/v1`, baked into the frontend image at build time, so rebuild the frontend after changing it) and `CORS_ORIGINS` (the browser origins the backend accepts, comma separated). Without them that file builds the frontend against `http://localhost:4000/api/v1` and accepts only `http://localhost:3000`. `docker-compose.traefik.yml` ignores both variables; it has the domain and origins written into the file, as described above.
 
-`POSTGRES_PASSWORD` is not one of those defaulted variables: both compose files now refuse to start without it. In both files, both places that use it (the `postgres` service environment and the backend `DATABASE_URL`) interpolate it with the `:?` form, so `docker compose -f docker-compose.prod.yml --env-file .env.production up` and the same command on `docker-compose.traefik.yml` (the deployed variant, and the one used above) stop with `POSTGRES_PASSWORD must be set in .env.production` (prod.yml) or `POSTGRES_PASSWORD must be set (.env.production for make deploy, .env for relay deploys)` (traefik.yml) instead of going on with a password that is unset: `docker-compose.prod.yml` used to fall back to a password that is public with the repository, and `docker-compose.traefik.yml` used to interpolate the bare `${POSTGRES_PASSWORD}`, which only warned that the variable is not set and rendered an empty password (`POSTGRES_PASSWORD: ""` and `postgresql://telerithm:@postgres...`). `make deploy`, `make deploy-backend` and `make deploy-frontend` check this themselves, before pulling and again right after the pull (the pull can bring in a compose file that references a new variable), and always before building or recreating anything: they run `docker compose -f docker-compose.traefik.yml --env-file .env.production config --quiet` (the `deploy-preflight` target before the pull, and the same recipe text expanded inline in the deploy recipe after it, so the check that runs after the pull is the one the parent make parsed before it and a pulled Makefile cannot rename, empty or weaken it) and refuse, naming what is missing and without printing the rendered config, when `.env.production` does not exist, when that command fails, or when it reports a `variable is not set` warning for any other variable the file references. A relay deploy (plain `docker compose` on `.env`, see "Updating") gets the same refusal from the required interpolation itself, so the variable has to be in `.env` there too. `scripts/compose-required-password.test.sh` (a CI step) fails when a default or a bare use comes back into either line of either file; the `PUBLIC_API_URL` and `CORS_ORIGINS` fallbacks described in the paragraph above are unchanged.
+`POSTGRES_PASSWORD` is not one of those defaulted variables: both compose files now refuse to start without it. In both files, both places that use it (the `postgres` service environment and the backend `DATABASE_URL`) interpolate it with the `:?` form, so `docker compose -f docker-compose.prod.yml --env-file .env.production up` and the same command on `docker-compose.traefik.yml` (the deployed variant, and the one used above) stop with `POSTGRES_PASSWORD must be set in .env.production` (prod.yml) or `POSTGRES_PASSWORD must be set (.env.production for make deploy, .env for relay deploys)` (traefik.yml) instead of going on with a password that is unset: `docker-compose.prod.yml` used to fall back to a password that is public with the repository, and `docker-compose.traefik.yml` used to interpolate the bare `${POSTGRES_PASSWORD}`, which only warned that the variable is not set and rendered an empty password (`POSTGRES_PASSWORD: ""` and `postgresql://telerithm:@postgres...`). `make deploy`, `make deploy-backend` and `make deploy-frontend` check this themselves, before pulling and again right after the pull (the pull can bring in a compose file that references a new variable), and always before building or recreating anything: they run `docker compose -f docker-compose.traefik.yml --env-file .env.production config --quiet` (the `deploy-preflight` target before the pull, and the same recipe text expanded inline in the deploy recipe after it, so the check that runs after the pull is the one the parent make parsed before it and a pulled Makefile cannot rename, empty or weaken it) and refuse, naming what is missing and without printing the rendered config, when `.env.production` does not exist, when that command fails, or when it reports a `variable is not set` warning for any other variable the file references. Before that check they refuse, without calling Docker, a `POSTGRES_PASSWORD` of `change-me` (also quoted), the placeholder that earlier versions of `.env.production.example` shipped, and point to [Rotating the PostgreSQL password](#rotating-the-postgresql-password). That check reads `.env.production` only (of several assignments the last one counts) and compares the text of that line, so a value that only becomes `change-me` through interpolation passes: a `POSTGRES_PASSWORD` set in the shell wins over the file in compose and is not looked at, and neither `scripts/backup.sh`, a `docker compose` command you type nor a relay deploy runs it. A relay deploy (plain `docker compose` on `.env`, see "Updating") gets the same refusal from the required interpolation itself, so the variable has to be in `.env` there too. `scripts/compose-required-password.test.sh` (a CI step) fails when a default or a bare use comes back into either line of either file; the `PUBLIC_API_URL` and `CORS_ORIGINS` fallbacks described in the paragraph above are unchanged.
 
 Removing that fallback from `docker-compose.prod.yml` is not a password rotation. A `telerithm-standalone_pgdata` volume created while the fallback was still in the file has the role's password set to `telerithm` on disk, and `POSTGRES_PASSWORD` reaches Postgres only when the data directory is initialised (see "Rotating the PostgreSQL password"), so a newly chosen value leaves the role on the public password and the backend cannot sign in with it. Bring such a host up in two steps. First put `POSTGRES_PASSWORD=telerithm`, the password the existing volume accepts, in `.env.production`; that is unavoidable now anyway for the commands in this document, because Compose interpolates the file before them and so refuses them without the variable. That refusal is not every subcommand: measured with the variable unset, a host that gives the project name the way the project name note under "Verify Deployment" below allows (`COMPOSE_PROJECT_NAME` in the server shell or in the `--env-file`, or `-p <old prefix>` on the command line) gets past it in part: with `COMPOSE_PROJECT_NAME` set, `exec`, `ps` and `logs` work against a running stack, with `-p` only `exec` does, and `up` and `config` stop with the message above in every form. Then follow "Rotating the PostgreSQL password" with `-f docker-compose.prod.yml --env-file .env.production` in place of the `docker-compose.traefik.yml` form its commands use: all four steps transfer, step 1 included, which runs `psql` inside the container over the local socket the way that section already relies on, so it does not need the new value in the file yet.
 
@@ -326,7 +326,7 @@ To give ClickHouse a user with a password, add files to `backend/clickhouse/user
    </clickhouse>
    ```
 
-   Get the hash without leaving the password in the shell history: `read -rs PW; printf '%s' "$PW" | sha256sum | cut -d' ' -f1` (only the first field is the hash). Check it: `docker compose -f docker-compose.traefik.yml --env-file .env.production exec clickhouse clickhouse-client --user telerithm --password "$PW" --query "SELECT getSetting('max_memory_usage')"` returns `2147483648`, so the `default` profile from `limits.xml` applies to the new user.
+   Get the hash without leaving the password in the shell history: `read -rs PW; printf '%s' "$PW" | sha256sum | cut -d' ' -f1; unset PW` (only the first field is the hash). Check it: `docker compose -f docker-compose.traefik.yml --env-file .env.production exec clickhouse clickhouse-client --user telerithm --ask-password --query "SELECT getSetting('max_memory_usage')"` asks for the password, so it is in no process's argument list (never pass it with `--password`), and returns `2147483648`, so the `default` profile from `limits.xml` applies to the new user.
 
 2. Point the backend at the new user. `CLICKHOUSE_URL` is written into `docker-compose.traefik.yml` (`http://clickhouse:8123`); change it to `http://telerithm:<password>@clickhouse:8123`, with special characters in the password percent-encoded, and commit the edit on the server checkout as described for the domain edit above (the file now holds the password in clear text, so keep the server checkout private). Recreate the backend so it picks up the new value (`docker compose -f docker-compose.traefik.yml --env-file .env.production up -d backend`) and check `GET /api/v1/health`: unauthenticated it answers the status code (503 while ClickHouse is unreachable) but names no dependency, so read the per-dependency detail with the metrics token (see "Prometheus metrics"): `docker compose -f docker-compose.traefik.yml --env-file .env.production exec backend node -e "fetch('http://127.0.0.1:4000/api/v1/health',{headers:{authorization:'Bearer '+process.env.METRICS_TOKEN}}).then(r=>r.json()).then((b)=>console.log(b.status,JSON.stringify(b.checks)))"` must print `ok` with `clickhouse: "ok"`. The token has to be set in the backend's environment for that per-dependency detail: with `METRICS_TOKEN` unset the command prints `ok undefined` (no `checks` object is returned to an unauthenticated caller), and there a `status` of `ok` on its own is the signal that every dependency answered.
 
@@ -355,14 +355,18 @@ The first deploy after this layout (the compose mounts changed) recreates the Cl
 
 `POSTGRES_PASSWORD` only sets the password when Postgres creates a new data volume. Changing it in `.env.production` alone does not change the database role, so the backend cannot sign in after its next restart, and the backend health check can stay green while queries fail. Change the role first, then the file:
 
+Do not put the password on a command line (`ALTER USER ... PASSWORD` in `psql -c`, `echo` or `sed` into the file): every local user can read the arguments of a running process, and the shell history keeps them. `\password` below asks for it twice on the terminal and sends Postgres only its hash, so run it from an interactive shell (no `-T`).
+
 ```bash
 # 1. Change the role's password. Use a password that is safe inside a URL
 #    (letters and digits, for example the output of `openssl rand -hex 24`):
 #    docker-compose.traefik.yml inserts it unescaped into DATABASE_URL.
+#    Stop here if psql reports an error ("Passwords didn't match.").
 docker compose -f docker-compose.traefik.yml --env-file .env.production exec postgres \
-  psql -U telerithm -c "ALTER USER telerithm PASSWORD 'NEW_PASSWORD'"
+  psql -U telerithm -c '\password telerithm'
 
-# 2. Set POSTGRES_PASSWORD=NEW_PASSWORD in .env.production.
+# 2. Set POSTGRES_PASSWORD to the same value in .env.production, in an editor.
+nano .env.production
 
 # 3. Recreate the backend so it connects with the new password.
 docker compose -f docker-compose.traefik.yml --env-file .env.production \
@@ -425,7 +429,7 @@ It publishes default Node process metrics plus Telerithm series for HTTP request
 
 ## Backup
 
-`scripts/backup.sh` dumps both datastores of the stack this guide deploys (`docker-compose.traefik.yml`, with `.env.production` when it exists). The ClickHouse part of it is the `logs` table only (`scripts/backup.sh:152`); `backend/clickhouse/init.sql:17` also creates an `anomalies` table, which no code writes today (see [docs/okf/clickhouse-retention-and-memory-limits.md](docs/okf/clickhouse-retention-and-memory-limits.md)), so today the dump covers every ClickHouse table that can hold data. Nothing detects the gap when that stops being true: a new ClickHouse table that code starts writing is not dumped until `scripts/backup.sh` and the restore steps below are extended for it. The script exits non-zero without writing anything when that compose file is missing or its `postgres` or `clickhouse` service is not running, so a scheduled run cannot report success for a stack that is not the production one.
+`scripts/backup.sh` dumps both datastores of the stack this guide deploys (`docker-compose.traefik.yml`, with `.env.production` when it exists). The ClickHouse part of it is the `logs` table only (`scripts/backup.sh:160`); `backend/clickhouse/init.sql:17` also creates an `anomalies` table, which no code writes today (see [docs/okf/clickhouse-retention-and-memory-limits.md](docs/okf/clickhouse-retention-and-memory-limits.md)), so today the dump covers every ClickHouse table that can hold data. Nothing detects the gap when that stops being true: a new ClickHouse table that code starts writing is not dumped until `scripts/backup.sh` and the restore steps below are extended for it. The script exits non-zero without writing anything when that compose file is missing or its `postgres` or `clickhouse` service is not running, so a scheduled run cannot report success for a stack that is not the production one.
 
 ```bash
 # Manual run
@@ -441,6 +445,19 @@ Each run writes `<backup_dir>/<timestamp>/postgres.sql.gz` and `clickhouse_logs.
 - `BACKUP_ENV_FILE`: env file passed to compose (default: `.env.production` in the repository root; skipped when it does not exist).
 - `BACKUP_OFFHOST_HOOK`: path of an executable that copies the finished backup off the host. It is called with the backup directory as its only argument. Unset or empty means the backup stays on this host. A failing hook makes the script exit 1 and keeps the local backup.
 
+The dumps hold user data, so the script runs with `umask 077`: the directories it creates are 0700 and the dumps 0600, whatever the caller's umask. An off-host hook inherits that umask. The script does not change the mode of a backup directory that already exists, because it may be a shared one, and it does not touch earlier backups. Tighten those once, as the user that owns them (replace `/backups/telerithm` with your backup directory; only the `YYYYMMDD_HHMMSS` directories in it and the files directly inside them are changed):
+
+```bash
+find -H /backups/telerithm -mindepth 1 -maxdepth 1 -type d \
+  -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]' \
+  -exec chmod 700 {} +
+find -H /backups/telerithm -mindepth 2 -maxdepth 2 -type f \
+  -path '*/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/*' \
+  -exec chmod 600 {} +
+```
+
+Dumps you made by hand with the commands below before they set `umask 077` (`backup_*.sql`, `backup.sql`, `pre-restore.sql`, `logs_backup.native`) need a `chmod 600` by name. The `umask` works on new files only: a command that writes over an existing file keeps that file's mode, so tighten or remove the old file first.
+
 A backup that stays on the server is lost with the server. Set `BACKUP_OFFHOST_HOOK` to a script that copies the directory to storage you control. The dumps hold every user's data and password hashes, and a dump taken before the migration `20261219160000_hash_log_source_keys` also holds the source API keys in clear text (see Security model), so the hook should encrypt before the data leaves the host, for example:
 
 ```bash
@@ -454,14 +471,14 @@ tar -C "$(dirname "$1")" -cz "$(basename "$1")" \
 
 Then run `BACKUP_OFFHOST_HOOK=/root/bin/telerithm-offsite.sh ./scripts/backup.sh /backups/telerithm` (in cron, put the variable in the crontab line or in the cron environment). The script does not run restores: test one against a scratch stack before relying on the backups.
 
-The commands below are the manual equivalents and the restore steps. The script's ClickHouse file is gzip-compressed Native, so check and decompress both script files first, and stop if a command fails: `gunzip -t` finds a truncated archive, which `gunzip -c` would still partly write (`gunzip -t postgres.sql.gz && gunzip -c postgres.sql.gz > backup.sql`, `gunzip -t clickhouse_logs.native.gz && gunzip -c clickhouse_logs.native.gz > logs_backup.native`). Every `exec` below whose output is redirected to a file uses `-T`: it turns off the pseudo-terminal Compose would otherwise allocate, whose line-ending conversion corrupts a redirected dump (`scripts/backup.sh` dumps the same way, `exec -T` at `scripts/backup.sh:142`).
+The commands below are the manual equivalents and the restore steps. The script's ClickHouse file is gzip-compressed Native, so check and decompress both script files first, and stop if a command fails: `gunzip -t` finds a truncated archive, which `gunzip -c` would still partly write (`(umask 077; gunzip -t postgres.sql.gz && gunzip -c postgres.sql.gz > backup.sql)`, `(umask 077; gunzip -t clickhouse_logs.native.gz && gunzip -c clickhouse_logs.native.gz > logs_backup.native)`; the `umask` keeps the decompressed copies readable by you only). Every `exec` below whose output is redirected to a file uses `-T`: it turns off the pseudo-terminal Compose would otherwise allocate, whose line-ending conversion corrupts a redirected dump (`scripts/backup.sh` dumps the same way, `exec -T` at `scripts/backup.sh:150`).
 
 ### PostgreSQL
 
 ```bash
-# Backup
-docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T postgres \
-  pg_dump -U telerithm telerithm > backup_$(date +%Y%m%d).sql
+# Backup (umask 077 in a subshell: the dump is readable by you only)
+(umask 077; docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T postgres \
+  pg_dump -U telerithm telerithm > backup_$(date +%Y%m%d).sql)
 ```
 
 Restore into an empty target, in this order, with the backend stopped from step 2 on (step 1 reads the live database while it is still up):
@@ -469,8 +486,8 @@ Restore into an empty target, in this order, with the backend stopped from step 
 ```bash
 # 1. Check the dump and keep what is there now
 test -s backup.sql
-docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T postgres \
-  pg_dump -U telerithm telerithm > pre-restore.sql
+(umask 077; docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T postgres \
+  pg_dump -U telerithm telerithm > pre-restore.sql)
 test -s pre-restore.sql
 
 # 2. Stop the backend (see the note below)
@@ -498,9 +515,9 @@ A truncated plain-text dump is not detected by any of this: it restores with exi
 Export the `logs` table in ClickHouse's Native format; this needs no server configuration:
 
 ```bash
-# Backup
-docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T clickhouse \
-  clickhouse-client --query "SELECT * FROM logs FORMAT Native" > logs_backup.native
+# Backup (umask 077 in a subshell: the dump is readable by you only)
+(umask 077; docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T clickhouse \
+  clickhouse-client --query "SELECT * FROM logs FORMAT Native" > logs_backup.native)
 
 # Restore: empty the table first (see the note below)
 docker compose -f docker-compose.traefik.yml --env-file .env.production exec -T clickhouse \
