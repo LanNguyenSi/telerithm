@@ -352,15 +352,27 @@ describe("incident actions reject transitions the current status does not allow"
 });
 
 describe("subscriptions: the EMAIL channel is rejected until an email transport exists", () => {
-  it("POST /subscriptions with channel EMAIL answers 400 naming the reason, nothing is created", async () => {
-    const res = await app.post("/api/v1/subscriptions").set(auth).send({ teamId: "t1", channel: "EMAIL", config: {} });
+  const emailUnsupported =
+    "EMAIL subscriptions are not supported yet because no email transport is configured";
 
-    expect(res.status).toBe(400);
-    expect(res.body.error.fieldErrors.channel).toEqual([
-      expect.stringContaining("EMAIL subscriptions are not supported yet because no email transport is configured"),
-    ]);
-    expect(db.alertSubscription.create).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["an empty config", {}],
+    ["a config key EMAIL does not read", { url: "http://93.184.216.34/hook" }],
+  ] as const)(
+    "POST /subscriptions with channel EMAIL and %s answers 400 naming the channel, nothing is created",
+    async (_label, config) => {
+      const res = await app
+        .post("/api/v1/subscriptions")
+        .set(auth)
+        .send({ teamId: "t1", channel: "EMAIL", config });
+
+      // The channel is the field that has to be fixed first, so the answer is
+      // the flatten object naming it even when the config breaks a rule too.
+      expect(res.status).toBe(400);
+      expect(res.body.error.fieldErrors.channel).toEqual([expect.stringContaining(emailUnsupported)]);
+      expect(db.alertSubscription.create).not.toHaveBeenCalled();
+    },
+  );
 
   it("PUT /subscriptions/:id switching the channel to EMAIL answers 400, nothing is updated", async () => {
     const res = await app.put("/api/v1/subscriptions/sub-1").set(auth).send({ channel: "EMAIL" });
@@ -611,6 +623,19 @@ describe("PUT /subscriptions/:id: the webhook URL is checked against the channel
       select: { channel: true, config: true, updatedAt: true },
     });
     expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
+  });
+
+  it("a body that repeats the stored channel is still URL-checked (only the shape check is change-only)", async () => {
+    db.alertSubscription.findFirst.mockResolvedValue(stored("WEBHOOK", { url: "http://10.0.0.1/hook" }));
+
+    const res = await put({ channel: "WEBHOOK", enabled: false });
+
+    // The URL check keeps the rule it had before the shape rules: a body that
+    // names a channel is validated with the config that stays, changed channel
+    // or not.
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("Webhook host resolves to a blocked address range");
+    expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
   });
 
   it("a config change on a stored EMAIL row without a channel has no URL key and is not checked", async () => {
@@ -1053,6 +1078,39 @@ describe("PUT /subscriptions/:id: the stored config is checked only when the wri
     expect(res.body.error).toContain('Unknown subscription config key "url" for channel EMAIL');
     expect(mockLookup).not.toHaveBeenCalled();
     expect(db.alertSubscription.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an EMAIL config of 321 characters is refused and one of 320 is written", async () => {
+    const email = (length: number) => `${"u".repeat(length - 5)}@e.co`;
+    db.alertSubscription.findFirst.mockResolvedValue(stored("EMAIL", { email: "old@example.com" }));
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    const tooLong = await put({ config: { email: email(321) } });
+    const atLimit = await put({ config: { email: email(320) } });
+
+    expect(tooLong.status).toBe(400);
+    expect(tooLong.body.error).toBe('The subscription config key "email" must be at most 320 characters');
+    expect(atLimit.status).toBe(200);
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
+  });
+
+  it("a body that repeats the stored channel checks nothing: a legacy row stays switchable", async () => {
+    db.alertSubscription.findFirst
+      .mockResolvedValueOnce(
+        stored("WEBHOOK", { url: "http://93.184.216.34/x", note: "legacy", secret: "s".repeat(400) }),
+      )
+      .mockResolvedValueOnce(readBack);
+    db.alertSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+    // A UI that sends the channel it shows along with its switch says nothing
+    // new, so the stored config (an extra key, an over-long secret) is not
+    // held against a rule it was written before, exactly as with a body that
+    // names no channel.
+    const res = await put({ channel: "WEBHOOK", enabled: false });
+
+    expect(res.status).toBe(200);
+    expect(res.body.subscription).toEqual(readBack);
+    expect(db.alertSubscription.updateMany).toHaveBeenCalledOnce();
   });
 
   it("a row above the cap whose config carries an extra key can still be switched off", async () => {

@@ -546,25 +546,44 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
   let dispatcher: NotificationDispatcher;
 
   // Every send stays open until the test opens it, so the number of requests
-  // the dispatcher lets through at once is observable without sleeping.
+  // the dispatcher lets through at once, and which subscriber a freed slot
+  // went to, are observable without sleeping. Sends are identified by their
+  // target URL, which the subscriber helpers derive from their index.
   function controllableWebhook() {
-    const releases: Array<() => void> = [];
+    const opened: Array<() => void> = [];
+    const openByTarget = new Map<string, Array<() => void>>();
+    const started: string[] = [];
     let inFlight = 0;
     let maxInFlight = 0;
-    mockSendWebhook.mockImplementation(() => {
+    mockSendWebhook.mockImplementation((url: string) => {
+      started.push(url);
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       return new Promise<void>((resolve) => {
-        releases.push(() => {
+        const settle = () => {
           inFlight -= 1;
           resolve();
-        });
+        };
+        opened.push(settle);
+        const list = openByTarget.get(url) ?? [];
+        list.push(settle);
+        openByTarget.set(url, list);
       });
     });
     return {
-      releases,
-      get started() {
-        return mockSendWebhook.mock.calls.length;
+      // Every send that started, in start order, labelled by its target URL.
+      started,
+      get count() {
+        return started.length;
+      },
+      // Ends the oldest open send to this target; false when none is open.
+      settle(url: string): boolean {
+        const list = openByTarget.get(url);
+        if (!list || list.length === 0) return false;
+        const next = list.shift();
+        if (!next) return false;
+        next();
+        return true;
       },
       get maxInFlight() {
         return maxInFlight;
@@ -573,22 +592,28 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
       // one appears. A single synchronous pass would miss the send that only
       // starts after a release settles.
       async drain() {
-        let opened = 0;
-        for (let round = 0; round < 20; round++) {
-          while (opened < releases.length) releases[opened++]();
+        let openedCount = 0;
+        for (let round = 0; round < 40; round++) {
+          while (openedCount < opened.length) opened[openedCount++]();
           await new Promise((resolve) => setTimeout(resolve, 0));
-          if (opened === releases.length) return;
+          if (openedCount === opened.length) return;
         }
         throw new Error("the dispatcher kept starting sends");
       },
     };
   }
 
-  const subscriber = (n: number, teamSuffix = "") =>
-    makeWebhookSubscriber({ id: `sub-${teamSuffix}${n}`, config: { url: `https://hooks.example.com/${n}` } });
+  const target = (n: number, suffix = "") => `https://hooks.example.com/${suffix}${n}`;
 
-  const subscribers = (count: number, teamSuffix = "") =>
-    Array.from({ length: count }, (_, i) => subscriber(i, teamSuffix));
+  const subscriber = (n: number, teamSuffix = "", userId = "user-1") =>
+    makeWebhookSubscriber({
+      id: `sub-${teamSuffix}${n}`,
+      config: { url: target(n, teamSuffix) },
+      user: { id: userId, email: `${userId}@example.com`, name: userId },
+    });
+
+  const subscribers = (count: number, teamSuffix = "", userId = "user-1") =>
+    Array.from({ length: count }, (_, i) => subscriber(i, teamSuffix, userId));
 
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -605,17 +630,215 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
     const dispatching = dispatcher.dispatch(INCIDENT);
     await flush();
 
-    expect(hook.started).toBe(10);
+    expect(hook.count).toBe(10);
     expect(hook.maxInFlight).toBe(10);
 
-    hook.releases[0]();
+    expect(hook.settle(target(0))).toBe(true);
     await flush();
-    expect(hook.started).toBe(11);
+    expect(hook.count).toBe(11);
     expect(hook.maxInFlight).toBe(10);
+    // The freed slot went to the subscriber that queued first.
+    expect(hook.started[10]).toBe(target(10));
 
     await hook.drain();
     await dispatching;
     expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("gives the first freed slot to another user's waiting send, not to the queue of the user whose targets hang", async () => {
+    // Eleven sends of user-1 (so one of them queues) next to one send of
+    // user-2, and no target answers until the test ends it.
+    mockFindForIncident.mockResolvedValueOnce([...subscribers(11), subscriber(0, "b", "user-2")]);
+    const hook = controllableWebhook();
+
+    const dispatching = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.count).toBe(10);
+
+    // user-1's eleventh send queued first and user-2's send second, but a
+    // freed slot goes to the user who holds the fewest of this team's slots:
+    // user-2 holds none, so it goes ahead of the earlier arrival of the user
+    // who already holds nine. That is what keeps a teammate of a user with ten
+    // hanging targets from waiting behind that user's whole queue.
+    expect(hook.settle(target(0))).toBe(true);
+    await flush();
+    expect(hook.started[10]).toBe(target(0, "b"));
+    expect(hook.count).toBe(11);
+    expect(hook.maxInFlight).toBe(10);
+
+    // Nothing is lost: user-1's queued send is served by the next free slot.
+    expect(hook.settle(target(1))).toBe(true);
+    await flush();
+    expect(hook.started[11]).toBe(target(10));
+
+    await hook.drain();
+    await dispatching;
+    expect(hook.count).toBe(12);
+    expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("among the users with the fewest sends in flight, the one that queued first goes first", async () => {
+    // Ten sends hold the slots: three of user-1, two of user-2, five of user-3.
+    // Then user-1 queues one more send and user-2 queues one more.
+    mockFindForIncident.mockResolvedValueOnce([
+      ...subscribers(3),
+      ...subscribers(2, "b", "user-2"),
+      subscriber(0, "c", "user-3"),
+      subscriber(1, "c", "user-3"),
+      subscriber(2, "c", "user-3"),
+      subscriber(3, "c", "user-3"),
+      subscriber(4, "c", "user-3"),
+      subscriber(3),
+      subscriber(2, "b", "user-2"),
+    ]);
+    const hook = controllableWebhook();
+
+    const dispatching = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.count).toBe(10);
+
+    // One of user-1's three sends ends, so both queued users hold two slots
+    // each: equal counts, so the send that has waited longer wins (user-1's,
+    // which queued first). A user count that stayed too high would see user-1
+    // at three and pick user-2's later arrival instead.
+    expect(hook.settle(target(0))).toBe(true);
+    await flush();
+    expect(hook.started[10]).toBe(target(3));
+    expect(hook.count).toBe(11);
+
+    await hook.drain();
+    await dispatching;
+    expect(hook.count).toBe(12);
+    expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("keeps a team's queue while its sends are still running", async () => {
+    // The queue entry may only go away when the team is really idle: dropped
+    // with sends still running, the next arrival would find an empty queue and
+    // start at once, lifting the team past its ten.
+    mockFindForIncident.mockResolvedValueOnce(subscribers(12));
+    const hook = controllableWebhook();
+
+    const first = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.count).toBe(10);
+
+    // The two queued sends get their slots; ending one of them leaves nobody
+    // waiting while nine sends are still open.
+    expect(hook.settle(target(0))).toBe(true);
+    expect(hook.settle(target(1))).toBe(true);
+    await flush();
+    expect(hook.count).toBe(12);
+    expect(hook.settle(target(10))).toBe(true);
+    await flush();
+    expect(hook.count).toBe(12);
+
+    // A later incident of the same team sees the nine sends that are open: one
+    // starts at once, the other two wait for a slot.
+    mockFindForIncident.mockResolvedValueOnce(subscribers(3, "b"));
+    const second = dispatcher.dispatch({ ...INCIDENT, id: "inc-002" });
+    await flush();
+    expect(hook.count).toBe(13);
+    expect(hook.maxInFlight).toBe(10);
+
+    await hook.drain();
+    await Promise.all([first, second]);
+    expect(hook.count).toBe(15);
+    expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("bounds one team's sends across three staggered incidents of one user, in arrival order", async () => {
+    // One dispatcher per incident, as the alert worker builds them.
+    mockFindForIncident.mockResolvedValueOnce(subscribers(12));
+    const hook = controllableWebhook();
+
+    const first = dispatcher.dispatch(INCIDENT);
+    await flush();
+    expect(hook.count).toBe(10);
+
+    // Two slots free: the two queued sends of the same user start, in the order
+    // they arrived, and ten stay the most that are in flight at once.
+    expect(hook.settle(target(0))).toBe(true);
+    expect(hook.settle(target(1))).toBe(true);
+    await flush();
+    expect(hook.started.slice(10)).toEqual([target(10), target(11)]);
+    expect(hook.count).toBe(12);
+
+    // A second incident of the same team arrives while all ten slots are held,
+    // so all three of its sends wait.
+    mockFindForIncident.mockResolvedValueOnce(subscribers(3, "b"));
+    const second = new NotificationDispatcher().dispatch({ ...INCIDENT, id: "inc-002" });
+    await flush();
+    expect(hook.count).toBe(12);
+
+    // Three sends end, each handing its slot to the send that has waited
+    // longest: the second incident's, in its arrival order.
+    expect(hook.settle(target(2))).toBe(true);
+    expect(hook.settle(target(3))).toBe(true);
+    expect(hook.settle(target(4))).toBe(true);
+    await flush();
+    expect(hook.started.slice(12)).toEqual([target(0, "b"), target(1, "b"), target(2, "b")]);
+    expect(hook.count).toBe(15);
+    expect(hook.maxInFlight).toBe(10);
+
+    // A third incident arrives with the ten slots held again, so nothing starts.
+    mockFindForIncident.mockResolvedValueOnce(subscribers(2, "c"));
+    const third = new NotificationDispatcher().dispatch({ ...INCIDENT, id: "inc-003" });
+    await flush();
+    expect(hook.count).toBe(15);
+
+    await hook.drain();
+    await Promise.all([first, second, third]);
+    expect(hook.count).toBe(17);
+    expect(hook.maxInFlight).toBe(10);
+  });
+
+  it("runs a retry only with a slot, so retries cannot lift a team above 10 in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      // The first subscriber's target answers at once with a failure, the other
+      // ten never answer on their own, so the retry of the first one arrives
+      // while the team's ten slots are held by sends that are still open.
+      mockFindForIncident.mockResolvedValue(subscribers(11));
+      const pending: Array<() => void> = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+      mockSendWebhook.mockImplementation((url: string) => {
+        if (url === target(0)) return Promise.reject(new Error("target down"));
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise<void>((resolve) => {
+          pending.push(() => {
+            inFlight -= 1;
+            resolve();
+          });
+        });
+      });
+
+      const dispatching = dispatcher.dispatch(INCIDENT);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSendWebhook).toHaveBeenCalledTimes(11);
+      expect(maxInFlight).toBe(10);
+
+      // Past the 1 s backoff: the retry waits, it does not run outside the
+      // budget next to the ten sends that are still open.
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(mockSendWebhook).toHaveBeenCalledTimes(11);
+      expect(maxInFlight).toBe(10);
+
+      // One of the ten ends and its slot goes to the waiting retry.
+      pending[0]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSendWebhook).toHaveBeenCalledTimes(12);
+      expect(maxInFlight).toBe(10);
+
+      for (const settle of pending.slice(1)) settle();
+      await vi.runAllTimersAsync();
+      await dispatching;
+      expect(mockSendWebhook).toHaveBeenCalledTimes(13);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("runs a send of another team immediately while the first team's 10 slots are held", async () => {
@@ -624,7 +847,7 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
 
     const slowTeam = dispatcher.dispatch(INCIDENT);
     await flush();
-    expect(hook.started).toBe(10);
+    expect(hook.count).toBe(10);
 
     const other = { ...INCIDENT, id: "inc-002", teamId: "team-002" };
     mockFindForIncident.mockResolvedValueOnce([subscriber(0, "other")]);
@@ -632,7 +855,7 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
     await flush();
 
     // The second team's one send went out next to the first team's ten.
-    expect(hook.started).toBe(11);
+    expect(hook.count).toBe(11);
     expect(hook.maxInFlight).toBe(11);
 
     await hook.drain();
@@ -700,14 +923,14 @@ describe("NotificationDispatcher.dispatch — one team's in-flight budget", () =
 
     const dispatching = dispatcher.dispatch(INCIDENT);
     await flush();
-    expect(hook.started).toBe(10);
+    expect(hook.count).toBe(10);
 
     // The test route builds its own dispatcher and sends one loaded
     // subscription; it has its own per-user rate limiter, not this budget. The
     // send starts while all ten delivery slots of the same team are held.
     const testSend = dispatcher.dispatchToSubscription(subscriber(0), INCIDENT);
     await flush();
-    expect(hook.started).toBe(11);
+    expect(hook.count).toBe(11);
 
     await hook.drain();
     await Promise.all([dispatching, testSend]);

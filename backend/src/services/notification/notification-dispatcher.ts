@@ -46,8 +46,11 @@ export class NotificationDispatcher {
 
     // One slot of the team's in-flight budget per attempt: 11 subscribers of a
     // team are all delivered, but only 10 requests go out at a time, and a team
-    // whose targets are slow never delays another team's incident.
-    const runAttempt = (send: () => Promise<void>) => withTeamSendSlot(incident.teamId, send);
+    // whose targets are slow never delays another team's incident. The
+    // subscriber's user is passed so a freed slot goes to the user of this team
+    // with the fewest sends in flight, not to whoever queued first.
+    const runAttempt = (userId: string, send: () => Promise<void>) =>
+      withTeamSendSlot(incident.teamId, userId, send);
 
     const tasks = subscribers.map(
       (sub: {
@@ -89,14 +92,14 @@ export class NotificationDispatcher {
       user: { id: string; email: string; name: string };
     },
     incident: IncidentInfo,
-    // Wraps one attempt (used for the team's in-flight slot); the default runs
-    // the attempt directly. The backoff wait below stays outside it, so a slot
-    // is free while a retry is waiting.
-    runAttempt: (send: () => Promise<void>) => Promise<void> = (send) => send(),
+    // Wraps one attempt (used for the team's in-flight slot, keyed by the
+    // subscriber's user); the default runs the attempt directly. The backoff
+    // wait below stays outside it, so a slot is free while a retry is waiting.
+    runAttempt: (userId: string, send: () => Promise<void>) => Promise<void> = (_userId, send) => send(),
   ): Promise<void> {
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
       try {
-        await runAttempt(() => this.sendOnce(subscription, incident));
+        await runAttempt(subscription.user.id, () => this.sendOnce(subscription, incident));
         // Success
         return;
       } catch (err) {

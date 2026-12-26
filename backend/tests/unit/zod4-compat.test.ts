@@ -211,8 +211,8 @@ describe("records keep the zod 3 accept-set and output", () => {
   // Changed on purpose: the subscription config is no longer a free-form
   // record. It carries only the keys of the channel, each as a string of a
   // bounded length (WEBHOOK url <= 2048 and secret <= 256, SLACK and MSTEAMS
-  // webhook_url <= 2048, EMAIL email), so the arbitrary JSON values this row
-  // used to pin are refused. The known keys still pass through unchanged.
+  // webhook_url <= 2048, EMAIL email <= 320), so the arbitrary JSON values this
+  // row used to pin are refused. The known keys still pass through unchanged.
   it("createSubscriptionSchema.config accepts the known keys of the channel unchanged", () => {
     const config = { url: "https://hooks.example.com/x", secret: "s3cr3t" };
     const result = createSubscriptionSchema.safeParse({ teamId: "t1", channel: "WEBHOOK", config });
@@ -238,6 +238,23 @@ describe("records keep the zod 3 accept-set and output", () => {
   it("createSubscriptionSchema.config accepts the empty object", () => {
     const result = createSubscriptionSchema.safeParse({ teamId: "t1", channel: "WEBHOOK", config: {} });
     expect(result.success && result.data.config).toEqual({});
+  });
+
+  // The email address is length-capped like the URL and the secret; the other
+  // email fields of these schemas (register, login, invite) are not.
+  it.each([
+    [320, true],
+    [321, false],
+  ])("the config check accepts an email of %d characters: %s", (length, accepted) => {
+    const email = `${"u".repeat(length - 5)}@e.co`;
+    expect(email).toHaveLength(length);
+    const result = updateSubscriptionSchema.safeParse({ config: { email } });
+    expect(result.success).toBe(accepted);
+    if (!result.success) {
+      expect(result.error.issues.find((issue) => issue.path[0] === "config")?.message).toContain(
+        'The subscription config key "email" must be at most 320 characters',
+      );
+    }
   });
 
   it("updateSubscriptionSchema.config stays optional", () => {

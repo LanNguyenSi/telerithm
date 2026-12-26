@@ -304,12 +304,14 @@ const subscriptionChannelSchema = z
 
 // The channel decides which config keys exist and how long their values may
 // be. Every value is a string: a URL at most 2048 characters, the signing
-// secret at most 256, the EMAIL address like the other email fields (no cap).
-// Unknown keys, other value types and longer strings answer 400. The rules
-// cover writes only: a row stored before them keeps its keys and is still
-// delivered, because the dispatcher reads only the keys of its channel.
+// secret at most 256, the EMAIL address at most 320 (the practical bound for
+// one address; no other email field is length-capped). Unknown keys, other
+// value types and longer strings answer 400. The rules cover writes only: a
+// row stored before them keeps its keys and is still delivered, because the
+// dispatcher reads only the keys of its channel.
 export const SUBSCRIPTION_CONFIG_MAX_URL_LENGTH = 2048;
 export const SUBSCRIPTION_CONFIG_MAX_SECRET_LENGTH = 256;
+export const SUBSCRIPTION_CONFIG_MAX_EMAIL_LENGTH = 320;
 
 const SUBSCRIPTION_CONFIG_KEYS_BY_CHANNEL: Record<string, readonly string[]> = {
   WEBHOOK: ["url", "secret"],
@@ -324,6 +326,7 @@ const SUBSCRIPTION_CONFIG_MAX_LENGTH: Record<string, number> = {
   url: SUBSCRIPTION_CONFIG_MAX_URL_LENGTH,
   webhook_url: SUBSCRIPTION_CONFIG_MAX_URL_LENGTH,
   secret: SUBSCRIPTION_CONFIG_MAX_SECRET_LENGTH,
+  email: SUBSCRIPTION_CONFIG_MAX_EMAIL_LENGTH,
 };
 
 // One error string for the first rule the config breaks, or null when it holds.
