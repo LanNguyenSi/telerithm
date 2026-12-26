@@ -342,7 +342,8 @@ describe("StreamingService unsent data per connection", () => {
     const held: Array<(error?: Error) => void> = [];
     const res = fakeRes();
     res.write.mockImplementation((_chunk: string, done: (error?: Error) => void) => held.push(done));
-    const take = (writes = Infinity, error?: Error) => {
+    // Bounded, so a service that never stops writing fails instead of hanging.
+    const take = (writes = 10_000, error?: Error) => {
       for (let i = 0; i < writes && held.length > 0; i++) held.shift()!(error);
     };
     return Object.assign(res, { take });
