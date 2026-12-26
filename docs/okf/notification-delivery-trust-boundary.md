@@ -3,7 +3,7 @@ type: invariant
 title: Notification delivery trust boundary - every subscriber URL is vetted and then dialled at the vetted address by safeFetch
 description: Webhook, Slack and Teams targets are caller-supplied strings stored in AlertSubscription.config; the three senders (sendWebhook, sendSlackMessage in the dispatcher, sendMsTeamsMessage) each hand the exact URL to safeFetch, which vets it with resolveSafeTarget and then connects only to the addresses that call vetted (the name is resolved once, the connect-time lookup answers from that set), never follows a redirect and times out after 10 s; that delivery-time check is the only one that runs on every path, because the input-boundary check in router.ts does not run on every write. A write may only store the keys its channel reads, as strings of a bounded length, and one team's delivery holds at most 10 requests in flight. EMAIL sends nothing. Also covers who can configure a target, what leaves the system, and the test route.
 tags: [notifications, ssrf, url-guard, subscriptions, security]
-timestamp: 2026-12-26T11:55:48Z
+timestamp: 2026-12-26T13:32:20Z
 sources:
   - backend/src/services/notification/url-guard.ts
   - backend/src/services/notification/safe-fetch.ts
