@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-26T06:55:24Z, The live tail holds at most 4 MiB of unsent data per connection ('streaming-service.ts', 'docs/api.md', 'CHANGELOG.md'): none of these docs describes the stream buffer, no statement changes. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md.
+
 - 2026-12-26T06:48:18Z, Two outdated copies of CHANGELOG entries removed: both docs cite 'CHANGELOG.md' only for its '[0.1.1]' section, which is unchanged. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
 
 - 2026-12-26T06:47:47Z, An invite works only while its creator may still invite, and losing that right deletes the unused invites ('router.ts', 'team-service.ts', 'CHANGELOG.md'): the invite section of 'api-authz-and-team-scoping.md' was updated in the same change, the statements of the other docs do not change. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
