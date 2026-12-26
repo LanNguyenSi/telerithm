@@ -10,6 +10,7 @@ import type {
   LogPatternsResult,
   LogQuery,
   LogSearchResult,
+  NLQTranslation,
 } from "../../types/domain.js";
 import { LogRepository } from "../../repositories/log-repository.js";
 import { AIService } from "../ai/ai-service.js";
@@ -100,13 +101,9 @@ export class QueryService {
     }
     const aiFilters = validated.filters;
 
-    // AI time range > form context > query-level fallback
-    const startTime =
-      translation.inferredTimeRange?.startTime ??
-      query.context?.currentTimeRange?.startTime ??
-      query.startTime;
-    const endTime =
-      translation.inferredTimeRange?.endTime ?? query.context?.currentTimeRange?.endTime ?? query.endTime;
+    // AI time range > form context > query-level fallback, then bounded so a
+    // range proposed by the language model can never exceed the lookback.
+    const { startTime, endTime } = this.boundedTimeRange(query, translation);
 
     // Strip textTerms already covered by AI filters to avoid redundant AND conditions
     const filterValues = new Set(
@@ -144,6 +141,54 @@ export class QueryService {
     }
 
     return { ...plannedResult, requestId };
+  }
+
+  // The time range a natural search runs at, from AI range > form context >
+  // request range. Whatever pair is finally used (its two ends may come from
+  // different sources) must parse at both ends with the start not after the
+  // end, and span at most maxLookbackMs: an over-long pair keeps its end and
+  // starts maxLookbackMs before it. An unusable pair falls back to the
+  // request's own range, bounded the same way; a request range that cannot
+  // itself be checked is passed through unchanged for the repository.
+  private boundedTimeRange(
+    query: LogQuery,
+    translation: NLQTranslation,
+  ): { startTime?: string; endTime?: string } {
+    const bounded = this.clampTimeRange(
+      translation.inferredTimeRange?.startTime ??
+        query.context?.currentTimeRange?.startTime ??
+        query.startTime,
+      translation.inferredTimeRange?.endTime ?? query.context?.currentTimeRange?.endTime ?? query.endTime,
+    );
+    if (bounded) return bounded;
+    return (
+      this.clampTimeRange(query.startTime, query.endTime) ?? {
+        startTime: query.startTime,
+        endTime: query.endTime,
+      }
+    );
+  }
+
+  // Returns the pair as ISO strings (a zone-less input gains the zone it was
+  // parsed in) when both ends parse, start is not after end, and the span
+  // fits maxLookbackMs after clamping; null when the pair is unusable,
+  // including a date no ISO formatting can represent.
+  private clampTimeRange(
+    startTime: string | undefined,
+    endTime: string | undefined,
+  ): { startTime: string; endTime: string } | null {
+    if (startTime === undefined || endTime === undefined) return null;
+    const startMs = new Date(startTime).getTime();
+    const endMs = new Date(endTime).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) return null;
+    try {
+      return {
+        startTime: new Date(Math.max(startMs, endMs - config.maxLookbackMs)).toISOString(),
+        endTime: new Date(endMs).toISOString(),
+      };
+    } catch {
+      return null;
+    }
   }
 
   async explainNaturalQuery(teamId: string, naturalQuery: string) {

@@ -11,6 +11,7 @@ const { nlqFilterPrunedTotalIncMock, nlqRelaxedFallbackUsedTotalIncMock } = vi.h
 vi.mock("../../src/config/index.js", () => ({
   config: {
     maxSyncRuntimeMs: 1500,
+    maxLookbackMs: 7 * 24 * 60 * 60 * 1000,
     asyncJobsMaxInflightPerTeam: 10,
     asyncJobsMaxInflight: 100,
   },
@@ -283,6 +284,183 @@ describe("QueryService — natural search mode", () => {
       expect.arrayContaining([{ field: "message", operator: "contains", value: "payment" }]),
     );
     expect(nlqFilterPrunedTotalIncMock).toHaveBeenCalledWith({ field: "message", reason: "redundant" });
+  });
+});
+
+describe("QueryService — natural search time range bounds", () => {
+  // The mocked config's maxLookbackMs (7 days), as a fixed pair of instants:
+  // the expected clamped start is always "2026-03-26T00:00:00.000Z".
+  const REQUEST_START = "2026-04-01T00:00:00.000Z";
+  const REQUEST_END = "2026-04-01T12:00:00.000Z";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getFacetsMock.mockResolvedValue({ facets: [] });
+    searchMock.mockResolvedValue(makeSearchResult({ total: 1, logs: [{ id: "1" }] }));
+  });
+
+  type RangeCase = {
+    name: string;
+    inferred?: { startTime: string; endTime: string } | null;
+    context?: { startTime?: string; endTime?: string };
+    requestStart?: string;
+    requestEnd?: string;
+    expectedStart: string | undefined;
+    expectedEnd: string | undefined;
+  };
+
+  it.each([
+    {
+      name: "clamps an AI range longer than the lookback, keeping its end",
+      inferred: { startTime: "2026-03-01T00:00:00.000Z", endTime: "2026-04-02T00:00:00.000Z" },
+      requestStart: REQUEST_START,
+      requestEnd: REQUEST_END,
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
+    },
+    {
+      name: "keeps an AI range exactly as long as the lookback",
+      inferred: { startTime: "2026-03-26T00:00:00.000Z", endTime: "2026-04-02T00:00:00.000Z" },
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
+    },
+    {
+      name: "keeps the instants of an inside-lookback AI range, written as ISO strings",
+      inferred: { startTime: "2026-04-02T15:00:00+02:00", endTime: "2026-04-02T16:00:00+02:00" },
+      expectedStart: "2026-04-02T13:00:00.000Z",
+      expectedEnd: "2026-04-02T14:00:00.000Z",
+    },
+    {
+      name: "clamps an over-long range whose end lies in year 10000, keeping that end",
+      inferred: { startTime: "2026-04-02T00:00:00.000Z", endTime: "+010000-01-01T00:00:00Z" },
+      expectedStart: "9999-12-25T00:00:00.000Z",
+      expectedEnd: "+010000-01-01T00:00:00.000Z",
+    },
+    {
+      name: "uses the request range when the AI start does not parse",
+      inferred: { startTime: "not-a-date", endTime: "2026-04-02T00:00:00.000Z" },
+      requestStart: REQUEST_START,
+      requestEnd: REQUEST_END,
+      expectedStart: REQUEST_START,
+      expectedEnd: REQUEST_END,
+    },
+    {
+      name: "uses the request range when the AI range is reversed",
+      inferred: { startTime: "2026-04-02T14:00:00.000Z", endTime: "2026-04-02T13:00:00.000Z" },
+      requestStart: REQUEST_START,
+      requestEnd: REQUEST_END,
+      expectedStart: REQUEST_START,
+      expectedEnd: REQUEST_END,
+    },
+    {
+      name: "clamps a form context range longer than the lookback, keeping its end",
+      context: { startTime: "2026-03-20T00:00:00.000Z", endTime: "2026-04-02T00:00:00.000Z" },
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
+    },
+    {
+      name: "applies the rule to the pair finally used: context start with request end",
+      context: { startTime: "2026-03-20T00:00:00.000Z" },
+      requestEnd: "2026-04-02T00:00:00.000Z",
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
+    },
+    {
+      name: "clamps a request range longer than the lookback when nothing else offers a range",
+      requestStart: "2026-03-01T00:00:00.000Z",
+      requestEnd: "2026-04-02T00:00:00.000Z",
+      expectedStart: "2026-03-26T00:00:00.000Z",
+      expectedEnd: "2026-04-02T00:00:00.000Z",
+    },
+    {
+      name: "passes the request range through unchanged when it is unparseable too",
+      inferred: { startTime: "not-a-date", endTime: "also-not-a-date" },
+      requestStart: "not-a-start",
+      requestEnd: "not-an-end",
+      expectedStart: "not-a-start",
+      expectedEnd: "not-an-end",
+    },
+    {
+      name: "keeps an open-ended request range as it is when nothing else offers a range",
+      requestStart: "2026-03-01T00:00:00.000Z",
+      expectedStart: "2026-03-01T00:00:00.000Z",
+      expectedEnd: undefined,
+    },
+  ])("$name", async (testCase: RangeCase) => {
+    translateQueryMock.mockResolvedValue({
+      explanation: "test",
+      filtersApplied: [],
+      textTerms: ["payment"],
+      inferredTimeRange: testCase.inferred ?? null,
+      warnings: [],
+    });
+
+    const service = new QueryService();
+    await service.search({
+      teamId: "t1",
+      queryType: "natural",
+      query: "payment errors",
+      startTime: testCase.requestStart,
+      endTime: testCase.requestEnd,
+      context: testCase.context
+        ? ({ currentTimeRange: testCase.context } as NonNullable<
+            Parameters<QueryService["search"]>[0]["context"]
+          >)
+        : undefined,
+    });
+
+    const plannedQuery = searchMock.mock.calls[0]?.[0];
+    expect(plannedQuery.startTime).toBe(testCase.expectedStart);
+    expect(plannedQuery.endTime).toBe(testCase.expectedEnd);
+  });
+
+  it("relaxed retry runs at the same bounded range as the planned search", async () => {
+    translateQueryMock.mockResolvedValue({
+      explanation: "test",
+      filtersApplied: [{ field: "service", operator: "contains", value: "payment" }],
+      textTerms: [],
+      inferredTimeRange: { startTime: "2026-03-01T00:00:00.000Z", endTime: "2026-04-02T00:00:00.000Z" },
+      warnings: [],
+    });
+    searchMock
+      .mockResolvedValueOnce(makeSearchResult({ total: 0 }))
+      .mockResolvedValueOnce(makeSearchResult({ total: 7, logs: [{ id: "1" }] }));
+
+    const service = new QueryService();
+    const result = await service.search({ teamId: "t1", queryType: "natural", query: "payment errors" });
+
+    expect(result.total).toBe(7);
+    expect(searchMock).toHaveBeenCalledTimes(2);
+    const plannedQuery = searchMock.mock.calls[0]?.[0];
+    expect(plannedQuery.startTime).toBe("2026-03-26T00:00:00.000Z");
+    const retryQuery = searchMock.mock.calls[1]?.[0];
+    expect(retryQuery.startTime).toBe(plannedQuery.startTime);
+    expect(retryQuery.endTime).toBe(plannedQuery.endTime);
+  });
+
+  it("generated-filter validation still sees facet values that the prompt drops", async () => {
+    const longHost = "h".repeat(70);
+    getFacetsMock.mockResolvedValue({ facets: [{ field: "host", buckets: [{ value: longHost, count: 4 }] }] });
+    translateQueryMock.mockResolvedValue({
+      explanation: "test",
+      filtersApplied: [{ field: "host", operator: "contains", value: "hhhhh" }],
+      textTerms: [],
+      warnings: [],
+    });
+    searchMock.mockResolvedValueOnce(makeSearchResult({ total: 2 }));
+
+    const service = new QueryService();
+    await service.search({ teamId: "t1", queryType: "natural", query: "host errors" });
+
+    const plannedQuery = searchMock.mock.calls[0]?.[0];
+    expect(plannedQuery.filters).toContainEqual({ field: "host", operator: "contains", value: "hhhhh" });
+    expect(translateQueryMock).toHaveBeenCalledWith(
+      "host errors",
+      "t1",
+      expect.objectContaining({
+        facetHints: expect.objectContaining({ host: [longHost] }),
+      }),
+    );
   });
 });
 
