@@ -203,6 +203,10 @@ export const openApiSpec = {
             description: "Logs accepted",
             content: { "application/json": { schema: { $ref: "#/components/schemas/IngestResponse" } } },
           },
+          400: {
+            description:
+              "Batch body invalid, or its content rejected by storage (must not be resent unchanged)",
+          },
           401: { description: "Missing API key" },
           403: { description: "Invalid API key" },
           404: { description: "Source not found" },
@@ -228,7 +232,9 @@ export const openApiSpec = {
             description: "Logs accepted",
             content: { "application/json": { schema: { $ref: "#/components/schemas/IngestResponse" } } },
           },
-          400: { description: "Empty body" },
+          400: {
+            description: "Empty body, or its content rejected by storage (must not be resent unchanged)",
+          },
           401: { description: "Missing API key" },
           403: { description: "Invalid API key" },
           404: { description: "Source not found" },

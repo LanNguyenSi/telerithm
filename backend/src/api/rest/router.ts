@@ -4,6 +4,7 @@ import rateLimit, { ipKeyGenerator, type RateLimitInfo } from "express-rate-limi
 import {
   IngestionService,
   IngestBatchTooLargeError,
+  IngestContentRejectedError,
   SourceNotFoundError,
 } from "../../ingestion/ingestion-service.js";
 import { LogRepository } from "../../repositories/log-repository.js";
@@ -449,11 +450,13 @@ const INGEST_RETRY_AFTER_SECONDS = 5;
 
 // The one error answer of both ingest routes and of the API-key lookup in
 // front of them: the batch cap is 413 (the limit message is ours and safe to
-// show), a source id that resolves to no row is 404, everything else is a
-// storage failure (Postgres, ClickHouse, Redis or their drivers) answered 503
-// with Retry-After and a fixed text, so a log shipper sends the batch again.
-// The real error is only logged: no database, cache or driver text reaches
-// the response.
+// show), a source id that resolves to no row is 404, a batch whose content
+// ClickHouse rejects is 400 (its fixed text), everything else is a temporary
+// storage failure (Postgres or ClickHouse or their drivers) answered 503 with
+// Retry-After and a fixed text, so a log shipper sends the batch again. The
+// real error is only logged: no database, cache or driver text reaches the
+// response. Redis is not a cause here: the ingest's only Redis call is the
+// detached cache invalidation, whose failure never reaches this answer.
 function answerIngestFailure(res: Response, error: unknown): void {
   if (error instanceof IngestBatchTooLargeError) {
     res.status(413).json({ error: error.message });
@@ -461,6 +464,17 @@ function answerIngestFailure(res: Response, error: unknown): void {
   }
   if (error instanceof SourceNotFoundError) {
     res.status(404).json({ error: error.message });
+    return;
+  }
+  if (error instanceof IngestContentRejectedError) {
+    // The content can never be stored, so 400 (never retried by the shipped
+    // shipper config): resending the same bytes can only fail again. Log only
+    // the class, code and type: the server message quotes the rejected row.
+    log.warn(
+      { errorName: error.name, code: error.code, type: error.type },
+      "Ingest rejected: batch content cannot be stored",
+    );
+    res.status(400).json({ error: "The batch content cannot be stored and must not be resent unchanged" });
     return;
   }
   log.error({ err: error }, "Ingest failed: storage unavailable");

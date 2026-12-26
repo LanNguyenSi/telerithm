@@ -10,16 +10,23 @@ import supertest from "supertest";
 //   - incident actions answering 409 for a transition the status does not allow
 //   - subscription create and update rejecting the EMAIL channel
 
-const { mockIngest, mockLookup } = vi.hoisted(() => ({ mockIngest: vi.fn(), mockLookup: vi.fn() }));
+const { mockIngest, mockLookup, mockLog } = vi.hoisted(() => ({
+  mockIngest: vi.fn(),
+  mockLookup: vi.fn(),
+  // One shared logger for the router's child logger and the central logger, so
+  // the failure-answer tests below can see what each path logs.
+  mockLog: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },
+}));
 
 // The URL guard resolves host names through this module; the subscription
 // tests assert on it to prove that no lookup happens before the membership or
 // ownership check.
 vi.mock("node:dns/promises", () => ({ lookup: mockLookup }));
 
-// The router translates IngestBatchTooLargeError and SourceNotFoundError
-// (imported from the mocked module) into 413 and 404, so the mock must export
-// both classes; the message templates mirror ingestion-service.ts.
+// The router translates IngestBatchTooLargeError, SourceNotFoundError and
+// IngestContentRejectedError (imported from the mocked module) into 413, 404
+// and 400, so the mock must export all three classes; the message templates
+// mirror ingestion-service.ts.
 vi.mock("../../src/ingestion/ingestion-service.js", () => ({
   IngestBatchTooLargeError: class IngestBatchTooLargeError extends Error {
     constructor(maxEntries: number) {
@@ -31,6 +38,16 @@ vi.mock("../../src/ingestion/ingestion-service.js", () => ({
     constructor() {
       super("Source not found");
       this.name = "SourceNotFoundError";
+    }
+  },
+  IngestContentRejectedError: class IngestContentRejectedError extends Error {
+    code: string;
+    type?: string;
+    constructor(code: string, type?: string) {
+      super(`Log batch content rejected by storage (row: ${code})`);
+      this.name = "IngestContentRejectedError";
+      this.code = code;
+      this.type = type;
     }
   },
   IngestionService: class {
@@ -73,8 +90,8 @@ vi.mock("../../src/config/index.js", () => ({
 }));
 
 vi.mock("../../src/logger.js", () => ({
-  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },
-  createChildLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+  logger: mockLog,
+  createChildLogger: () => mockLog,
 }));
 
 vi.mock("../../src/repositories/prisma.js", () => ({
@@ -113,7 +130,11 @@ vi.mock("../../src/repositories/redis.js", () => ({
 
 import { prisma } from "../../src/repositories/prisma.js";
 import { config } from "../../src/config/index.js";
-import { IngestBatchTooLargeError, SourceNotFoundError } from "../../src/ingestion/ingestion-service.js";
+import {
+  IngestBatchTooLargeError,
+  IngestContentRejectedError,
+  SourceNotFoundError,
+} from "../../src/ingestion/ingestion-service.js";
 import { MAX_INGEST_BATCH, SUBSCRIPTION_CONFIG_MAX_URL_LENGTH } from "../../src/validation/schemas.js";
 
 type Mock = ReturnType<typeof vi.fn>;
@@ -296,12 +317,14 @@ describe("POST /api/v1/ingest/:sourceId with a bare JSON array", () => {
   });
 });
 
-// The shared error answer of both ingest routes: the cap stays 413, an
-// unknown source is 404, every other failure (Postgres, ClickHouse, Redis or
-// their drivers, on the key lookup or during the ingest) is a logged 503 with
-// a Retry-After and a fixed text, so a shipper retries the batch. A 500 would
-// not be retried by the shipped Fluentd configuration, which retries only
-// 429 and 503. The 5 s Retry-After value is the contract stated in docs/api.md.
+// The shared error answer of both ingest routes: the cap stays 413, an unknown
+// source is 404, a batch whose content ClickHouse rejects is 400 (no
+// Retry-After, never retried by a forwarder), and every other failure
+// (Postgres or ClickHouse or their drivers, on the key lookup or during the
+// ingest) is a logged 503 with a Retry-After and a fixed text, so a shipper
+// retries the batch. A 500 would not be retried by the shipped Fluentd
+// configuration, which retries only 429 and 503. The 5 s Retry-After value is
+// the contract stated in docs/api.md.
 describe("ingest failure answers, shared by both routes", () => {
   const routes: Array<[string, () => supertest.Test]> = [
     ["/ingest/:sourceId", () => app.post("/api/v1/ingest/src-1").set("X-API-Key", "lf_key").send({ logs: ["x"] })],
@@ -316,8 +339,11 @@ describe("ingest failure answers, shared by both routes", () => {
     ],
   ];
   const unavailable = { error: "Ingest is temporarily unavailable, try again later" };
+  const contentRejected = {
+    error: "The batch content cannot be stored and must not be resent unchanged",
+  };
 
-  it.each(routes)("%s: a storage failure during the ingest answers 503 with Retry-After, no driver text in the body", async (_label, send) => {
+  it.each(routes)("%s: a storage failure during the ingest answers 503 with Retry-After, no driver text in the body, and is logged", async (_label, send) => {
     mockIngest.mockRejectedValue(new Error("clickhouse connect ECONNREFUSED 10.0.0.5:8123"));
 
     const res = await send();
@@ -325,10 +351,10 @@ describe("ingest failure answers, shared by both routes", () => {
     expect(res.status).toBe(503);
     expect(res.headers["retry-after"]).toBe("5");
     expect(res.body).toEqual(unavailable);
-    expect(JSON.stringify(res.body)).not.toContain("ECONNREFUSED");
+    expect(mockLog.error).toHaveBeenCalledOnce();
   });
 
-  it.each(routes)("%s: a database failure while the API key is looked up answers the same 503, before any ingest", async (_label, send) => {
+  it.each(routes)("%s: a database failure while the API key is looked up answers the same 503, before any ingest, and is logged", async (_label, send) => {
     db.logSource.findUnique.mockRejectedValue(new Error("postgres connect ECONNREFUSED 10.0.0.6:5432"));
 
     const res = await send();
@@ -336,8 +362,28 @@ describe("ingest failure answers, shared by both routes", () => {
     expect(res.status).toBe(503);
     expect(res.headers["retry-after"]).toBe("5");
     expect(res.body).toEqual(unavailable);
-    expect(JSON.stringify(res.body)).not.toContain("ECONNREFUSED");
+    expect(mockLog.error).toHaveBeenCalledOnce();
     expect(mockIngest).not.toHaveBeenCalled();
+  });
+
+  it.each(routes)("%s: content ClickHouse rejects answers 400 with a fixed text, no Retry-After, and logs only code and type", async (_label, send) => {
+    mockIngest.mockRejectedValue(new IngestContentRejectedError("27", "TYPE_MISMATCH"));
+
+    const res = await send();
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual(contentRejected);
+    expect(res.headers["retry-after"]).toBeUndefined();
+    expect(mockLog.error).not.toHaveBeenCalled();
+    // Only the class, code and type are logged; the server message (which
+    // quotes the rejected row) and the original error object never reach it,
+    // so the logged record is exactly these three fields.
+    expect(mockLog.warn).toHaveBeenCalledOnce();
+    expect(mockLog.warn.mock.calls[0][0]).toEqual({
+      errorName: "IngestContentRejectedError",
+      code: "27",
+      type: "TYPE_MISMATCH",
+    });
   });
 
   it.each(routes)("%s: an unknown source still answers 404 with its message, not the 503 text", async (_label, send) => {

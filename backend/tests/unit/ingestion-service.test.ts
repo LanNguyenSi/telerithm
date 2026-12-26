@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ClickHouseError } from "@clickhouse/client";
 
 // ---------------------------------------------------------------------------
 // Mocks — must appear before any import that resolves the mocked modules
@@ -61,7 +62,12 @@ vi.mock("../../src/metrics/index.js", () => ({
   ingestLogsTotal: { inc: mockIngestLogsInc },
 }));
 
-import { IngestionService, IngestBatchTooLargeError, SourceNotFoundError } from "../../src/ingestion/ingestion-service.js";
+import {
+  IngestionService,
+  IngestBatchTooLargeError,
+  IngestContentRejectedError,
+  SourceNotFoundError,
+} from "../../src/ingestion/ingestion-service.js";
 import { MAX_INGEST_BATCH } from "../../src/validation/schemas.js";
 
 // ---------------------------------------------------------------------------
@@ -377,5 +383,95 @@ describe("IngestionService.ingest", () => {
     expect(mockLogRepoInsert).toHaveBeenCalledOnce();
     expect(mockLogRepoInsert.mock.calls[0][0]).toHaveLength(MAX_INGEST_BATCH);
     expect(mockIngestLogsInc).toHaveBeenCalledWith(MAX_INGEST_BATCH);
+  });
+
+  it("propagates the error when the source lookup itself fails, instead of reporting a missing source", async () => {
+    // A database failure on the lookup is not a missing source: the router
+    // must see the failure (a 503), not SourceNotFoundError (a 404).
+    const dbError = new Error("postgres connection lost");
+    mockFindSourceById.mockRejectedValue(dbError);
+
+    await expect(service.ingest(SOURCE_ID, { logs: [{ message: "hi" }] })).rejects.toBe(dbError);
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
+  });
+
+  // Codes ClickHouse returns when the batch content itself cannot be parsed or
+  // read; the service turns each into IngestContentRejectedError so the route
+  // answers 400. The server message quotes the rejected row, so the typed
+  // error must carry only code and type.
+  it.each(["25", "26", "27", "38", "41", "72", "117"])(
+    "turns ClickHouse content-rejection code %s into IngestContentRejectedError carrying code and type but not the message",
+    async (code) => {
+      mockFindSourceById.mockResolvedValue(makeSource());
+      const serverMessage = `Can't parse column near 'REJECTED_ROW_SENTINEL_${code}'`;
+      mockLogRepoInsert.mockRejectedValue(
+        new ClickHouseError({ message: serverMessage, code, type: "CONTENT_TYPE" }),
+      );
+
+      const thrown = (await service
+        .ingest(SOURCE_ID, { logs: [{ message: "x" }] })
+        .catch((e) => e)) as IngestContentRejectedError;
+
+      expect(thrown).toBeInstanceOf(IngestContentRejectedError);
+      expect(thrown.code).toBe(code);
+      expect(thrown.type).toBe("CONTENT_TYPE");
+      expect(thrown.message).not.toContain("REJECTED_ROW_SENTINEL");
+      expect(mockCacheDelete).not.toHaveBeenCalled();
+      expect(mockTrackError).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["code 252 (too many parts, also raised under write pressure)", "252"],
+    ["an empty code", ""],
+  ])(
+    "propagates a ClickHouse error that is not a content rejection (%s) as its own error, so the route keeps it a 503",
+    async (_label, code) => {
+      mockFindSourceById.mockResolvedValue(makeSource());
+      const original = new ClickHouseError({ message: "server busy", code, type: "NOT_CONTENT" });
+      mockLogRepoInsert.mockRejectedValue(original);
+
+      await expect(service.ingest(SOURCE_ID, { logs: [{ message: "x" }] })).rejects.toBe(original);
+    },
+  );
+
+  it("propagates a plain (non-ClickHouse) insert failure as its own error", async () => {
+    mockFindSourceById.mockResolvedValue(makeSource());
+    const driverError = new Error("clickhouse ECONNREFUSED");
+    mockLogRepoInsert.mockRejectedValue(driverError);
+
+    await expect(service.ingest(SOURCE_ID, { logs: [{ message: "x" }] })).rejects.toBe(driverError);
+  });
+
+  it("returns without waiting for the cache delete: a delete that never settles does not hold ingest", async () => {
+    // The rows are stored; the detached invalidation must not keep the request
+    // open when Redis accepts the call and never answers.
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockReturnValue(new Promise<never>(() => {}));
+
+    const emitted: unknown[] = [];
+    service.events.on("log:new", (entry) => emitted.push(entry));
+
+    const result = await service.ingest(SOURCE_ID, { logs: [{ message: "x" }] });
+
+    expect(result).toMatchObject({ accepted: 1 });
+    expect(emitted).toHaveLength(1);
+  });
+
+  it("does not fail the request when the cache delete throws synchronously", async () => {
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockImplementation(() => {
+      throw new Error("redis client not ready");
+    });
+
+    await expect(service.ingest(SOURCE_ID, { logs: [{ message: "x" }] })).resolves.toMatchObject({
+      accepted: 1,
+    });
+    expect(mockLogError).toHaveBeenCalledWith(
+      expect.objectContaining({ key: `dashboard:overview:${TEAM_ID}` }),
+      expect.any(String),
+    );
   });
 });
