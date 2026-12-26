@@ -433,13 +433,60 @@ describe("PUT /api/v1/admin/users/:id", () => {
     expect(db.teamInvite.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("deletes no session when the user does not exist", async () => {
+  it("still cleans up a role-only change on a user who is already not ACTIVE", async () => {
+    // No status in the request, so the update runs on its own; the stored
+    // status is what decides, and a user already DISABLED is still cleaned up.
+    db.user.update.mockResolvedValue(updated("DISABLED"));
+
+    const res = await app.put("/api/v1/admin/users/target").set(bearer("sess_admin")).send({ role: "ADMIN" });
+
+    expect(res.status).toBe(200);
+    expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { userId: "target" } });
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { createdBy: "target", usedAt: null },
+    });
+  });
+
+  it("runs the status change and both deletes as one transaction when the request deactivates the user", async () => {
+    // Capture what $transaction is handed: a cleanup that was moved out of the
+    // transaction would run as a separate write and survive the status change
+    // failing, so both deletes must be inside the same transaction array.
+    const txOps: Array<{ del?: string; where?: unknown }> = [];
+    db.$transaction.mockImplementation(async (ops: Array<{ del?: string; where?: unknown }>) => {
+      txOps.push(...ops);
+      return Promise.all(ops);
+    });
+    db.user.update.mockImplementation(async () => updated("DISABLED"));
+    db.session.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "session", where: a.where }));
+    db.teamInvite.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "invite", where: a.where }));
+
+    const res = await app
+      .put("/api/v1/admin/users/target")
+      .set(bearer("sess_admin"))
+      .send({ status: "DISABLED" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.status).toBe("DISABLED");
+    expect(txOps.filter((o) => o.del)).toEqual([
+      { del: "session", where: { userId: "target" } },
+      { del: "invite", where: { createdBy: "target", usedAt: null } },
+    ]);
+  });
+
+  it("answers 404 and keeps the cleanup inside the failed update's transaction when the user does not exist", async () => {
+    let txOps: unknown[] = [];
+    db.$transaction.mockImplementation(async (ops: unknown[]) => {
+      txOps = ops;
+      return Promise.all(ops);
+    });
     db.user.update.mockRejectedValue(Object.assign(new Error("not found"), { code: "P2025" }));
 
-    await app.put("/api/v1/admin/users/ghost").set(bearer("sess_admin")).send({ disabled: true });
+    const res = await app.put("/api/v1/admin/users/ghost").set(bearer("sess_admin")).send({ disabled: true });
 
-    expect(db.session.deleteMany).not.toHaveBeenCalled();
-    expect(db.teamInvite.deleteMany).not.toHaveBeenCalled();
+    expect(res.status).toBe(404);
+    // Nothing persists: both cleanups are queued in the same transaction as the
+    // update that failed, so the database rolls all three back together.
+    expect(txOps).toHaveLength(3);
   });
 });
 

@@ -401,12 +401,12 @@ export class TeamService {
     const now = new Date();
     await prisma.$transaction(async (tx) => {
       // The creator must still hold the right they used to issue this invite,
-      // checked inside the transaction: they must still be a member of this
-      // team with a role that canManageInvites accepts, and still ACTIVE (a
-      // user row that no longer exists is not ACTIVE). Reading them here is
-      // what makes the outcome stick: a removal, demotion or deactivation
-      // that commits first wins, and a later promotion or re-enable cannot
-      // bring the token back, because the losing path never marks it used.
+      // checked inside the transaction so this read races no removal, demotion
+      // or deactivation: one that commits first wins and the accept is refused.
+      // A refused accept leaves the invite unused but still present, so it is
+      // the deletion of that creator's unused invites in removeUserFromTeam,
+      // addUserToTeam and PUT /admin/users/:id that keeps a later promotion or
+      // re-enable from making the same token work again, not this check.
       const creatorMembership = await tx.teamMember.findUnique({
         where: { teamId_userId: { teamId: invite.teamId, userId: invite.createdBy } },
       });

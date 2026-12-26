@@ -172,12 +172,16 @@ function makeUser(overrides: Record<string, unknown> = {}) {
   };
 }
 
-// A teamMember.findUnique that answers by the user id of the composite key it
-// was asked for, so one mock serves a lookup of the accepting user and a lookup
-// of the invite's creator without either one inheriting the other's answer.
-function membershipsByUserId(rows: Array<{ userId: string; role: string }>) {
-  return async ({ where }: { where: { teamId_userId: { userId: string } } }) =>
-    rows.find((row) => row.userId === where.teamId_userId.userId) ?? null;
+// A teamMember.findUnique that answers by the teamId AND user id of the
+// composite key it was asked for, so one mock serves a lookup of the accepting
+// user and a lookup of the invite's creator without either one inheriting the
+// other's answer, and without a creator's role in another team being read as
+// the role in the invite's team.
+function membershipsByTeamAndUser(rows: Array<{ teamId: string; userId: string; role: string }>) {
+  return async ({ where }: { where: { teamId_userId: { teamId: string; userId: string } } }) =>
+    rows.find(
+      (row) => row.userId === where.teamId_userId.userId && row.teamId === where.teamId_userId.teamId,
+    ) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,10 +262,13 @@ describe("TeamService.acceptInvite", () => {
     configMock.multiTenant = true;
     service = new TeamService();
     // The invite's creator holds the right by default: an ACTIVE OWNER of the
-    // invite's team, read through the transaction client and answered by user
-    // id. A test that needs a creator who lost the right says so on these two
-    // mocks, and the accepting user's own lookups keep their own answers.
-    mockTxTeamMemberFindUnique.mockImplementation(membershipsByUserId([{ userId: ACTOR_ID, role: "OWNER" }]));
+    // invite's team, read through the transaction client and answered by the
+    // teamId and user id it was asked for. A test that needs a creator who lost
+    // the right says so on these two mocks, and the accepting user's own
+    // lookups keep their own answers.
+    mockTxTeamMemberFindUnique.mockImplementation(
+      membershipsByTeamAndUser([{ teamId: TEAM_A, userId: ACTOR_ID, role: "OWNER" }]),
+    );
     mockTxUserFindUnique.mockImplementation(
       async ({ where }: { where: { id: string } }) =>
         where.id === ACTOR_ID ? { id: ACTOR_ID, status: "ACTIVE" } : null,
@@ -560,7 +567,7 @@ describe("TeamService.acceptInvite", () => {
     mockTeamInviteFindUnique.mockResolvedValue(invite);
     mockTeamMemberFindUnique.mockResolvedValue(null);
     mockTxTeamMemberFindUnique.mockImplementation(
-      membershipsByUserId([{ userId: ACTOR_ID, role: "ADMIN" }]),
+      membershipsByTeamAndUser([{ teamId: TEAM_A, userId: ACTOR_ID, role: "ADMIN" }]),
     );
     mockTeamInviteUpdateMany.mockResolvedValue({ count: 1 });
     mockTeamMemberCreate.mockResolvedValue({ id: "tm-1" });
@@ -580,36 +587,43 @@ describe("TeamService.acceptInvite", () => {
   // One row per way the creator can lose the right to invite; everything else
   // about the invite and the accepting user stays valid. The pre-transaction
   // membership read keeps a creator who still holds the right, so a refusal can
-  // only come from the read the check does inside the transaction.
+  // only come from the read the check does inside the transaction. A membership
+  // row names the team it belongs to, so the check cannot read a role held in
+  // another team as the role in the invite's team.
   describe.each([
     {
       name: "is no longer a member of the team",
-      memberships: [] as Array<{ userId: string; role: string }>,
+      memberships: [] as Array<{ teamId: string; userId: string; role: string }>,
       creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
     },
     {
       name: "is a MEMBER of the team",
-      memberships: [{ userId: ACTOR_ID, role: "MEMBER" }],
+      memberships: [{ teamId: TEAM_A, userId: ACTOR_ID, role: "MEMBER" }],
       creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
     },
     {
       name: "is a VIEWER of the team",
-      memberships: [{ userId: ACTOR_ID, role: "VIEWER" }],
+      memberships: [{ teamId: TEAM_A, userId: ACTOR_ID, role: "VIEWER" }],
+      creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
+    },
+    {
+      name: "is an OWNER of another team only",
+      memberships: [{ teamId: TEAM_B, userId: ACTOR_ID, role: "OWNER" }],
       creatorUser: { id: ACTOR_ID, status: "ACTIVE" },
     },
     {
       name: "has no user row any more",
-      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      memberships: [{ teamId: TEAM_A, userId: ACTOR_ID, role: "OWNER" }],
       creatorUser: null,
     },
     {
       name: "is DISABLED",
-      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      memberships: [{ teamId: TEAM_A, userId: ACTOR_ID, role: "OWNER" }],
       creatorUser: { id: ACTOR_ID, status: "DISABLED" },
     },
     {
       name: "is back to PENDING",
-      memberships: [{ userId: ACTOR_ID, role: "OWNER" }],
+      memberships: [{ teamId: TEAM_A, userId: ACTOR_ID, role: "OWNER" }],
       creatorUser: { id: ACTOR_ID, status: "PENDING" },
     },
   ])("rejects when the invite's creator $name", ({ memberships, creatorUser }) => {
@@ -617,9 +631,9 @@ describe("TeamService.acceptInvite", () => {
       const invite = makeInvite({ teamId: TEAM_A });
       mockTeamInviteFindUnique.mockResolvedValue(invite);
       mockTeamMemberFindUnique.mockImplementation(
-        membershipsByUserId([{ userId: ACTOR_ID, role: "OWNER" }]),
+        membershipsByTeamAndUser([{ teamId: TEAM_A, userId: ACTOR_ID, role: "OWNER" }]),
       );
-      mockTxTeamMemberFindUnique.mockImplementation(membershipsByUserId(memberships));
+      mockTxTeamMemberFindUnique.mockImplementation(membershipsByTeamAndUser(memberships));
       mockTxUserFindUnique.mockResolvedValue(creatorUser);
       // A consume would mark the shared row used and let the membership in:
       // a refused invite must leave both untouched.

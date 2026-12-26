@@ -2383,18 +2383,33 @@ apiRouter.put(
     if (parsed.data.status) data.status = parsed.data.status;
     if (parsed.data.disabled !== undefined) data.status = parsed.data.disabled ? "DISABLED" : "ACTIVE";
     try {
-      const user = await prisma.user.update({
-        where: { id: String(req.params.id) },
-        select: { id: true, email: true, name: true, role: true, status: true, createdAt: true },
-        data,
-      });
+      const userId = String(req.params.id);
+      const select = { id: true, email: true, name: true, role: true, status: true, createdAt: true };
+      const requestedStatus = data.status as string | undefined;
       // A user who is not ACTIVE (disabled, or sent back to pending) loses every
       // session at once. The token check already refuses such a user; deleting
       // the rows keeps the table clean and means a later re-enable starts from a
       // fresh login rather than reviving an old token. Their unused invites go
       // too, in every team: issuing one takes an ACTIVE user who may manage
       // invites, and deleting the rows (used invites excluded) keeps a later
-      // re-enable from reviving them.
+      // re-enable from reviving them. When the request itself sets a status the
+      // account does not stay ACTIVE under, the id is already known, so the
+      // status change and both deletes go in one transaction: there is no window
+      // where the user is already not ACTIVE but a session or an unused invite
+      // survived a crash between the writes.
+      if (requestedStatus && requestedStatus !== "ACTIVE") {
+        const [user] = await prisma.$transaction([
+          prisma.user.update({ where: { id: userId }, select, data }),
+          prisma.session.deleteMany({ where: { userId } }),
+          prisma.teamInvite.deleteMany({ where: { createdBy: userId, usedAt: null } }),
+        ]);
+        res.json({ user: { ...user, createdAt: user.createdAt.toISOString() } });
+        return;
+      }
+      // A role-only change, or an explicit re-enable: the request does not
+      // deactivate anyone, so the update runs on its own. A user who is already
+      // not ACTIVE is still cleaned up, exactly as before.
+      const user = await prisma.user.update({ where: { id: userId }, select, data });
       if (user.status !== "ACTIVE") {
         await prisma.session.deleteMany({ where: { userId: user.id } });
         await prisma.teamInvite.deleteMany({ where: { createdBy: user.id, usedAt: null } });

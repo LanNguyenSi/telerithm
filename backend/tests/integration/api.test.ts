@@ -4483,12 +4483,13 @@ describe("API Routes", () => {
       );
       mockedPrisma.teamInvite.updateMany.mockResolvedValue({ count: 1 });
       // The creator check inside the transaction reads this invite's creator
-      // ("admin-1") as an ACTIVE OWNER of t1. Both reads answer by the user id
-      // they were asked for, so the accepting user's own lookups (a queued
-      // null or member row) keep their own answers.
+      // ("admin-1") as an ACTIVE OWNER of t1. Both reads answer by the teamId
+      // and user id they were asked for, so the accepting user's own lookups
+      // (a queued null or member row) keep their own answers, and a role the
+      // creator holds only in another team is not read as t1's.
       mockedPrisma.teamMember.findUnique.mockImplementation(
-        async (args: { where: { teamId_userId?: { userId: string } } }) =>
-          args.where.teamId_userId?.userId === "admin-1"
+        async (args: { where: { teamId_userId?: { teamId: string; userId: string } } }) =>
+          args.where.teamId_userId?.userId === "admin-1" && args.where.teamId_userId.teamId === "t1"
             ? {
                 id: "member-creator",
                 teamId: "t1",
