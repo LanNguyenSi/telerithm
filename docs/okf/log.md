@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-26T07:43:58Z, Alert subscriptions are capped per user and team, their config is checked by channel, and one team has at most 10 notification requests in flight ('router.ts', 'schemas.ts', 'notification-dispatcher.ts', 'team-send-limiter.ts'). 'notification-delivery-trust-boundary.md' describes the new rules; in 'alert-evaluation-and-incident-lifecycle.md' and 'api-authz-and-team-scoping.md' line citations moved. The claims of the others on these files hold (they cite the search schema, old changelog entries and other routes). Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, clickhouse-tenant-row-scoping.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
+
 - 2026-12-26T06:55:24Z, The live tail holds at most 4 MiB of unsent data per connection ('streaming-service.ts', 'docs/api.md', 'CHANGELOG.md'): none of these docs describes the stream buffer, no statement changes. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md.
 
 - 2026-12-26T06:48:18Z, Two outdated copies of CHANGELOG entries removed: both docs cite 'CHANGELOG.md' only for its '[0.1.1]' section, which is unchanged. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
