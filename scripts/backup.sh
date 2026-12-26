@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# The dumps hold user data: nothing this run creates is readable by anyone but
+# its owner (see Permissions below).
+umask 077
 
 # Telerithm Backup Script
 #
@@ -46,6 +49,11 @@ set -euo pipefail
 #   postgres.sql.gz            pg_dump, restore with psql (DEPLOYMENT.md, Backup)
 #   clickhouse_logs.native.gz  logs table in Native format, restore with
 #                              INSERT INTO logs FORMAT Native (gunzip first)
+#
+# Permissions: the script runs with umask 077, so the directories it creates are
+# 0700 and the dumps 0600 whatever the caller's umask. An existing backup
+# directory keeps its mode, as do backups written earlier (DEPLOYMENT.md,
+# Backup). The off-host hook inherits the umask.
 #
 # Environment:
 #   BACKUP_COMPOSE_FILE   compose file of the stack to back up

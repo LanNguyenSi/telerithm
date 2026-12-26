@@ -151,6 +151,25 @@ if ! grep -v "^docker compose -f ${COMPOSE_FILE} --env-file ${BACKUP_ENV_FILE} "
   ok "success: every compose call uses the configured -f and --env-file"
 else bad "success: a compose call missed -f/--env-file: $(cat "${STUB_LOG}")"; fi
 
+# --- 1b. modes: owner only, whatever the caller's umask -------------------------
+mode_of() { ls -ld "$1" | cut -c1-10; }
+for caller_umask in 000 022; do
+  DM="${SCRATCH}/b1m-${caller_umask}"
+  OUT="$(umask "${caller_umask}" && bash "${BACKUP_SH}" "${DM}/nested" 2>&1)"; RC=$?
+  BKM="$(find "${DM}/nested" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  got="$(mode_of "${DM}") $(mode_of "${DM}/nested") $(mode_of "${BKM}") $(mode_of "${BKM}/postgres.sql.gz") $(mode_of "${BKM}/clickhouse_logs.native.gz")"
+  if [ "${RC}" -eq 0 ] && [ "${got}" = "drwx------ drwx------ drwx------ -rw------- -rw-------" ]; then
+    ok "modes: caller umask ${caller_umask}: created directories 0700, dumps 0600"
+  else bad "modes: caller umask ${caller_umask}: rc=${RC} got=${got} out=${OUT}"; fi
+done
+DM="${SCRATCH}/b1m-existing"
+mkdir -p "${DM}"
+chmod 755 "${DM}"
+run_backup existingroot "${DM}"
+if [ "${RC}" -eq 0 ] && [ "$(mode_of "${DM}")" = "drwxr-xr-x" ]; then
+  ok "modes: an existing backup root keeps its mode"
+else bad "modes: existing backup root: rc=${RC} mode=$(mode_of "${DM}") out=${OUT}"; fi
+
 # --- 2. env file is optional ---------------------------------------------------
 D2="${SCRATCH}/b2"
 BACKUP_ENV_FILE="${SCRATCH}/stack/absent.env" run_backup noenv "${D2}"

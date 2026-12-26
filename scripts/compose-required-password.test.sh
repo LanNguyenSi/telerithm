@@ -19,6 +19,9 @@
 # config --quiet` before any deploy pulls, builds or recreates, and refuses
 # when that fails or warns; scripts/make-deploy.test.sh covers that refusal.
 #
+# The same docker section checks that .env.production.example as shipped is
+# refused, so the example cannot bring back a password that works.
+#
 # The two uses are read as YAML values at their place in the document
 # (services.postgres.environment.POSTGRES_PASSWORD and
 # services.backend.environment.DATABASE_URL), not by scanning the file for
@@ -495,6 +498,14 @@ if docker compose version >/dev/null 2>&1; then
     ok "$FILE: docker compose refuses an unset POSTGRES_PASSWORD and renders the sentinel in both uses"
   else
     bad "$FILE: docker compose behaviour on the shipped file: $out"
+  fi
+  # the example env file ships the variable empty, which compose refuses too
+  if ( cd "$(compose_dir example)" && env -u POSTGRES_PASSWORD docker compose --env-file "$repo/.env.production.example" -f "$FILE" config --quiet 2>"$work/render.stderr" ); then
+    bad "$FILE: docker compose accepts .env.production.example as shipped"
+  elif grep -qF -- "$MSG" "$work/render.stderr"; then
+    ok "$FILE: docker compose refuses .env.production.example as shipped"
+  else
+    bad "$FILE: .env.production.example was refused for another reason: $(cat "$work/render.stderr")"
   fi
   if out="$(check_docker_message "$repo" 2>&1)"; then
     ok "$FILE: the real refusal carries the file's own message in every reported use"

@@ -16,7 +16,9 @@
 # that runs after the pull is the recipe text the parent make parsed before
 # it, so a pull that rewrites the Makefile's deploy-preflight target (into an
 # empty recipe or into `true`) cannot skip it; those cases stand in for such a
-# pull with STUB_PULL_REWRITES_PREFLIGHT.
+# pull with STUB_PULL_REWRITES_PREFLIGHT. deploy-preflight also refuses the
+# placeholder POSTGRES_PASSWORD `change-me` in .env.production before docker is
+# called.
 # Runs in a scratch git repository with a stub `docker` and a `git` wrapper that
 # forwards everything to the real git except `pull`, which it only records, so
 # no network, Docker daemon or real checkout is touched.
@@ -424,6 +426,52 @@ for target in deploy deploy-backend deploy-frontend; do
     ok "${target}: missing env file refused, docker not called"
   else bad "${target}: missing env file rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
 done
+
+# --- the placeholder password is refused ---
+# Each deploy target refuses it before the pull and before any docker call, and
+# names the rotation section.
+for target in deploy deploy-backend deploy-frontend; do
+  reset_repo
+  echo "POSTGRES_PASSWORD=change-me" > "${REPO}/.env.production"
+  run_make "${target}"
+  if [ "${RC}" -ne 0 ] && grep -q "refusing to deploy" <<< "${OUT}" \
+    && grep -qF "Rotating the PostgreSQL password" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
+    ok "${target}: placeholder password refused, nothing pulled or built"
+  else bad "${target}: placeholder password rc=${RC} calls=$(cat "${CALL_LOG}") out=${OUT}"; fi
+done
+
+# Which env file contents count as the placeholder: the value compose would take
+# from the file, so the last assignment wins and a comment is not one. Each row
+# is "<refuse|pass>|<file content, printf %b>".
+while IFS='|' read -r want content; do
+  reset_repo
+  printf '%b\n' "${content}" > "${REPO}/.env.production"
+  run_make deploy-preflight
+  if [ "${want}" = refuse ]; then
+    if [ "${RC}" -ne 0 ] && grep -qF "is the placeholder change-me" <<< "${OUT}" && [ ! -s "${CALL_LOG}" ]; then
+      ok "preflight refuses: ${content}"
+    else bad "preflight should refuse: ${content}: rc=${RC} out=${OUT}"; fi
+  else
+    if [ "${RC}" -eq 0 ]; then ok "preflight passes: ${content}"
+    else bad "preflight should pass: ${content}: rc=${RC} out=${OUT}"; fi
+  fi
+done <<'ROWS'
+refuse|POSTGRES_PASSWORD="change-me"
+refuse|POSTGRES_PASSWORD='change-me'
+refuse|export POSTGRES_PASSWORD=change-me
+refuse|  POSTGRES_PASSWORD = change-me
+refuse|POSTGRES_PASSWORD: change-me
+refuse|POSTGRES_PASSWORD=change-me # set me
+refuse|POSTGRES_PASSWORD="change-me"# set me
+refuse|POSTGRES_PASSWORD=change-me\r
+refuse|POSTGRES_PASSWORD=good\nPOSTGRES_PASSWORD=change-me
+pass|POSTGRES_PASSWORD=change-me\nPOSTGRES_PASSWORD=good
+pass|POSTGRES_PASSWORD=change-me2
+pass|POSTGRES_PASSWORD=change-me#tail
+pass|# POSTGRES_PASSWORD=change-me\nPOSTGRES_PASSWORD=good
+pass|OLD_POSTGRES_PASSWORD=change-me\nPOSTGRES_PASSWORD=good
+ROWS
+echo "POSTGRES_PASSWORD=dummy" > "${REPO}/.env.production"
 
 # --- a pull that rewrites the Makefile cannot skip the post-pull check ---
 # The pull can bring in a Makefile whose deploy-preflight target holds no

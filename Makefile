@@ -107,8 +107,18 @@ require-clean-tree:
 # here), but every other referenced variable would only warn, and some compose
 # versions warn and still exit 0, so the captured output (stdout and stderr)
 # is checked for the warning text too.
+# Before docker is called, it also refuses the placeholder password `change-me`
+# (also quoted) that earlier versions of .env.production.example shipped. Only
+# $(PROD_ENV) is read, and of several assignments the last one counts, as in
+# compose. A POSTGRES_PASSWORD in the shell wins over the file in compose and is
+# not checked here.
 define DEPLOY_PREFLIGHT
 test -f $(PROD_ENV) || { echo "make: refusing to deploy, $(PROD_ENV) does not exist. Create it (cp .env.production.example $(PROD_ENV), then fill it in), then run make again." >&2; exit 1; }; \
+	if grep -E '^[^#[:alnum:]_]*(export[[:space:]]+)?POSTGRES_PASSWORD[[:space:]]*[=:]' $(PROD_ENV) | tail -n 1 \
+		| grep -Eq '^[^=:]*[=:][[:space:]]*("change-me"|'\''change-me'\''|change-me([[:space:]]+#.*)?[[:space:]]*$$)'; then \
+		echo 'make: refusing to deploy: POSTGRES_PASSWORD in $(PROD_ENV) is the placeholder change-me. Nothing was built or recreated. If the database already exists, editing the file alone breaks the login: rotate the password first (DEPLOYMENT.md, "Rotating the PostgreSQL password").' >&2; \
+		exit 1; \
+	fi; \
 	out=$$(docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) config --quiet 2>&1) || { \
 		echo "make: refusing to deploy: docker compose -f $(PROD_COMPOSE) --env-file $(PROD_ENV) config --quiet failed, so $(PROD_COMPOSE) does not render with the variables in $(PROD_ENV). Nothing was built or recreated. Its message:" >&2; \
 		printf '%s\n' "$$out" >&2; \
