@@ -344,7 +344,8 @@ describe("ingest failure answers, shared by both routes", () => {
   };
 
   it.each(routes)("%s: a storage failure during the ingest answers 503 with Retry-After, no driver text in the body, and is logged", async (_label, send) => {
-    mockIngest.mockRejectedValue(new Error("clickhouse connect ECONNREFUSED 10.0.0.5:8123"));
+    const failure = new Error("clickhouse connect ECONNREFUSED 10.0.0.5:8123");
+    mockIngest.mockRejectedValue(failure);
 
     const res = await send();
 
@@ -352,10 +353,12 @@ describe("ingest failure answers, shared by both routes", () => {
     expect(res.headers["retry-after"]).toBe("5");
     expect(res.body).toEqual(unavailable);
     expect(mockLog.error).toHaveBeenCalledOnce();
+    expect(mockLog.error.mock.calls[0][0]).toEqual({ err: failure });
   });
 
   it.each(routes)("%s: a database failure while the API key is looked up answers the same 503, before any ingest, and is logged", async (_label, send) => {
-    db.logSource.findUnique.mockRejectedValue(new Error("postgres connect ECONNREFUSED 10.0.0.6:5432"));
+    const failure = new Error("postgres connect ECONNREFUSED 10.0.0.6:5432");
+    db.logSource.findUnique.mockRejectedValue(failure);
 
     const res = await send();
 
@@ -363,6 +366,7 @@ describe("ingest failure answers, shared by both routes", () => {
     expect(res.headers["retry-after"]).toBe("5");
     expect(res.body).toEqual(unavailable);
     expect(mockLog.error).toHaveBeenCalledOnce();
+    expect(mockLog.error.mock.calls[0][0]).toEqual({ err: failure });
     expect(mockIngest).not.toHaveBeenCalled();
   });
 

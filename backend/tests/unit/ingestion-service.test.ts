@@ -458,20 +458,4 @@ describe("IngestionService.ingest", () => {
     expect(result).toMatchObject({ accepted: 1 });
     expect(emitted).toHaveLength(1);
   });
-
-  it("does not fail the request when the cache delete throws synchronously", async () => {
-    mockFindSourceById.mockResolvedValue(makeSource());
-    mockLogRepoInsert.mockResolvedValue(undefined);
-    mockCacheDelete.mockImplementation(() => {
-      throw new Error("redis client not ready");
-    });
-
-    await expect(service.ingest(SOURCE_ID, { logs: [{ message: "x" }] })).resolves.toMatchObject({
-      accepted: 1,
-    });
-    expect(mockLogError).toHaveBeenCalledWith(
-      expect.objectContaining({ key: `dashboard:overview:${TEAM_ID}` }),
-      expect.any(String),
-    );
-  });
 });

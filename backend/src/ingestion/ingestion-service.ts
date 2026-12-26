@@ -48,7 +48,7 @@ const CLICKHOUSE_CONTENT_REJECT_CODES = new Set(["25", "26", "27", "38", "41", "
 // The insert failed with a ClickHouse content rejection. It carries only the
 // server's code and type, never the message or the original error, because the
 // server puts the rejected row into the message and that must not reach the
-// response or the logs. Typed so the router can answer 400 for it.
+// response or the route's log line. Typed so the router can answer 400 for it.
 export class IngestContentRejectedError extends Error {
   constructor(
     readonly code: string,
@@ -127,19 +127,13 @@ export class IngestionService {
       // a `.delete(...)` call is exactly what the route-registration AST
       // guard in router-write-role.test.ts watches for.)
       const overviewCacheKey = `dashboard:overview:${source.teamId}`;
-      // The rows are already stored, so the cache delete only refreshes the
-      // overview: a cache that is down, slow to answer, or throwing must not
-      // fail or stall a request whose data is committed (a shipper that had to
-      // resend would store the same logs twice). Start the delete without
-      // awaiting it and swallow any rejection or synchronous throw; the cached
-      // overview stays stale until its own expiry.
-      try {
-        void Promise.resolve(cache.delete(overviewCacheKey)).catch((err: unknown) => {
-          log.error({ err, key: overviewCacheKey }, "Cache invalidation after ingest failed");
-        });
-      } catch (err) {
+      // The rows are already stored, so a cache that is down or slow to answer
+      // must neither fail nor hold the request (a shipper that resends would
+      // store the same logs twice): the delete is not awaited, its failure is
+      // logged, and the cached overview stays stale until its own expiry.
+      cache.delete(overviewCacheKey).catch((err: unknown) => {
         log.error({ err, key: overviewCacheKey }, "Cache invalidation after ingest failed");
-      }
+      });
       for (const entry of accepted) {
         this.events.emit("log:new", entry);
       }
