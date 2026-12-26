@@ -660,6 +660,8 @@ export const openApiSpec = {
       },
       IngestRequest: {
         type: "object",
+        description:
+          "An entry whose timestamp is more than 24 hours in the future or more than 30 days in the past is stored at the batch's receive time and keeps the timestamp it came with in `fields.original_timestamp`.",
         required: ["logs"],
         properties: {
           logs: { type: "array", minItems: 1, items: { oneOf: [{ type: "string" }, { type: "object" }] } },

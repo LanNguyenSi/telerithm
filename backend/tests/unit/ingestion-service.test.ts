@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClickHouseError } from "@clickhouse/client";
+import type { IngestRequestPayload, LogEntry } from "../../src/types/domain.js";
 
 // ---------------------------------------------------------------------------
 // Mocks — must appear before any import that resolves the mocked modules
@@ -457,5 +458,324 @@ describe("IngestionService.ingest", () => {
 
     expect(result).toMatchObject({ accepted: 1 });
     expect(emitted).toHaveLength(1);
+  });
+});
+
+// The ingest time window: an entry whose timestamp lies more than 24 hours in
+// the future or more than 30 days in the past is stored at the batch's receive
+// time and keeps the value it carried in `fields.original_timestamp`. The
+// receive time is fixed here, so every bound and every kept value is absolute.
+describe("IngestionService.ingest time window", () => {
+  const NOW = new Date("2026-06-15T12:00:00.000Z");
+  const NOW_ISO = NOW.toISOString();
+  const HOUR = 60 * 60 * 1000;
+  const DAY = 24 * HOUR;
+  const FUTURE_EDGE = new Date(NOW.getTime() + DAY);
+  const PAST_EDGE = new Date(NOW.getTime() - 30 * DAY);
+
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockTrackError.mockResolvedValue(undefined);
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockFindSourceById.mockResolvedValue(makeSource());
+    // Only Date is faked: flushChain and the detached chain keep real timers.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    service = new IngestionService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function stored(call = 0): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[call][0] as LogEntry[];
+  }
+
+  // Each row is one accepted shape arriving from outside the window: it must be
+  // stored at the receive time, carry its own original value, and stay accepted
+  // with nothing in `errors`. A row catches the window rule not applying to its
+  // shape (a shape whose timestamp never reaches the pass, or a parse that
+  // throws and drops the entry).
+  const replaced: Array<{ name: string; logs: IngestRequestPayload["logs"]; original: string }> = [
+    {
+      name: "structured entry 24 hours and 1 millisecond ahead",
+      logs: [{ message: "ahead", timestamp: new Date(FUTURE_EDGE.getTime() + 1).toISOString() }],
+      original: new Date(FUTURE_EDGE.getTime() + 1).toISOString(),
+    },
+    {
+      name: "structured entry 30 days and 1 millisecond back",
+      logs: [{ message: "back", timestamp: new Date(PAST_EDGE.getTime() - 1).toISOString() }],
+      original: new Date(PAST_EDGE.getTime() - 1).toISOString(),
+    },
+    {
+      name: "JSON string entry a year ahead",
+      logs: [JSON.stringify({ message: "ahead", timestamp: "2126-06-15T12:00:00.000Z" })],
+      original: "2126-06-15T12:00:00.000Z",
+    },
+    {
+      name: "RFC 5424 line from 2003",
+      logs: ["<165>1 2003-10-11T22:14:15.003Z mymachine evntslog - ID47 - old line"],
+      original: "2003-10-11T22:14:15.003Z",
+    },
+    {
+      name: "RFC 3164 line read with the previous year, which is then too far back",
+      logs: ["<34>Aug 01 00:00:00 mymachine su: last summer"],
+      original: "2025-08-01T00:00:00.000Z",
+    },
+    {
+      name: "RFC 5424 line whose timestamp is no date",
+      logs: ["<165>1 2003-13-45T99:99:99Z mymachine evntslog - ID47 - broken"],
+      original: "2003-13-45T99:99:99Z",
+    },
+    {
+      name: "JSON string entry whose timestamp is no date",
+      logs: [JSON.stringify({ message: "bad", timestamp: "not a timestamp" })],
+      original: "not a timestamp",
+    },
+    {
+      name: "JSON string entry with a year outside 0000 to 9999",
+      logs: [JSON.stringify({ message: "far", timestamp: "+010000-01-01T00:00:00Z" })],
+      original: "+010000-01-01T00:00:00.000Z",
+    },
+    {
+      name: "JSON string entry whose unparseable timestamp is longer than 100 characters",
+      logs: [JSON.stringify({ message: "long", timestamp: "t".repeat(140) })],
+      original: "t".repeat(100),
+    },
+    {
+      name: "RFC 3164 line whose stamp is no date at all",
+      logs: ["<34>Xyz 99 12:00:00 mymachine su: unreadable"],
+      original: "Xyz 99 12:00:00",
+    },
+    {
+      name: "RFC 3164 line whose stamp parses only when its year is dropped",
+      logs: ["<34>Dec 2026 12:00:00 mymachine su: unreadable"],
+      original: "Dec 2026 12:00:00",
+    },
+    {
+      name: "JSON string entry whose unparseable timestamp holds a lone surrogate",
+      logs: [JSON.stringify({ message: "lone", timestamp: "A\uD800B" })],
+      original: "A" + "\uFFFD" + "B",
+    },
+    {
+      name: "JSON string entry whose unparseable timestamp has an emoji across the 100-character cut",
+      logs: [JSON.stringify({ message: "cut", timestamp: "x".repeat(99) + "\u{1F600}" })],
+      original: "x".repeat(99) + "\uFFFD",
+    },
+  ];
+
+  it.each(replaced)("stores a $name at the receive time", async ({ logs, original }) => {
+    const result = await service.ingest(SOURCE_ID, { logs });
+
+    expect(result.accepted).toBe(1);
+    expect(result.rejected).toBe(0);
+    expect(result.errors).toEqual([]);
+    const [entry] = stored();
+    expect(entry.timestamp).toBe(NOW_ISO);
+    expect(entry.fields.original_timestamp).toBe(original);
+  });
+
+  // Inside the window nothing changes: the timestamp is stored as it came and
+  // no field is added. The two boundary rows catch a bound off by one
+  // millisecond, which would rewrite entries that belong at their own time.
+  const kept: Array<{
+    name: string;
+    logs: IngestRequestPayload["logs"];
+    timestamp: string;
+    fields: Record<string, string | number | boolean>;
+  }> = [
+    {
+      name: "structured entry exactly 24 hours ahead",
+      logs: [{ message: "edge", timestamp: FUTURE_EDGE.toISOString() }],
+      timestamp: FUTURE_EDGE.toISOString(),
+      fields: {},
+    },
+    {
+      name: "structured entry exactly 30 days back",
+      logs: [{ message: "edge", timestamp: PAST_EDGE.toISOString() }],
+      timestamp: PAST_EDGE.toISOString(),
+      fields: {},
+    },
+    {
+      name: "structured entry with no timestamp",
+      logs: [{ message: "no timestamp" }],
+      timestamp: NOW_ISO,
+      fields: {},
+    },
+    {
+      name: "JSON string entry a day back",
+      logs: [
+        JSON.stringify({
+          message: "ok",
+          timestamp: new Date(NOW.getTime() - DAY).toISOString(),
+          fields: { env: "prod" },
+        }),
+      ],
+      timestamp: new Date(NOW.getTime() - DAY).toISOString(),
+      fields: { env: "prod" },
+    },
+    {
+      name: "RFC 5424 line of this minute",
+      logs: [`<165>1 ${NOW_ISO} mymachine evntslog - ID47 - now`],
+      timestamp: NOW_ISO,
+      fields: {},
+    },
+    {
+      name: "RFC 3164 line of this hour",
+      logs: ["<34>Jun 15 11:00:00 mymachine su: today"],
+      timestamp: "2026-06-15T11:00:00.000Z",
+      fields: {},
+    },
+  ];
+
+  it.each(kept)("stores a $name as it came", async ({ logs, timestamp, fields }) => {
+    const result = await service.ingest(SOURCE_ID, { logs });
+
+    expect(result.accepted).toBe(1);
+    expect(result.errors).toEqual([]);
+    const [entry] = stored();
+    expect(entry.timestamp).toBe(timestamp);
+    expect(entry.fields).toEqual(fields);
+  });
+
+  // A sender that already uses the field name keeps what it sent: the entry is
+  // still stored at the receive time, but the field is neither overwritten nor
+  // turned into the entry's own timestamp. Catches: writing the field without
+  // looking at whether the sender put a value there.
+  it.each([
+    { name: "a string", fields: { original_timestamp: "sent by the client" } },
+    { name: "a number", fields: { original_timestamp: 42 } },
+  ])("keeps the sender's own original_timestamp field ($name) as sent", async ({ fields }) => {
+    const farFuture = new Date(NOW.getTime() + 10 * DAY).toISOString();
+
+    await service.ingest(SOURCE_ID, { logs: [{ message: "x", timestamp: farFuture, fields }] });
+
+    const [entry] = stored();
+    expect(entry.timestamp).toBe(NOW_ISO);
+    expect(entry.fields).toEqual(fields);
+  });
+
+  // The `fields` of a JSON string entry can be an array, which storage already
+  // refuses for its own reason. The pass must neither throw nor reshape it
+  // (a reshaped array would fail storage for a new reason). Catches: adding the
+  // field without checking the shape, which turns the entry into a different
+  // failure or breaks the ingest call.
+  it("leaves a fields array of a JSON string entry as it is and still replaces the timestamp", async () => {
+    const json = JSON.stringify({
+      message: "array fields",
+      timestamp: "2126-06-15T12:00:00.000Z",
+      fields: ["first", "second"],
+    });
+
+    const result = await service.ingest(SOURCE_ID, { logs: [json] });
+
+    expect(result).toMatchObject({ accepted: 1, rejected: 0, errors: [] });
+    const [entry] = stored();
+    expect(entry.timestamp).toBe(NOW_ISO);
+    expect(entry.fields).toEqual(["first", "second"]);
+  });
+
+  it("gives every replaced entry of one batch the same receive time, and each batch its own", async () => {
+    await service.ingest(SOURCE_ID, {
+      logs: [
+        { message: "ahead", timestamp: new Date(NOW.getTime() + 3 * DAY).toISOString() },
+        JSON.stringify({ message: "back", timestamp: "1999-01-01T00:00:00.000Z" }),
+        "<165>1 2003-10-11T22:14:15.003Z mymachine evntslog - ID47 - old line",
+      ],
+    });
+
+    const entries = stored();
+    expect(entries).toHaveLength(3);
+    expect(new Set(entries.map((entry) => entry.timestamp))).toEqual(new Set([NOW_ISO]));
+    expect(entries.map((entry) => entry.fields.original_timestamp)).toEqual([
+      new Date(NOW.getTime() + 3 * DAY).toISOString(),
+      "1999-01-01T00:00:00.000Z",
+      "2003-10-11T22:14:15.003Z",
+    ]);
+
+    // The receive time belongs to the batch: once the clock has moved on, the
+    // next batch is stored at its own. Catches a receive time read once and
+    // then kept for every later batch.
+    const later = new Date(NOW.getTime() + HOUR);
+    vi.setSystemTime(later);
+
+    await service.ingest(SOURCE_ID, {
+      logs: [{ message: "ahead again", timestamp: "2126-06-15T12:00:00.000Z" }],
+    });
+
+    expect(stored(1)).toHaveLength(1);
+    expect(stored(1)[0].timestamp).toBe(later.toISOString());
+    expect(stored(1)[0].fields.original_timestamp).toBe("2126-06-15T12:00:00.000Z");
+  });
+
+  // The pass sits before the write, the events and the issue tracking: what
+  // leaves the ingest must already be inside the window. The values are read
+  // while storage and the event run, because a later pass over the same entry
+  // objects would otherwise still show the replaced timestamp here.
+  it("applies the window before the insert and the events", async () => {
+    const atInsert: string[] = [];
+    mockLogRepoInsert.mockImplementation(async (entries: LogEntry[]) => {
+      atInsert.push(...entries.map((entry) => entry.timestamp));
+    });
+    const emitted: string[] = [];
+    service.events.on("log:new", (entry) => emitted.push(entry.timestamp));
+
+    await service.ingest(SOURCE_ID, {
+      logs: [
+        { message: "ahead", timestamp: "2126-06-15T12:00:00.000Z" },
+        "<165>1 2003-10-11T22:14:15.003Z mymachine evntslog - ID47 - old line",
+      ],
+    });
+
+    expect(atInsert).toEqual([NOW_ISO, NOW_ISO]);
+    expect(emitted).toEqual([NOW_ISO, NOW_ISO]);
+  });
+
+  // The entry objects of a structured payload belong to the caller: the pass
+  // may not write through them. Catches: adding the field to the caller's own
+  // `fields` object or replacing the caller's timestamp in place.
+  it("does not change the request payload of a structured entry", async () => {
+    const farFuture = new Date(NOW.getTime() + 5 * DAY).toISOString();
+    const fields = { env: "prod" };
+    const logs: IngestRequestPayload["logs"] = [{ message: "x", timestamp: farFuture, fields }];
+
+    await service.ingest(SOURCE_ID, { logs });
+
+    expect(fields).toEqual({ env: "prod" });
+    expect(logs[0]).toEqual({ message: "x", timestamp: farFuture, fields });
+    const [entry] = stored();
+    expect(entry.timestamp).toBe(NOW_ISO);
+    expect(entry.fields).toEqual({ env: "prod", original_timestamp: farFuture });
+  });
+
+  // 101 entries on 101 different days must all be stored: no batch may span
+  // more days than the window, because ClickHouse answers more than 100 days
+  // of one insert with too many parts (code 252, a permanent 503 before).
+  it("stores a batch whose entries sit on 101 different days", async () => {
+    const items = Array.from({ length: 101 }, (_, i) => ({
+      message: `day ${i}`,
+      timestamp: new Date(NOW.getTime() - (i + 1) * DAY).toISOString(),
+    }));
+
+    const result = await service.ingest(SOURCE_ID, { logs: [JSON.stringify(items)] });
+
+    expect(result.accepted).toBe(101);
+    expect(result.errors).toEqual([]);
+    const entries = stored();
+    expect(entries).toHaveLength(101);
+    for (const entry of entries) {
+      const storedMs = new Date(entry.timestamp).getTime();
+      expect(storedMs).toBeGreaterThanOrEqual(PAST_EDGE.getTime());
+      expect(storedMs).toBeLessThanOrEqual(FUTURE_EDGE.getTime());
+    }
+    // the first 30 days keep their own day, everything further back arrives
+    expect(entries[0].timestamp).toBe(items[0].timestamp);
+    expect(entries[29].timestamp).toBe(items[29].timestamp);
+    expect(entries[30].timestamp).toBe(NOW_ISO);
+    expect(entries[100].timestamp).toBe(NOW_ISO);
   });
 });
