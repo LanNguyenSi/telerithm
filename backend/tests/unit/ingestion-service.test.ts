@@ -546,6 +546,26 @@ describe("IngestionService.ingest time window", () => {
       logs: [JSON.stringify({ message: "long", timestamp: "t".repeat(140) })],
       original: "t".repeat(100),
     },
+    {
+      name: "RFC 3164 line whose stamp is no date at all",
+      logs: ["<34>Xyz 99 12:00:00 mymachine su: unreadable"],
+      original: "Xyz 99 12:00:00",
+    },
+    {
+      name: "RFC 3164 line whose stamp parses only when its year is dropped",
+      logs: ["<34>Dec 2026 12:00:00 mymachine su: unreadable"],
+      original: "Dec 2026 12:00:00",
+    },
+    {
+      name: "JSON string entry whose unparseable timestamp holds a lone surrogate",
+      logs: [JSON.stringify({ message: "lone", timestamp: "A\uD800B" })],
+      original: "A" + "\uFFFD" + "B",
+    },
+    {
+      name: "JSON string entry whose unparseable timestamp has an emoji across the 100-character cut",
+      logs: [JSON.stringify({ message: "cut", timestamp: "x".repeat(99) + "\u{1F600}" })],
+      original: "x".repeat(99) + "\uFFFD",
+    },
   ];
 
   it.each(replaced)("stores a $name at the receive time", async ({ logs, original }) => {

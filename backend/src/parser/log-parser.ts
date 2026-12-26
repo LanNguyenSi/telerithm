@@ -7,36 +7,90 @@ const RFC5424_PATTERN = /^<\d+>1\s([^\s]+)\s([^\s]+)\s([^\s]+)\s([^\s]+)\s([^\s]
 // How far ahead of the receive time an accepted timestamp may lie. The parser
 // needs it because an RFC 3164 line carries no year: read with the current
 // year, a line that would come more than this far in the future is from the
-// previous year. IngestionService.ingest applies the same bound to every
-// accepted entry as the future edge of its time window.
+// previous year, and a line whose reading with the next year still lies within
+// it is from that next year. IngestionService.ingest applies the same bound to
+// every accepted entry as the future edge of its time window.
 export const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
 
-// A timestamp that does not parse stays the text it came as instead of
-// throwing: IngestionService.ingest recognises a value it cannot read, stores
-// the entry at the batch's receive time and keeps that text for it.
-function isoOrText(value: unknown): string {
-  if (typeof value !== "string") return new Date().toISOString();
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toISOString();
+// The field that keeps the timestamp a replaced entry carried, and the most of
+// its text kept when it is no date. IngestionService.ingest's time-window pass
+// reaches the same field through addOriginalTimestamp below, so both places
+// agree on the field name and the cut.
+const ORIGINAL_TIMESTAMP_FIELD = "original_timestamp";
+const ORIGINAL_TIMESTAMP_MAX_CHARS = 100;
+
+// The kept text, cut to its length and then free of unpaired surrogates (the
+// cut can split a pair): ClickHouse refuses a whole batch for one of them.
+// Node has `toWellFormed`; only its type is newer than the ES2022 target.
+function wellFormed(text: string): string {
+  const cut = text.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS);
+  return (cut as unknown as { toWellFormed(): string }).toWellFormed();
 }
 
-// RFC 3164 names no year, and the line is read as UTC, so the year is the UTC
-// year of the receive time. A reading more than MAX_FUTURE_SKEW_MS ahead of
-// that time cannot be this year's, so the line is read with the previous year
-// instead. That year may not have the day the line names (29 February); Date
-// reads such a day as the next one, which stays a valid instant. A reading
-// that is still no valid date stays the line's own text, which
-// IngestionService.ingest stores at the receive time.
-function rfc3164Timestamp(stamp: string, now: Date): string {
-  const year = now.getUTCFullYear();
+// Add the kept text to an entry's `fields`. A field of that name the sender
+// already sent is kept as sent, and a `fields` that is not a plain object (an
+// array, which storage already refuses for its own reason, or null) is returned
+// untouched so the entry fails, if it fails, only for the reason it already
+// had. The input object is never written to.
+export function addOriginalTimestamp(fields: unknown, text: string): unknown {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return fields;
+  const carried = fields as Record<string, unknown>;
+  if (ORIGINAL_TIMESTAMP_FIELD in carried) return fields;
+  return { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: wellFormed(text) };
+}
+
+// A timestamp is read as a UTC instant. A value that is no date (not a string,
+// or a string Date cannot read) does not throw: the entry is stored at the
+// receive time and the text it came as is returned for `fields.original_timestamp`,
+// so a timestamp that reaches IngestionService.ingest's window pass is always a
+// valid ISO instant and is never parsed a second time.
+interface ResolvedTimestamp {
+  timestamp: string;
+  originalText?: string;
+}
+
+function resolveTimestamp(value: unknown, receivedAt: Date): ResolvedTimestamp {
+  const receivedIso = receivedAt.toISOString();
+  // A missing or non-string timestamp has no text to keep: the entry simply
+  // takes the receive time, with no original_timestamp field added.
+  if (typeof value !== "string") return { timestamp: receivedIso };
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return { timestamp: receivedIso, originalText: value };
+  return { timestamp: parsed.toISOString() };
+}
+
+// RFC 3164 names no year, and the line is read as UTC, so the year is first
+// taken from the receive time's UTC year. Two readings of a nameless year are
+// wrong at the turn of the year and are corrected here, both against
+// MAX_FUTURE_SKEW_MS (the same bound the ingest time window uses):
+//   - a reading more than that far ahead cannot be this year's, so the previous
+//     year is taken (a missing year usually means "last year" near the turn);
+//   - otherwise, if the same day with the NEXT year lies within that bound
+//     ahead of the receive time (not yet a year away, e.g. a January line that
+//     arrives on 31 December), the next year is taken, because the line has not
+//     happened yet this year.
+// In a year without the day the line names (29 February) Date reads the next
+// day, which stays a valid instant. A stamp Date cannot read at all is stored at
+// the receive time and keeps its raw text.
+function rfc3164Timestamp(stamp: string, receivedAt: Date): ResolvedTimestamp {
+  const year = receivedAt.getUTCFullYear();
+  const recvMs = receivedAt.getTime();
   const thisYear = new Date(`${year} ${stamp} UTC`);
-  if (!Number.isNaN(thisYear.getTime()) && thisYear.getTime() - now.getTime() > MAX_FUTURE_SKEW_MS) {
+  const thisYearMs = thisYear.getTime();
+  if (Number.isNaN(thisYearMs)) {
+    return { timestamp: receivedAt.toISOString(), originalText: stamp };
+  }
+  if (thisYearMs - recvMs > MAX_FUTURE_SKEW_MS) {
     const previousYear = new Date(`${year - 1} ${stamp} UTC`);
-    if (!Number.isNaN(previousYear.getTime())) {
-      return previousYear.toISOString();
+    if (!Number.isNaN(previousYear.getTime())) return { timestamp: previousYear.toISOString() };
+  } else {
+    const nextYear = new Date(`${year + 1} ${stamp} UTC`);
+    const nextYearMs = nextYear.getTime();
+    if (!Number.isNaN(nextYearMs) && nextYearMs - recvMs >= 0 && nextYearMs - recvMs <= MAX_FUTURE_SKEW_MS) {
+      return { timestamp: nextYear.toISOString() };
     }
   }
-  return Number.isNaN(thisYear.getTime()) ? stamp : thisYear.toISOString();
+  return { timestamp: thisYear.toISOString() };
 }
 
 function normalizeLevel(input?: string): LogLevel {
@@ -68,85 +122,107 @@ export class LogParser {
     return "plain";
   }
 
-  parseRaw(raw: string, format: LogFormat, teamId: string, sourceId: string): LogEntry[] {
+  parseRaw(
+    raw: string,
+    format: LogFormat,
+    teamId: string,
+    sourceId: string,
+    receivedAt: Date = new Date(),
+  ): LogEntry[] {
     if (format === "json") {
-      return this.parseJson(raw, teamId, sourceId);
+      return this.parseJson(raw, teamId, sourceId, receivedAt);
     }
     if (format === "syslog_rfc3164") {
-      return [this.parseRfc3164(raw, teamId, sourceId)];
+      return [this.parseRfc3164(raw, teamId, sourceId, receivedAt)];
     }
     if (format === "syslog_rfc5424") {
-      return [this.parseRfc5424(raw, teamId, sourceId)];
+      return [this.parseRfc5424(raw, teamId, sourceId, receivedAt)];
     }
-    return [this.parsePlain(raw, teamId, sourceId)];
+    return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
   }
 
-  private parseJson(raw: string, teamId: string, sourceId: string): LogEntry[] {
+  private parseJson(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
     const parsed = JSON.parse(raw);
     const items = Array.isArray(parsed) ? parsed : [parsed];
     return items.map((entry) => {
       const record = entry as Record<string, unknown>;
+      const resolved = resolveTimestamp(record.timestamp, receivedAt);
+      const fields =
+        typeof record.fields === "object" && record.fields !== null
+          ? (record.fields as Record<string, string | number | boolean>)
+          : {};
       return {
         id: generateLogId(),
         teamId,
         sourceId,
-        timestamp: isoOrText(record.timestamp),
+        timestamp: resolved.timestamp,
         level: normalizeLevel(typeof record.level === "string" ? record.level : undefined),
         service: typeof record.service === "string" ? record.service : "unknown",
         host: typeof record.host === "string" ? record.host : "unknown",
         message: typeof record.message === "string" ? record.message : JSON.stringify(record),
         fields:
-          typeof record.fields === "object" && record.fields !== null
-            ? (record.fields as Record<string, string | number | boolean>)
-            : {},
+          resolved.originalText === undefined
+            ? fields
+            : (addOriginalTimestamp(fields, resolved.originalText) as Record<
+                string,
+                string | number | boolean
+              >),
       };
     });
   }
 
-  private parseRfc3164(raw: string, teamId: string, sourceId: string): LogEntry {
+  private parseRfc3164(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry {
     const match = raw.match(RFC3164_PATTERN);
     if (!match) {
-      return this.parsePlain(raw, teamId, sourceId);
+      return this.parsePlain(raw, teamId, sourceId, receivedAt);
     }
     const [, timestamp, host, service, message] = match;
+    const resolved = rfc3164Timestamp(timestamp, receivedAt);
     return {
       id: generateLogId(),
       teamId,
       sourceId,
-      timestamp: rfc3164Timestamp(timestamp, new Date()),
+      timestamp: resolved.timestamp,
       level: normalizeLevel(message),
       service,
       host,
       message,
-      fields: {},
+      fields:
+        resolved.originalText === undefined
+          ? {}
+          : (addOriginalTimestamp({}, resolved.originalText) as Record<string, string | number | boolean>),
     };
   }
 
-  private parseRfc5424(raw: string, teamId: string, sourceId: string): LogEntry {
+  private parseRfc5424(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry {
     const match = raw.match(RFC5424_PATTERN);
     if (!match) {
-      return this.parsePlain(raw, teamId, sourceId);
+      return this.parsePlain(raw, teamId, sourceId, receivedAt);
     }
     const [, timestamp, host, appName, , , message] = match;
+    const resolved = resolveTimestamp(timestamp, receivedAt);
     return {
       id: generateLogId(),
       teamId,
       sourceId,
-      timestamp: isoOrText(timestamp),
+      timestamp: resolved.timestamp,
       level: normalizeLevel(message),
       service: appName,
       host,
       message,
-      fields: {},
+      fields:
+        resolved.originalText === undefined
+          ? {}
+          : (addOriginalTimestamp({}, resolved.originalText) as Record<string, string | number | boolean>),
     };
   }
 
-  private parsePlain(raw: string, teamId: string, sourceId: string): LogEntry {
+  private parsePlain(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry {
     return {
       id: generateLogId(),
       teamId,
       sourceId,
-      timestamp: new Date().toISOString(),
+      timestamp: receivedAt.toISOString(),
       level: normalizeLevel(raw),
       service: "unknown",
       host: "unknown",

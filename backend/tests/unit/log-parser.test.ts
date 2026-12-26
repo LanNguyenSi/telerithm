@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LogParser } from "../../src/parser/log-parser.js";
 import type { LogFormat } from "../../src/types/domain.js";
 
@@ -206,83 +206,108 @@ describe("LogParser — normalizeLevel edge cases", () => {
 describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
   const parser = new LogParser();
 
-  beforeEach(() => {
-    // Only Date is faked: nothing here waits on a timer.
-    vi.useFakeTimers({ toFake: ["Date"] });
-  });
-
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  // An RFC 3164 line names no year, so it is read as UTC with the current UTC
-  // year, and with the previous year when that reading would come more than
-  // 24 hours after the receive time. Each row is the regression it catches:
-  // the year rule itself, its boundary one millisecond off, and a previous
-  // year without 29 February (that day is then read as the following one, so
-  // the line stays a valid date and is never dropped).
+  // An RFC 3164 line names no year, so it is read as UTC with the receive
+  // time's UTC year, corrected at the turn of the year against the 24-hour
+  // bound: the previous year when the current-year reading would come more
+  // than 24 hours after the receive time, the next year when the reading with
+  // the next year still lies within 24 hours ahead of it. The receive time is
+  // passed to parseRaw, so each row is absolute. Each row is the regression it
+  // catches: the previous-year rule, its bound one second off, the next-year
+  // rule, its bound one hour off, and a previous year without 29 February
+  // (that day is then read as the following one, so the line stays a valid
+  // date and is never dropped).
   it.each([
     {
       name: "keeps the current year for a line already in the past",
-      now: "2026-06-15T12:00:00.000Z",
+      receivedAt: "2026-06-15T12:00:00.000Z",
       stamp: "Jan 01 00:00:00",
       expected: "2026-01-01T00:00:00.000Z",
     },
     {
       name: "keeps the current year exactly 24 hours ahead",
-      now: "2026-06-15T12:00:00.000Z",
+      receivedAt: "2026-06-15T12:00:00.000Z",
       stamp: "Jun 16 12:00:00",
       expected: "2026-06-16T12:00:00.000Z",
     },
     {
-      name: "takes the previous year 24 hours and 1 millisecond ahead",
-      now: "2026-06-15T12:00:00.000Z",
+      name: "takes the previous year 24 hours and 1 second ahead",
+      receivedAt: "2026-06-15T12:00:00.000Z",
       stamp: "Jun 16 12:00:01",
       expected: "2025-06-16T12:00:01.000Z",
     },
     {
       name: "takes the previous year across the turn of the year",
-      now: "2027-01-02T00:00:00.000Z",
+      receivedAt: "2027-01-02T00:00:00.000Z",
       stamp: "Dec 31 23:00:00",
       expected: "2026-12-31T23:00:00.000Z",
     },
     {
+      name: "reads a 1 January line that arrives on 31 December exactly 24 hours ahead as the next year",
+      receivedAt: "2026-12-31T00:00:00.000Z",
+      stamp: "Jan 01 00:00:00",
+      expected: "2027-01-01T00:00:00.000Z",
+    },
+    {
+      name: "keeps the current year when the same day with the next year is more than 24 hours ahead",
+      receivedAt: "2026-12-01T00:00:00.000Z",
+      stamp: "Jan 01 00:00:00",
+      expected: "2026-01-01T00:00:00.000Z",
+    },
+    {
       name: "reads 29 February ahead of a leap year with the previous year, which lacks that day",
-      now: "2028-01-15T00:00:00.000Z",
+      receivedAt: "2028-01-15T00:00:00.000Z",
       stamp: "Feb 29 12:00:00",
       expected: "2027-03-01T12:00:00.000Z",
     },
     {
       name: "reads 29 February of a non-leap current year as the next day of the previous year",
-      now: "2027-01-15T00:00:00.000Z",
+      receivedAt: "2027-01-15T00:00:00.000Z",
       stamp: "Feb 29 12:00:00",
       expected: "2026-03-01T12:00:00.000Z",
     },
-  ])("$name", ({ now, stamp, expected }) => {
-    vi.setSystemTime(new Date(now));
-    const [entry] = parser.parseRaw(`<34>${stamp} mymachine su: msg`, "syslog_rfc3164", "t1", "s1");
+  ])("$name", ({ receivedAt, stamp, expected }) => {
+    const [entry] = parser.parseRaw(
+      `<34>${stamp} mymachine su: msg`,
+      "syslog_rfc3164",
+      "t1",
+      "s1",
+      new Date(receivedAt),
+    );
     expect(entry.timestamp).toBe(expected);
+    expect(entry.fields).toEqual({});
   });
 
   it("fills the year from UTC, not from the local zone of the server", () => {
-    // UTC+14: at this instant the local year is already 2027 while the UTC
-    // year is still 2026. The line is read as UTC, so 2026 is its year (with
-    // the local one the line would come 30 minutes into the future).
+    // UTC-11: at this instant the local year is still 2026 while the UTC year
+    // is already 2027. The line is read as UTC, so 2027 is its year; with the
+    // local year the line would be read as 1 January 2026, nearly a year back.
+    // Only Date is faked: nothing here waits on a timer.
+    vi.useFakeTimers({ toFake: ["Date"] });
     const savedZone = process.env.TZ;
-    process.env.TZ = "Pacific/Kiritimati";
+    process.env.TZ = "Pacific/Pago_Pago";
     try {
-      vi.setSystemTime(new Date("2026-12-31T23:30:00.000Z"));
-      const [entry] = parser.parseRaw("<34>Jan 01 00:00:00 mymachine su: msg", "syslog_rfc3164", "t1", "s1");
-      expect(entry.timestamp).toBe("2026-01-01T00:00:00.000Z");
+      vi.setSystemTime(new Date("2027-01-01T05:00:00.000Z"));
+      const [entry] = parser.parseRaw("<34>Jan 01 04:00:00 mymachine su: msg", "syslog_rfc3164", "t1", "s1");
+      expect(entry.timestamp).toBe("2027-01-01T04:00:00.000Z");
     } finally {
       if (savedZone === undefined) delete process.env.TZ;
       else process.env.TZ = savedZone;
     }
   });
 
-  // A timestamp the parser cannot read stays the text it came as instead of
-  // throwing, so the entry is still accepted and the ingest time window stores
-  // it at the receive time. Catches: a parse throw that drops the entry.
+  // A timestamp the parser cannot read no longer reaches the ingest time window
+  // as its own text: the parser stores the entry at the batch's receive time
+  // and keeps the text in `fields.original_timestamp` itself, so every
+  // timestamp the parser returns is a valid ISO instant and is never parsed a
+  // second time. Catches: a parse throw that drops the entry, or handing an
+  // unreadable stamp on as the entry's timestamp. Each row is the shape whose
+  // stamp is no date.
+  const RECEIVED = new Date("2026-06-15T12:00:00.000Z");
+  const RECEIVED_ISO = RECEIVED.toISOString();
   it.each([
     {
       name: "RFC 3164",
@@ -302,8 +327,63 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
       raw: JSON.stringify({ message: "x", timestamp: "99999-01-01T00:00:00Z" }),
       expected: "99999-01-01T00:00:00Z",
     },
-  ])("keeps a $name timestamp that is no date as its text", ({ format, raw, expected }) => {
-    const [entry] = parser.parseRaw(raw, format, "t1", "s1");
-    expect(entry.timestamp).toBe(expected);
+  ])("stores a $name entry whose timestamp is no date at the receive time and keeps its text", ({
+    format,
+    raw,
+    expected,
+  }) => {
+    const [entry] = parser.parseRaw(raw, format, "t1", "s1", RECEIVED);
+    expect(entry.timestamp).toBe(RECEIVED_ISO);
+    expect(entry.fields.original_timestamp).toBe(expected);
+  });
+
+  // The kept text must be safe to store: ClickHouse refuses a whole batch whose
+  // column value holds an unpaired surrogate. The text is cut to 100 characters
+  // first, so an astral character (an emoji, a surrogate pair) split by the cut
+  // leaves a lone surrogate at the end; the repair after the cut must remove it.
+  // A lone surrogate in the middle of the text is repaired the same way. Each
+  // row asserts the kept value carries no surrogate half.
+  it.each([
+    {
+      name: "a lone surrogate in the middle",
+      timestamp: "2026-ab\uD800cd",
+      kept: "2026-ab" + "\uFFFD" + "cd",
+    },
+    {
+      name: "an emoji split by the 100-character cut",
+      timestamp: "x".repeat(99) + "\u{1F600}",
+      kept: "x".repeat(99) + "\uFFFD",
+    },
+  ])("keeps an unreadable timestamp ($name) well formed", ({ timestamp, kept }) => {
+    const raw = JSON.stringify({ message: "x", timestamp });
+    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
+    const actual = entry.fields.original_timestamp as string;
+    expect(entry.timestamp).toBe(RECEIVED_ISO);
+    expect(actual).toBe(kept);
+    // No lone surrogate anywhere: no code unit left in the surrogate ranges.
+    expect(/[\uD800-\uDFFF]/.test(actual)).toBe(false);
+  });
+
+  // A field named original_timestamp the sender already sent is kept as sent,
+  // not overwritten by the unreadable stamp; a `fields` that is not a plain
+  // object (an array) is left alone so the entry fails, if at all, only for the
+  // reason it already had. Both with an unreadable timestamp.
+  it("keeps a sender's own original_timestamp field when the timestamp is no date", () => {
+    const raw = JSON.stringify({
+      message: "x",
+      timestamp: "no date",
+      fields: { original_timestamp: "sent by the client", env: "prod" },
+    });
+    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
+    expect(entry.timestamp).toBe(RECEIVED_ISO);
+    expect(entry.fields).toEqual({ original_timestamp: "sent by the client", env: "prod" });
+  });
+
+  it("leaves a fields array untouched when the timestamp is no date", () => {
+    const raw = JSON.stringify({ message: "x", timestamp: "no date", fields: ["first", "second"] });
+    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
+    expect(entry.timestamp).toBe(RECEIVED_ISO);
+    expect(entry.fields).toEqual(["first", "second"]);
   });
 });
+

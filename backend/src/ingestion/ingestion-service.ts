@@ -3,7 +3,7 @@ import { ClickHouseError } from "@clickhouse/client";
 import type { IngestRequestPayload, IngestResponse, LogEntry } from "../types/domain.js";
 import { LogRepository } from "../repositories/log-repository.js";
 import { TeamService } from "../services/team/team-service.js";
-import { LogParser, MAX_FUTURE_SKEW_MS } from "../parser/log-parser.js";
+import { LogParser, MAX_FUTURE_SKEW_MS, addOriginalTimestamp } from "../parser/log-parser.js";
 import { IssueService } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
 import { createChildLogger } from "../logger.js";
@@ -64,23 +64,10 @@ export class IngestContentRejectedError extends Error {
 // table, so it is stored at the batch's receive time instead. The future edge
 // is the parser's MAX_FUTURE_SKEW_MS, shared because the RFC 3164 year is
 // chosen against it; together they hold one batch within 31 days, so the
-// partitions of one insert stay under ClickHouse's parts limit (code 252).
+// partitions of one insert stay under ClickHouse's parts limit (code 252). The
+// parser guarantees every timestamp it returns is a valid ISO instant, so this
+// pass only ever compares instants, never re-reads a stamp a parser rejected.
 const PAST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-
-// The field that keeps the timestamp a replaced entry carried.
-const ORIGINAL_TIMESTAMP_FIELD = "original_timestamp";
-
-// A timestamp that does not parse has no ISO form, so its text is kept as it
-// came, cut to this many characters.
-const ORIGINAL_TIMESTAMP_MAX_CHARS = 100;
-
-// The value kept for a replaced entry: the parsed instant as an ISO string, or
-// the text as sent when the timestamp is no date. A Date that has a time value
-// always has an ISO form, so these two cases are the whole input space.
-function keptTimestamp(parsed: Date, sent: string): string {
-  if (Number.isNaN(parsed.getTime())) return sent.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS);
-  return parsed.toISOString();
-}
 
 export class IngestionService {
   readonly events = new EventEmitter();
@@ -99,11 +86,19 @@ export class IngestionService {
     const accepted: LogEntry[] = [];
     const errors: Array<{ index: number; error: string }> = [];
 
+    // One receive time per batch, read before anything is parsed, and used for
+    // the parser (which needs it to give an unreadable stamp a valid timestamp
+    // and to pick an RFC 3164 line's year), for a structured entry that names
+    // no timestamp, and for the time-window pass below. Nothing reads a
+    // timestamp text twice: the parser returns only valid ISO instants.
+    const receivedAt = new Date();
+    const receiveTime = receivedAt.toISOString();
+
     payload.logs.forEach((item, index) => {
       try {
         if (typeof item === "string") {
           const format = payload.format ?? this.parser.detectFormat(item);
-          accepted.push(...this.parser.parseRaw(item, format, source.teamId, sourceId));
+          accepted.push(...this.parser.parseRaw(item, format, source.teamId, sourceId, receivedAt));
           return;
         }
 
@@ -111,7 +106,7 @@ export class IngestionService {
           id: generateLogId(),
           teamId: source.teamId,
           sourceId,
-          timestamp: item.timestamp ?? new Date().toISOString(),
+          timestamp: item.timestamp ?? receiveTime,
           level: item.level ?? "info",
           service: item.service ?? source.name,
           host: item.host ?? "unknown",
@@ -139,31 +134,23 @@ export class IngestionService {
     // batch cap and before anything is written, emitted or tracked: an entry
     // whose timestamp lies further than MAX_FUTURE_SKEW_MS ahead of or
     // PAST_WINDOW_MS behind the batch's receive time is stored at that receive
-    // time, and the value it carried goes to `fields.original_timestamp`. The
-    // receive time is read once here, so the replaced entries of one batch all
-    // carry the same timestamp. A field of that name the sender sent is kept as
-    // sent, and a `fields` that is not a plain object (a JSON array, which
-    // storage already refuses for its own reason) is left as it is, so nothing
-    // here turns an accepted entry into a new failure. A replaced entry stays
-    // accepted and adds nothing to `errors`. The caller's own `fields` object is
-    // never written to: the entry gets a copy with the one key added.
-    const receivedAt = new Date();
-    const receiveTime = receivedAt.toISOString();
+    // time, and the instant it carried goes to `fields.original_timestamp` as
+    // an ISO string. Every timestamp that reaches here is a valid ISO instant
+    // (the parser never hands on unreadable text), so this pass only compares
+    // instants. A field of that name the sender sent is kept as sent, and a
+    // `fields` that is not a plain object (a JSON array, which storage already
+    // refuses for its own reason) is left as it is, so nothing here turns an
+    // accepted entry into a new failure. A replaced entry stays accepted and
+    // adds nothing to `errors`. The caller's own `fields` object is never
+    // written to: the entry gets a copy with the one key added.
     const oldestAcceptedMs = receivedAt.getTime() - PAST_WINDOW_MS;
     const newestAcceptedMs = receivedAt.getTime() + MAX_FUTURE_SKEW_MS;
     for (const entry of accepted) {
-      const sent = entry.timestamp;
-      const parsed = new Date(sent);
+      const parsed = new Date(entry.timestamp);
       const sentMs = parsed.getTime();
-      if (!Number.isNaN(sentMs) && sentMs >= oldestAcceptedMs && sentMs <= newestAcceptedMs) {
-        continue;
-      }
+      if (sentMs >= oldestAcceptedMs && sentMs <= newestAcceptedMs) continue;
+      entry.fields = addOriginalTimestamp(entry.fields, parsed.toISOString()) as LogEntry["fields"];
       entry.timestamp = receiveTime;
-      const fields: unknown = entry.fields;
-      if (typeof fields !== "object" || fields === null || Array.isArray(fields)) continue;
-      const carried = fields as Record<string, string | number | boolean>;
-      if (ORIGINAL_TIMESTAMP_FIELD in carried) continue;
-      entry.fields = { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: keptTimestamp(parsed, sent) };
     }
 
     if (accepted.length > 0) {
