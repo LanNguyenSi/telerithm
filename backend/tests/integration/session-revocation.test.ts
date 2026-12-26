@@ -447,7 +447,7 @@ describe("PUT /api/v1/admin/users/:id", () => {
     });
   });
 
-  it("runs the status change and both deletes as one transaction when the request deactivates the user", async () => {
+  it.each<Status>(["DISABLED", "PENDING"])("sets %s and runs both deletes in one transaction", async (status) => {
     // Capture what $transaction is handed: a cleanup that was moved out of the
     // transaction would run as a separate write and survive the status change
     // failing, so both deletes must be inside the same transaction array.
@@ -456,17 +456,14 @@ describe("PUT /api/v1/admin/users/:id", () => {
       txOps.push(...ops);
       return Promise.all(ops);
     });
-    db.user.update.mockImplementation(async () => updated("DISABLED"));
+    db.user.update.mockImplementation(async () => updated(status));
     db.session.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "session", where: a.where }));
     db.teamInvite.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "invite", where: a.where }));
 
-    const res = await app
-      .put("/api/v1/admin/users/target")
-      .set(bearer("sess_admin"))
-      .send({ status: "DISABLED" });
+    const res = await app.put("/api/v1/admin/users/target").set(bearer("sess_admin")).send({ status });
 
     expect(res.status).toBe(200);
-    expect(res.body.user.status).toBe("DISABLED");
+    expect(res.body.user.status).toBe(status);
     expect(txOps.filter((o) => o.del)).toEqual([
       { del: "session", where: { userId: "target" } },
       { del: "invite", where: { createdBy: "target", usedAt: null } },
