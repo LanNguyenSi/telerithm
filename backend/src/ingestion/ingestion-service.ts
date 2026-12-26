@@ -4,7 +4,7 @@ import type { IngestRequestPayload, IngestResponse, LogEntry } from "../types/do
 import { LogRepository } from "../repositories/log-repository.js";
 import { TeamService } from "../services/team/team-service.js";
 import { LogParser, MAX_FUTURE_SKEW_MS, addOriginalTimestamp } from "../parser/log-parser.js";
-import { IssueService } from "../services/issue/issue-service.js";
+import { IssueService, cutShortText } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
 import { createChildLogger } from "../logger.js";
 import { cache } from "../cache/cache-service.js";
@@ -142,10 +142,17 @@ export class IngestionService {
     // refuses for its own reason) is left as it is, so nothing here turns an
     // accepted entry into a new failure. A replaced entry stays accepted and
     // adds nothing to `errors`. The caller's own `fields` object is never
-    // written to: the entry gets a copy with the one key added.
+    // written to: the entry gets a copy with the one key added. The same pass
+    // also bounds the `service` and `host` of every entry at
+    // SHORT_TEXT_MAX_CHARS characters (cut without splitting a surrogate pair)
+    // before the entry is stored, emitted or tracked, so the fingerprint of a
+    // long service is computed from the cut value; a long service therefore
+    // groups as a new fingerprint from the cut onwards.
     const oldestAcceptedMs = receivedAt.getTime() - PAST_WINDOW_MS;
     const newestAcceptedMs = receivedAt.getTime() + MAX_FUTURE_SKEW_MS;
     for (const entry of accepted) {
+      entry.service = cutShortText(entry.service);
+      entry.host = cutShortText(entry.host);
       const parsed = new Date(entry.timestamp);
       const sentMs = parsed.getTime();
       if (sentMs >= oldestAcceptedMs && sentMs <= newestAcceptedMs) continue;
@@ -202,13 +209,31 @@ export class IngestionService {
 
   // Awaits each trackError in turn and swallows failures like the previous
   // per-entry .catch(() => {}); one failure never stops the following calls.
+  // trackError refuses to create an issue for a new fingerprint once the
+  // team owns ISSUES_MAX_PER_TEAM issues; those refused events are counted
+  // here and reported as one warning for the whole batch, carrying the
+  // count only: the entries' messages are log content and are not copied
+  // into the server log.
   private async trackErrorIssues(entries: LogEntry[]): Promise<void> {
+    let notRecorded = 0;
     for (const entry of entries) {
       try {
-        await this.issueService.trackError(entry.teamId, entry.level, entry.service, entry.message);
+        const outcome = await this.issueService.trackError(
+          entry.teamId,
+          entry.level,
+          entry.service,
+          entry.message,
+        );
+        if (outcome === "capped") notRecorded += 1;
       } catch {
         // issue tracking is best-effort; keep walking the chain
       }
+    }
+    if (notRecorded > 0) {
+      log.warn(
+        { notRecorded },
+        "Issue limit reached for a team: some error events were not recorded as issues",
+      );
     }
   }
 }

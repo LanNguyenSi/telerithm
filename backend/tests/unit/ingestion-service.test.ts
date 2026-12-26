@@ -14,6 +14,7 @@ const {
   mockIngestBatchInc,
   mockIngestLogsInc,
   mockLogError,
+  mockLogWarn,
 } = vi.hoisted(() => ({
   mockFindSourceById: vi.fn(),
   mockLogRepoInsert: vi.fn(),
@@ -22,6 +23,7 @@ const {
   mockIngestBatchInc: vi.fn(),
   mockIngestLogsInc: vi.fn(),
   mockLogError: vi.fn(),
+  mockLogWarn: vi.fn(),
 }));
 
 vi.mock("../../src/logger.js", () => ({
@@ -30,7 +32,7 @@ vi.mock("../../src/logger.js", () => ({
   // so the cache-failure test below can see the error it logs.
   createChildLogger: () => ({
     info: vi.fn(),
-    warn: vi.fn(),
+    warn: mockLogWarn,
     error: mockLogError,
     debug: vi.fn(),
   }),
@@ -48,11 +50,23 @@ vi.mock("../../src/services/team/team-service.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/issue/issue-service.js", () => ({
-  IssueService: vi.fn().mockImplementation(function () {
-    return { trackError: mockTrackError };
+// The service itself is mocked (the tests below drive it through its one
+// call), but the real module is kept for everything else it exports: the
+// ingest path cuts entry fields with its real cutShortText, so the length
+// tests below run the production helper, not a stand-in. Loading the real
+// module pulls its imports, hence the config and prisma mocks next.
+vi.mock("../../src/config/index.js", () => ({ config: { issuesMaxPerTeam: 10000 } }));
+vi.mock("../../src/repositories/prisma.js", () => ({ prisma: {} }));
+
+vi.mock(
+  "../../src/services/issue/issue-service.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../src/services/issue/issue-service.js")>()),
+    IssueService: vi.fn().mockImplementation(function () {
+      return { trackError: mockTrackError };
+    }),
   }),
-}));
+);
 
 vi.mock("../../src/cache/cache-service.js", () => ({
   cache: { delete: mockCacheDelete },
@@ -102,7 +116,7 @@ describe("IngestionService.ingest", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockTrackError.mockResolvedValue(undefined);
+    mockTrackError.mockResolvedValue("recorded");
     service = new IngestionService();
   });
 
@@ -477,7 +491,7 @@ describe("IngestionService.ingest time window", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockTrackError.mockResolvedValue(undefined);
+    mockTrackError.mockResolvedValue("recorded");
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
     mockFindSourceById.mockResolvedValue(makeSource());
@@ -777,5 +791,155 @@ describe("IngestionService.ingest time window", () => {
     expect(entries[29].timestamp).toBe(items[29].timestamp);
     expect(entries[30].timestamp).toBe(NOW_ISO);
     expect(entries[100].timestamp).toBe(NOW_ISO);
+  });
+});
+
+// The per-entry pass of ingest cuts an entry's service and host to 200
+// characters (SHORT_TEXT_MAX_CHARS in issue-service.ts) without splitting a
+// surrogate pair, before the entry is stored, emitted or tracked.
+describe("IngestionService.ingest field length bound", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackError.mockResolvedValue("recorded");
+    service = new IngestionService();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  const rows: Array<{
+    name: string;
+    logs: IngestRequestPayload["logs"];
+    service: string;
+    host: string;
+  }> = [
+    {
+      name: "structured entry with a 250-character service and host",
+      logs: [{ level: "warn", service: "s".repeat(250), host: "h".repeat(250), message: "x" }],
+      service: "s".repeat(200),
+      host: "h".repeat(200),
+    },
+    {
+      name: "structured entry with a 200-character service and host",
+      logs: [{ level: "warn", service: "s".repeat(200), host: "h".repeat(200), message: "x" }],
+      service: "s".repeat(200),
+      host: "h".repeat(200),
+    },
+    {
+      name: "structured entry whose service and host each hold an emoji straddling the 200th character",
+      logs: [
+        {
+          level: "warn",
+          service: "s".repeat(199) + "\u{1F600}" + "z",
+          host: "h".repeat(199) + "\u{1F600}" + "z",
+          message: "x",
+        },
+      ],
+      service: "s".repeat(199),
+      host: "h".repeat(199),
+    },
+    {
+      name: "RFC 5424 line with a 250-character host name and app name",
+      logs: [
+        `<165>1 ${new Date().toISOString()} ${"h".repeat(250)} ${"a".repeat(250)} ID47 - long ids`,
+      ],
+      service: "a".repeat(200),
+      host: "h".repeat(200),
+    },
+  ];
+
+  it.each(rows)("stores and emits the $name with cut service and host", async ({ logs, service: wantService, host }) => {
+    const emitted: LogEntry[] = [];
+    service.events.on("log:new", (entry) => emitted.push(entry));
+
+    const result = await service.ingest(SOURCE_ID, { logs });
+
+    expect(result.accepted).toBe(1);
+    expect(stored()[0].service).toBe(wantService);
+    expect(stored()[0].host).toBe(host);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].service).toBe(wantService);
+    expect(emitted[0].host).toBe(host);
+  });
+
+  it("tracks the error with the cut service", async () => {
+    await service.ingest(SOURCE_ID, {
+      logs: [{ level: "error", service: "s".repeat(250), message: "boom" }],
+    });
+    await flushChain();
+
+    expect(mockTrackError).toHaveBeenCalledWith(TEAM_ID, "error", "s".repeat(200), "boom");
+  });
+});
+
+// One warning per batch for the error events whose issue was not recorded
+// because the team owns ISSUES_MAX_PER_TEAM issues (the refusal itself comes
+// from IssueService.trackError; the chain here only counts it). The warning
+// carries the count and no entry message.
+describe("IngestionService.ingest unrecorded-issue warning", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackError.mockResolvedValue("recorded");
+    service = new IngestionService();
+  });
+
+  const rows: Array<{
+    name: string;
+    outcomes: Record<string, string>;
+    notRecorded: number;
+  }> = [
+    { name: "does not warn when every error is recorded", outcomes: {}, notRecorded: 0 },
+    {
+      name: "warns once with the count when both errors of the batch are refused",
+      outcomes: { "*": "capped" },
+      notRecorded: 2,
+    },
+    {
+      name: "counts only the refused events of a mixed batch",
+      outcomes: { "e2 secret payload": "capped" },
+      notRecorded: 1,
+    },
+    {
+      name: "does not warn for failed tracking, which is already logged per call",
+      outcomes: { "*": "failed" },
+      notRecorded: 0,
+    },
+  ];
+
+  it.each(rows)("$name", async ({ outcomes, notRecorded }) => {
+    mockTrackError.mockImplementation(async (_teamId: string, _level: string, _svc: string, msg: string) =>
+      outcomes["*"] ?? outcomes[msg] ?? "recorded",
+    );
+
+    await service.ingest(SOURCE_ID, {
+      logs: [
+        { level: "error", message: "e1 secret payload" },
+        { level: "error", message: "e2 secret payload" },
+        { level: "warn", message: "not an error" },
+      ],
+    });
+    await flushChain();
+
+    expect(mockTrackError).toHaveBeenCalledTimes(2);
+    if (notRecorded > 0) {
+      expect(mockLogWarn).toHaveBeenCalledTimes(1);
+      const [fields, text] = mockLogWarn.mock.calls[0] as [Record<string, unknown>, string];
+      expect(fields).toEqual({ notRecorded });
+      expect(text).toEqual(expect.not.stringContaining("secret payload"));
+      expect(text).toEqual(expect.not.stringContaining("not an error"));
+    } else {
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    }
   });
 });

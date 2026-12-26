@@ -5,6 +5,15 @@ import { connectDatabase, disconnectDatabase } from "./repositories/prisma.js";
 import { connectClickHouse, disconnectClickHouse } from "./repositories/clickhouse.js";
 import { connectRedis, disconnectRedis } from "./repositories/redis.js";
 import { AlertEvaluationWorker } from "./services/alert/alert-evaluation-worker.js";
+import { IssueService } from "./services/issue/issue-service.js";
+
+// Issue expiry (IssueService.deleteStale): issues nobody has seen for 30
+// days are deleted once shortly after the start and then on the hourly
+// timer; assigned issues and issues set to IGNORED are kept by the delete
+// itself. The method logs its count and never rejects, so a failing run
+// costs only that run.
+const ISSUE_EXPIRY_FIRST_RUN_MS = 60_000;
+const ISSUE_EXPIRY_INTERVAL_MS = 60 * 60_000;
 
 async function connectWithRetry(
   name: string,
@@ -72,12 +81,26 @@ async function main() {
     );
   }, 60_000);
 
-  process.on("SIGTERM", () => {
+  const issueService = new IssueService();
+  const issueExpiryFirstRun = setTimeout(() => {
+    void issueService.deleteStale();
+  }, ISSUE_EXPIRY_FIRST_RUN_MS);
+  const issueExpiryInterval = setInterval(() => {
+    void issueService.deleteStale();
+  }, ISSUE_EXPIRY_INTERVAL_MS);
+
+  const stopTimers = () => {
     clearInterval(selfMonitor);
+    clearTimeout(issueExpiryFirstRun);
+    clearInterval(issueExpiryInterval);
+  };
+
+  process.on("SIGTERM", () => {
+    stopTimers();
     shutdown("SIGTERM");
   });
   process.on("SIGINT", () => {
-    clearInterval(selfMonitor);
+    stopTimers();
     shutdown("SIGINT");
   });
 }
