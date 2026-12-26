@@ -3,9 +3,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import supertest from "supertest";
 
 // Route-level tests for revoking access: a session stops working when its user
-// is not ACTIVE, an admin disabling a user deletes that user's sessions,
-// POST /auth/logout ends the presented session only, and removing a member
-// from a team removes that member's subscriptions in the same transaction. Own
+// is not ACTIVE, an admin disabling a user deletes that user's sessions and
+// their unused invites, POST /auth/logout ends the presented session only, and
+// removing a member from a team removes that member's subscriptions and their
+// unused invites of that team in the same transaction (as does an
+// add-to-team that changes an existing membership to a read-only role). Own
 // app instance, like ingest-incident-subscription-routes.test.ts, to stay
 // clear of the shared app's rate-limit budget.
 
@@ -79,7 +81,8 @@ vi.mock("../../src/repositories/prisma.js", () => ({
     $transaction: vi.fn(),
     session: { findUnique: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
     user: { findUnique: vi.fn(), update: vi.fn() },
-    teamMember: { findMany: vi.fn(), findUnique: vi.fn(), delete: vi.fn() },
+    teamMember: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), delete: vi.fn() },
+    teamInvite: { deleteMany: vi.fn() },
     alertSubscription: { deleteMany: vi.fn() },
   },
   connectDatabase: vi.fn(),
@@ -117,7 +120,8 @@ const db = prisma as unknown as {
   $transaction: Mock;
   session: { findUnique: Mock; create: Mock; deleteMany: Mock };
   user: { findUnique: Mock; update: Mock };
-  teamMember: { findMany: Mock; findUnique: Mock; delete: Mock };
+  teamMember: { findMany: Mock; findUnique: Mock; update: Mock; delete: Mock };
+  teamInvite: { deleteMany: Mock };
   alertSubscription: { deleteMany: Mock };
 };
 
@@ -166,6 +170,7 @@ beforeEach(() => {
   db.$transaction.mockImplementation(async (ops: Array<Promise<unknown>>) => Promise.all(ops));
   db.teamMember.findMany.mockResolvedValue([]);
   db.session.deleteMany.mockResolvedValue({ count: 1 });
+  db.teamInvite.deleteMany.mockResolvedValue({ count: 0 });
 });
 
 const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
@@ -367,6 +372,12 @@ describe("PUT /api/v1/admin/users/:id", () => {
 
     expect(res.status).toBe(200);
     expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { userId: "target" } });
+    // Issuing an invite takes an ACTIVE user who may manage invites, so the
+    // disabled user's unused invites go too, in every team (no team filter),
+    // and only the unused ones.
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { createdBy: "target", usedAt: null },
+    });
   });
 
   it("deletes the sessions when the status is set to DISABLED directly", async () => {
@@ -379,6 +390,24 @@ describe("PUT /api/v1/admin/users/:id", () => {
 
     expect(res.status).toBe(200);
     expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { userId: "target" } });
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { createdBy: "target", usedAt: null },
+    });
+  });
+
+  it("deletes the sessions and the invites when the status is set to PENDING", async () => {
+    db.user.update.mockResolvedValue(updated("PENDING"));
+
+    const res = await app
+      .put("/api/v1/admin/users/target")
+      .set(bearer("sess_admin"))
+      .send({ status: "PENDING" });
+
+    expect(res.status).toBe(200);
+    expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { userId: "target" } });
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { createdBy: "target", usedAt: null },
+    });
   });
 
   it("keeps the sessions when it re-enables the user", async () => {
@@ -391,6 +420,7 @@ describe("PUT /api/v1/admin/users/:id", () => {
 
     expect(res.status).toBe(200);
     expect(db.session.deleteMany).not.toHaveBeenCalled();
+    expect(db.teamInvite.deleteMany).not.toHaveBeenCalled();
   });
 
   it("keeps the sessions of an ACTIVE user whose role changes", async () => {
@@ -400,14 +430,60 @@ describe("PUT /api/v1/admin/users/:id", () => {
 
     expect(res.status).toBe(200);
     expect(db.session.deleteMany).not.toHaveBeenCalled();
+    expect(db.teamInvite.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("deletes no session when the user does not exist", async () => {
+  it("still cleans up a role-only change on a user who is already not ACTIVE", async () => {
+    // No status in the request, so the update runs on its own; the stored
+    // status is what decides, and a user already DISABLED is still cleaned up.
+    db.user.update.mockResolvedValue(updated("DISABLED"));
+
+    const res = await app.put("/api/v1/admin/users/target").set(bearer("sess_admin")).send({ role: "ADMIN" });
+
+    expect(res.status).toBe(200);
+    expect(db.session.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { userId: "target" } });
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { createdBy: "target", usedAt: null },
+    });
+  });
+
+  it.each<Status>(["DISABLED", "PENDING"])("sets %s and runs both deletes in one transaction", async (status) => {
+    // Capture what $transaction is handed: a cleanup that was moved out of the
+    // transaction would run as a separate write and survive the status change
+    // failing, so both deletes must be inside the same transaction array.
+    const txOps: Array<{ del?: string; where?: unknown }> = [];
+    db.$transaction.mockImplementation(async (ops: Array<{ del?: string; where?: unknown }>) => {
+      txOps.push(...ops);
+      return Promise.all(ops);
+    });
+    db.user.update.mockImplementation(async () => updated(status));
+    db.session.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "session", where: a.where }));
+    db.teamInvite.deleteMany.mockImplementation((a: { where: unknown }) => ({ del: "invite", where: a.where }));
+
+    const res = await app.put("/api/v1/admin/users/target").set(bearer("sess_admin")).send({ status });
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.status).toBe(status);
+    expect(txOps.filter((o) => o.del)).toEqual([
+      { del: "session", where: { userId: "target" } },
+      { del: "invite", where: { createdBy: "target", usedAt: null } },
+    ]);
+  });
+
+  it("answers 404 and keeps the cleanup inside the failed update's transaction when the user does not exist", async () => {
+    let txOps: unknown[] = [];
+    db.$transaction.mockImplementation(async (ops: unknown[]) => {
+      txOps = ops;
+      return Promise.all(ops);
+    });
     db.user.update.mockRejectedValue(Object.assign(new Error("not found"), { code: "P2025" }));
 
-    await app.put("/api/v1/admin/users/ghost").set(bearer("sess_admin")).send({ disabled: true });
+    const res = await app.put("/api/v1/admin/users/ghost").set(bearer("sess_admin")).send({ disabled: true });
 
-    expect(db.session.deleteMany).not.toHaveBeenCalled();
+    expect(res.status).toBe(404);
+    // Nothing persists: both cleanups are queued in the same transaction as the
+    // update that failed, so the database rolls all three back together.
+    expect(txOps).toHaveLength(3);
   });
 });
 
@@ -472,6 +548,12 @@ describe("removing a member from a team", () => {
     expect(db.alertSubscription.deleteMany).toHaveBeenCalledExactlyOnceWith({
       where: { teamId: "t1", userId: "u9" },
     });
+    // Their unused invites of that team go with the membership: scoped by team
+    // AND creator, used invites excluded, so another creator's invite, another
+    // team's invite and an already-used one all stay.
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { teamId: "t1", createdBy: "u9", usedAt: null },
+    });
     expect(db.teamMember.delete).toHaveBeenCalledExactlyOnceWith({
       where: { teamId_userId: { teamId: "t1", userId: "u9" } },
     });
@@ -484,6 +566,9 @@ describe("removing a member from a team", () => {
     expect(res.status).toBe(204);
     expect(db.alertSubscription.deleteMany).toHaveBeenCalledExactlyOnceWith({
       where: { teamId: "t1", userId: "u9" },
+    });
+    expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: { teamId: "t1", createdBy: "u9", usedAt: null },
     });
     expect(db.teamMember.delete).toHaveBeenCalledExactlyOnceWith({
       where: { teamId_userId: { teamId: "t1", userId: "u9" } },
@@ -502,5 +587,62 @@ describe("removing a member from a team", () => {
     const res = await app.delete("/api/v1/admin/teams/t1/members/ghost").set(bearer("sess_admin"));
 
     expect(res.status).toBe(404);
+  });
+});
+
+describe("POST /api/v1/admin/users/:id/add-to-team changes an existing membership", () => {
+  beforeEach(() => {
+    mockSessions(sessionFor("sess_admin", "admin-1", "ACTIVE"));
+    db.user.findUnique.mockResolvedValue({ id: "admin-1", role: "ADMIN" });
+    // The user is already an OWNER of t1, so every role below that is a change
+    // of an existing membership rather than a new member.
+    db.teamMember.findUnique.mockResolvedValue({
+      id: "tm-1",
+      teamId: "t1",
+      userId: "u9",
+      role: "OWNER",
+      joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+    });
+    db.teamMember.update.mockImplementation(
+      async ({ data }: { data: { role: string } }) => ({
+        id: "tm-1",
+        teamId: "t1",
+        userId: "u9",
+        role: data.role,
+        joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+      }),
+    );
+  });
+
+  describe.each(["MEMBER", "VIEWER"])("to %s", (role) => {
+    it("deletes that user's unused invites of that team with the role change", async () => {
+      const res = await app
+        .post("/api/v1/admin/users/u9/add-to-team")
+        .set(bearer("sess_admin"))
+        .send({ teamId: "t1", role });
+
+      expect(res.status).toBe(201);
+      expect(res.body.membership.role).toBe(role);
+      expect(db.teamMember.update).toHaveBeenCalledOnce();
+      // Scoped by team AND creator, used invites excluded: another creator's
+      // invite, another team's invite and an already-used one all stay.
+      expect(db.teamInvite.deleteMany).toHaveBeenCalledExactlyOnceWith({
+        where: { teamId: "t1", createdBy: "u9", usedAt: null },
+      });
+      expect(db.$transaction).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe.each(["ADMIN", "OWNER"])("to %s", (role) => {
+    it("changes the role alone: the user may still manage invites, so nothing else is touched", async () => {
+      const res = await app
+        .post("/api/v1/admin/users/u9/add-to-team")
+        .set(bearer("sess_admin"))
+        .send({ teamId: "t1", role });
+
+      expect(res.status).toBe(201);
+      expect(res.body.membership.role).toBe(role);
+      expect(db.teamInvite.deleteMany).not.toHaveBeenCalled();
+    });
   });
 });
