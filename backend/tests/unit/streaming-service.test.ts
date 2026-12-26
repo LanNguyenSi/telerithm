@@ -399,6 +399,20 @@ describe("StreamingService unsent data per connection", () => {
     },
   );
 
+  it("delivers an event above the size of one write unchanged, multibyte characters included", () => {
+    const res = slowRes();
+    service.subscribe("t1", asRes(res));
+    // Counts up, so a lost, repeated or swapped part shows.
+    const message = Array.from({ length: 30_000 }, (_, i) => `${i}\u20ac`).join("");
+
+    emit(1, message);
+    res.take();
+
+    const sent = Buffer.concat(res.write.mock.calls.map(([chunk]) => Buffer.from(chunk as string)));
+    const frame = `event: log:new\ndata: ${JSON.stringify({ teamId: "t1", message, service: "s", host: "h" })}\n\n`;
+    expect(sent.equals(Buffer.from(frame))).toBe(true);
+  });
+
   it("destroys, not ends, when the re-check fails while data is unsent", async () => {
     const res = slowRes();
     service.subscribe("t1", asRes(res), undefined, vi.fn().mockResolvedValue(false), {

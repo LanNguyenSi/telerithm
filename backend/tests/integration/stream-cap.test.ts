@@ -137,7 +137,7 @@ let port: number;
 beforeAll(async () => {
   const { createApp } = await import("../../src/app.js");
   server = await new Promise<Server>((resolve, reject) => {
-    const s = createApp().listen(0);
+    const s = createApp().listen(0, "127.0.0.1");
     s.once("listening", () => resolve(s));
     s.once("error", reject);
   });

@@ -120,7 +120,7 @@ event: dropped
 data: {"count":12}
 ```
 
-`count` is the number of log events dropped since the previous such event. A connection that is above the limit at two consecutive 15-second heartbeats and took nothing in between is destroyed by the server (the connection is cut, without a clean end of the response), which frees its slot under the stream cap. A slow reader that keeps taking data stays connected. Progress is what the backend can observe: the operating system accepting the next slice of about 64 KiB, also within one large event. A heartbeat whose session re-check fails ends the stream; while the connection still holds unsent data it is destroyed in the same way. The frontend does not listen for `dropped`, so an `EventSource` there ignores it.
+`count` is the number of log events dropped since the previous such event. A connection that is above the limit at two consecutive 15-second heartbeats and took nothing in between is destroyed by the server (the connection is cut, without a clean end of the response), which frees its slot under the stream cap. A slow reader stays connected as long as the backend sees progress. Progress is what the backend can observe: the operating system accepting the next slice of about 64 KiB, also within one large event. A reader so slow that no slice is accepted between two heartbeats is therefore cut although it still reads (one large event at 20 KiB/s in a measurement on macOS). A heartbeat whose session re-check fails ends the stream; while the connection still holds unsent data it is destroyed in the same way. The frontend does not listen for `dropped`, so an `EventSource` there ignores it.
 
 ### Async query job cap
 
