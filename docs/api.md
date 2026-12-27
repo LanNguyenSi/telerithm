@@ -8,7 +8,7 @@ All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET
 
 | Method | Path                              | Description                       |
 | ------ | --------------------------------- | --------------------------------- |
-| `POST` | `/auth/register`, `/auth/login`   | Account creation, sign in         |
+| `POST` | `/auth/register`, `/auth/login`   | Account creation, sign in (see Account answers below) |
 | `POST` | `/auth/logout`                    | Sign out: deletes the session of the presented token and answers `204`, other sessions of the user stay. Bearer auth; a missing, expired or unknown token gets `401` |
 | `GET`  | `/auth/settings`                  | Registration mode (no auth)       |
 | `GET`  | `/auth/me`                        | The caller as the database has them: `{ "user": { id, email, name, role, status } }` with `Cache-Control: no-store`. The frontend reads the instance role from here for its admin pages; a missing, expired or unknown token, or a user who is not `ACTIVE`, gets `401` |
@@ -52,6 +52,20 @@ All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET
 The `/admin/*` routes need the instance admin (global `ADMIN` user role, given to the `ADMIN_EMAIL` account at signup; team roles do not apply).
 
 There are two role systems: the instance role (`USER` or `ADMIN`) gates `/admin/*`, and the team role (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`) gates team-scoped routes.
+
+### Account answers
+
+`POST /auth/login` checks the password first (for an unknown address against a fixed dummy hash). In `approval` mode (the default) every failed login answers `401 {"error":"Invalid credentials, or the account is not approved yet"}`: unknown address, wrong password, and a pending account with the right password alike. In `open` and `invite-only` mode an unknown address and a wrong password answer `401 {"error":"Invalid credentials"}`, and `Your account is pending admin approval` is answered only when the password is right. In every mode `Your account has been disabled` is answered only when the password is right.
+
+`POST /auth/register` refuses a `name` with a NUL character or an unpaired surrogate with `400`, and checks the registration mode before it looks the address up. In `invite-only` mode it answers `400 {"error":"Registration is currently invite-only"}` for every address but the `ADMIN_EMAIL` one, and also for that one when it already has an account. For an address that already has an account, `approval` mode answers like a new registration (`201`, `status: "pending_approval"`, a `user` built from the request with a new id) and writes nothing; `open` mode answers `400 {"error":"Registration failed"}`.
+
+So the login's answer and its password check do not tell whether an address has an account, the registration answer does not in `approval` and `invite-only` mode (the `ADMIN_EMAIL` address aside, whose first registration signs in), and in `approval` mode neither does registering an address and then signing in with the chosen password. `open` mode still tells: `201` for a new address, `400` for a taken one.
+
+`POST /auth/register`, `/auth/login`, `POST /teams`, invite create and revoke, and the admin approve and add-to-team routes put a message into an error answer only for a rejection the service chose: `400` for a disabled feature (`Team creation is disabled in single-tenant mode`, `Invites are disabled in single-tenant mode`), `404` for a missing row (`Team not found`, `Invite not found`, `User not found`, `User or team not found`) and `409` for a taken one (`A team with this slug already exists`, `User is already a member of this team`). Every other failure answers `500 {"error":"Internal server error"}`, and the details go to the backend log. A failed async query job reports `error: "Query failed"`; the query's own error is logged.
+
+### Request body limits
+
+JSON request bodies are limited to 1 MB, except on `POST /ingest/:sourceId`, which takes 10 MB (as does the `text/plain` body of `/ingest/:sourceId/raw`); the ingest routes read the body only after their rate limit and API-key check. The global rate limit runs before any body is read. A body the parser refuses answers with the usual `{ "error": "..." }` shape: `400 Malformed request body`, `413 Request body too large`, or `415 Unsupported request body encoding or charset`.
 
 ### Ingest request bodies
 
@@ -194,7 +208,7 @@ Every request passes through a global limiter first, then (for a few route group
 | `POST /api/v1/query/natural`, and `POST /api/v1/logs/search` / `GET /api/v1/logs` when `queryType` is `natural` | Caller (resolved user id; the three paths share one bucket; unauthenticated requests get 401 and never create a bucket; `queryType` absent or `sql` is never counted) | 1 minute | 20 | `NATURAL_QUERY_RATE_LIMIT_WINDOW_MS`, `NATURAL_QUERY_RATE_LIMIT_MAX` | `backend/src/api/rest/router.ts` |
 | Everything else (search, facets, teams, alerts, dashboards, `GET /api/v1/health`, `GET /metrics`, `GET /docs`, `GET /openapi.json`, ...) | Client IP (global limiter only) | 1 minute | 200 | not configurable (hardcoded) | `backend/src/app.ts` |
 
-The global limiter (`app.use(rateLimit(...))` in `backend/src/app.ts`, mounted before routing) applies to every request the process handles, including `GET /metrics`, `GET /api/v1/health`, and `GET /openapi.json`: nothing is exempt from it. A route in one of the other rows sits behind both the global limiter and its own, stricter one; whichever trips first returns the 429.
+The global limiter (`app.use(rateLimit(...))` in `backend/src/app.ts`, mounted before the body parsers and routing) applies to every request the process handles, including `GET /metrics`, `GET /api/v1/health`, and `GET /openapi.json`: nothing is exempt from it. A route in one of the other rows sits behind both the global limiter and its own, stricter one; whichever trips first returns the 429.
 
 "Client IP" in the table is `req.ip`. By default (`TRUST_PROXY` unset) that is the address of the socket peer, and an `X-Forwarded-For` header sent by a client is ignored, so it cannot change which bucket a request lands in. Behind a reverse proxy (the Traefik deployment) the peer is the proxy, so every client would share one bucket; set `TRUST_PROXY` to the number of proxy hops in front of the backend so `req.ip` becomes the real client address. See [Behind a reverse proxy](#behind-a-reverse-proxy-trust_proxy) below.
 

@@ -19,8 +19,15 @@ import { cache } from "../../cache/cache-service.js";
 import { config } from "../../config/index.js";
 import { nlqFilterPrunedTotal, nlqRelaxedFallbackUsedTotal } from "../../metrics/index.js";
 import { DOMAIN_STOPWORDS } from "../../constants/nlq.js";
+import { createChildLogger } from "../../logger.js";
 
 const DASHBOARD_CACHE_TTL = 30; // seconds
+
+// What a failed async job reports to the caller: the error of the query can
+// quote the database, so it goes to the log only.
+const ASYNC_JOB_FAILED = "Query failed";
+
+const log = createChildLogger("query-service");
 
 type AsyncStatus = "pending" | "completed" | "failed";
 type FacetHints = Partial<Record<"service" | "host" | "level", Set<string>>>;
@@ -298,11 +305,12 @@ export class QueryService {
         this.asyncJobs.set(requestId, { ...base, status: "completed", createdAt: Date.now(), data });
       })
       .catch((error) => {
+        log.error({ err: error, requestId }, "Async query job failed");
         this.asyncJobs.set(requestId, {
           ...base,
           status: "failed",
           createdAt: Date.now(),
-          error: error instanceof Error ? error.message : "Async job failed",
+          error: ASYNC_JOB_FAILED,
         });
       });
     return { requestId, partial: true, cached: false };

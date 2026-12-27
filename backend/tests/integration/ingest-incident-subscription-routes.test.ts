@@ -194,6 +194,69 @@ beforeEach(() => {
 
 const auth = { Authorization: "Bearer sess_member" };
 
+describe("ingest bodies are parsed after the API-key check", () => {
+  // Over the 1 MB of the global parser, under the 10 MB of the ingest routes.
+  const batch = JSON.stringify({ logs: ["x".repeat(2_000_000)] });
+  const send = (path: string, body: string, key = "lf_key") =>
+    app.post(path).set("X-API-Key", key).set("Content-Type", "application/json").send(body);
+
+  const lines = `${"x".repeat(9_999)}\n`.repeat(200);
+
+  // The global parser has to step aside for every spelling Express routes here,
+  // and the raw route's own parser takes as much.
+  it.each([
+    { path: "/api/v1/ingest/src-1", type: "application/json", body: batch },
+    { path: "/API/V1/Ingest/src-1", type: "application/json", body: batch },
+    { path: "/api/v1/ingest/src-1/", type: "application/json", body: batch },
+    { path: "/api/v1/ingest/src-1/raw", type: "text/plain", body: lines },
+  ])("takes a 2 MB body on POST $path", async ({ path, type, body }) => {
+    db.logSource.findUnique.mockResolvedValue({ id: "src-1" });
+
+    const res = await app.post(path).set("X-API-Key", "lf_key").set("Content-Type", type).send(body);
+
+    expect(res.status).toBe(202);
+    expect(mockIngest).toHaveBeenCalledTimes(1);
+  });
+
+  // Malformed, so a parser that read it would answer 400.
+  it.each(["/api/v1/ingest/src-1/raw", "/api/v1/ingest/src-1/RAW/"])(
+    "leaves a JSON body on %s unread and answers 415",
+    async (path) => {
+      const res = await send(path, "{oops");
+
+      expect(res.status).toBe(415);
+      expect(res.body.error).toBe("Content-Type must be text/plain");
+    },
+  );
+
+  it.each([
+    { path: "/api/v1/ingest/src-1", type: "application/json" },
+    { path: "/api/v1/ingest/src-1/raw", type: "text/plain; charset=nope" },
+  ])("answers a wrong key on $path without reading the body", async ({ path, type }) => {
+    db.logSource.findUnique.mockResolvedValue(null);
+
+    const res = await app.post(path).set("X-API-Key", "lf_wrong").set("Content-Type", type).send("{oops");
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "Invalid API key" });
+  });
+
+  it.each([
+    { name: "a JSON body over 10 MB", path: "/api/v1/ingest/src-1", type: "application/json" },
+    { name: "a text body over 10 MB", path: "/api/v1/ingest/src-1/raw", type: "text/plain" },
+  ])("answers 413 for $name", async ({ path, type }) => {
+    const res = await app
+      .post(path)
+      .set("X-API-Key", "lf_key")
+      .set("Content-Type", type)
+      .send(`{"logs":["${"x".repeat(10_500_000)}"]}`);
+
+    expect(res.status).toBe(413);
+    expect(res.body).toEqual({ error: "Request body too large" });
+    expect(mockIngest).not.toHaveBeenCalled();
+  });
+});
+
 describe("POST /api/v1/ingest/:sourceId/raw", () => {
   const raw = () => app.post("/api/v1/ingest/src-1/raw").set("X-API-Key", "lf_key");
 

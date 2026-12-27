@@ -3,6 +3,8 @@ import type { Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
 import { PrismaClient } from "@prisma/client";
+import bcrypt from "bcrypt";
+import { hashPassword } from "../../src/utils/password.js";
 import { describeUnhandledError } from "../../src/utils/error-log.js";
 import { ChannelConfigError, ChannelHttpError } from "../../src/services/notification/channels/errors.js";
 
@@ -735,6 +737,8 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe("Registration is currently invite-only");
+      // The mode decides before the address is looked up.
+      expect(mockedPrisma.user.findUnique).not.toHaveBeenCalled();
       expect(mockedPrisma.user.create).not.toHaveBeenCalled();
     });
 
@@ -774,6 +778,430 @@ describe("API Routes", () => {
     it("rejects invalid body", async () => {
       const res = await app.post("/api/v1/auth/login").send({});
       expect(res.status).toBe(400);
+    });
+  });
+
+  // Own app behind one trusted proxy hop, every request from its own client
+  // address: the auth limiter is shared by the whole file and allows 20.
+  describe("account routes answer with texts the service chose", () => {
+    const PASSWORD = "right-password";
+    const DB_ERROR =
+      "Invalid `prisma.user.findUnique()` invocation in /srv/app/dist/team-service.js: secret-detail";
+    const INVITE_ONLY = "Registration is currently invite-only";
+    const takenAccount = () =>
+      makeUser({ id: "existing-id", name: "Somebody Else", role: "ADMIN", status: "ACTIVE" });
+    const prismaError = (code: string) => Object.assign(new Error(DB_ERROR), { code });
+
+    let agent: supertest.Agent;
+    let ownServer: Server;
+    let client = 0;
+    let passwordHash: string;
+
+    beforeAll(async () => {
+      (mockedConfig as { trustProxy?: number }).trustProxy = 1;
+      ({ agent, server: ownServer } = await listenOwnApp());
+      delete (mockedConfig as { trustProxy?: number }).trustProxy;
+      passwordHash = await bcrypt.hash(PASSWORD, 4);
+    });
+
+    afterAll(async () => {
+      if (ownServer) await closeServer(ownServer);
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    const post = (path: string) =>
+      agent.post(path).set("X-Forwarded-For", `198.51.100.${(client += 1)}`);
+    const register = (email: string) =>
+      post("/api/v1/auth/register").send({ email, password: PASSWORD, name: "Same Name" });
+    const login = (password: string) =>
+      post("/api/v1/auth/login").send({ email: "user@test.com", password });
+
+    it("approval mode answers a taken address like a new one, hashes for both and writes nothing", async () => {
+      mockedConfig.adminEmail = undefined;
+      const hashSpy = vi.spyOn(bcrypt, "hash");
+      mockedPrisma.user.create.mockResolvedValueOnce(
+        makeUser({ id: "new-id", email: "new@test.com", name: "Same Name", status: "PENDING" }),
+      );
+      const fresh = await register("new@test.com");
+      mockedPrisma.user.create.mockClear();
+      mockedPrisma.user.findUnique.mockResolvedValueOnce(takenAccount());
+
+      const sentAt = Date.now();
+      const again = await register("Taken@Test.com");
+      const answeredAt = Date.now();
+
+      expect(again.status).toBe(fresh.status);
+      expect(Object.keys(again.body)).toEqual(Object.keys(fresh.body));
+      expect(Object.keys(again.body.user)).toEqual(Object.keys(fresh.body.user));
+      expect(again.body).toEqual({
+        ...fresh.body,
+        user: {
+          ...fresh.body.user,
+          id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f-]{27}$/) as unknown as string,
+          email: "taken@test.com",
+          createdAt: expect.any(String) as unknown as string,
+        },
+      });
+      expect(Date.parse(again.body.user.createdAt)).toBeGreaterThanOrEqual(sentAt);
+      expect(Date.parse(again.body.user.createdAt)).toBeLessThanOrEqual(answeredAt);
+      expect(hashSpy).toHaveBeenCalledTimes(2);
+      expect(mockedPrisma.user.create).not.toHaveBeenCalled();
+      expect(mockedPrisma.session.create).not.toHaveBeenCalled();
+      expect(mockedPrisma.teamMember.upsert).not.toHaveBeenCalled();
+    }, 20_000);
+
+    // The registration mode decides the answer for a taken address, whether the
+    // lookup found it or a concurrent sign-up took it before the create.
+    const pending = { status: 201, body: { status: "pending_approval", user: { status: "PENDING" } } };
+    const failed = { status: 400, body: { error: "Registration failed" } };
+    const inviteOnly = { status: 400, body: { error: INVITE_ONLY } };
+    it.each([
+      { mode: "approval", who: "user", taken: "found", answer: pending },
+      { mode: "approval", who: "user", taken: "race", answer: pending },
+      { mode: "approval", who: "admin", taken: "found", answer: pending },
+      { mode: "open", who: "user", taken: "found", answer: failed },
+      { mode: "open", who: "user", taken: "race", answer: failed },
+      { mode: "invite-only", who: "user", taken: "found", answer: inviteOnly },
+      { mode: "invite-only", who: "admin", taken: "found", answer: inviteOnly },
+    ])("$mode mode, a taken $who address ($taken): $answer.status", async ({ mode, who, taken, answer }) => {
+      mockedConfig.registrationMode = mode as typeof mockedConfig.registrationMode;
+      if (taken === "found") mockedPrisma.user.findUnique.mockResolvedValueOnce(takenAccount());
+      else mockedPrisma.user.create.mockRejectedValueOnce(prismaError("P2002"));
+
+      const res = await register(who === "admin" ? "admin@test.com" : "user@test.com");
+
+      expect(res.status).toBe(answer.status);
+      expect(res.body).toMatchObject(answer.body);
+      expect(res.text).not.toContain("secret-detail");
+      expect(mockedPrisma.user.create).toHaveBeenCalledTimes(taken === "race" ? 1 : 0);
+      expect(mockedPrisma.session.create).not.toHaveBeenCalled();
+    });
+
+    const invalid = "Invalid credentials";
+    const unapproved = "Invalid credentials, or the account is not approved yet";
+    const disabled = "Your account has been disabled";
+    const notYet = "Your account is pending admin approval";
+    const wrong = "wrong-password";
+    it.each([
+      { mode: "open", account: null, password: PASSWORD, status: 401, error: invalid },
+      { mode: "open", account: "ACTIVE", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "PENDING", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "DISABLED", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "PENDING", password: PASSWORD, status: 401, error: notYet },
+      { mode: "invite-only", account: "PENDING", password: PASSWORD, status: 401, error: notYet },
+      { mode: "open", account: "DISABLED", password: PASSWORD, status: 401, error: disabled },
+      { mode: "open", account: "ACTIVE", password: PASSWORD, status: 200, error: undefined },
+      { mode: "approval", account: null, password: PASSWORD, status: 401, error: unapproved },
+      { mode: "approval", account: "ACTIVE", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "PENDING", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "DISABLED", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "PENDING", password: PASSWORD, status: 401, error: unapproved },
+      { mode: "approval", account: "DISABLED", password: PASSWORD, status: 401, error: disabled },
+      { mode: "approval", account: "ACTIVE", password: PASSWORD, status: 200, error: undefined },
+    ])("$mode mode, login to a $account account with $password: $status $error", async (row) => {
+      mockedConfig.registrationMode = row.mode as typeof mockedConfig.registrationMode;
+      if (row.account) {
+        mockedPrisma.user.findUnique.mockResolvedValueOnce(makeUser({ status: row.account, passwordHash }));
+      }
+
+      const res = await login(row.password);
+
+      expect(res.status).toBe(row.status);
+      expect(res.body.error).toBe(row.error);
+      expect(mockedPrisma.session.create).toHaveBeenCalledTimes(row.status === 200 ? 1 : 0);
+    });
+
+    it("approval mode: signing in after a sign-up answers the same for a free and a taken address", async () => {
+      mockedConfig.adminEmail = undefined;
+      let stored: Record<string, unknown> = {};
+      mockedPrisma.user.create.mockImplementationOnce((args: { data: Record<string, unknown> }) => {
+        stored = args.data;
+        return Promise.resolve(makeUser({ ...stored, id: "new-id" }));
+      });
+      expect((await register("user@test.com")).status).toBe(201);
+      mockedPrisma.user.findUnique.mockResolvedValueOnce(makeUser(stored));
+      const free = await login(PASSWORD);
+
+      const owner = makeUser({ passwordHash: await bcrypt.hash("the-owners-password", 4) });
+      mockedPrisma.user.findUnique.mockResolvedValueOnce(owner).mockResolvedValueOnce(owner);
+      expect((await register("user@test.com")).status).toBe(201);
+      const taken = await login(PASSWORD);
+
+      const error = "Invalid credentials, or the account is not approved yet";
+      expect([free.status, free.body]).toEqual([401, { error }]);
+      expect([taken.status, taken.body]).toEqual([free.status, free.body]);
+    }, 20_000);
+
+    // The mocked database stores anything; the real one refuses these two, and
+    // only for a free address, which is the one that reaches the insert.
+    it.each([
+      { label: "a NUL character", name: "a\u0000b", status: 400 },
+      { label: "a lone high surrogate", name: "a\ud800b", status: 400 },
+      { label: "a lone low surrogate", name: "a\udc00b", status: 400 },
+      { label: "a paired surrogate", name: "a\ud83d\ude00b", status: 201 },
+    ])("approval mode, a name with $label: $status for a free and a taken address", async (row) => {
+      mockedConfig.adminEmail = undefined;
+      mockedPrisma.user.findUnique.mockImplementation((args: { where: { email?: string } }) =>
+        Promise.resolve(args.where.email === "taken@test.com" ? takenAccount() : null),
+      );
+      mockedPrisma.user.create.mockResolvedValue(makeUser({ name: row.name, status: "PENDING" }));
+      const signUp = (email: string) =>
+        post("/api/v1/auth/register").send({ email, password: PASSWORD, name: row.name });
+
+      const free = await signUp("new@test.com");
+      const taken = await signUp("taken@test.com");
+
+      expect([free.status, taken.status]).toEqual([row.status, row.status]);
+      expect(taken.body.error).toEqual(free.body.error);
+      expect(mockedPrisma.user.findUnique).toHaveBeenCalledTimes(row.status === 400 ? 0 : 2);
+    });
+
+    it("an unknown address costs a bcrypt comparison at the cost of a real hash", async () => {
+      const compareSpy = vi.spyOn(bcrypt, "compare");
+
+      const res = await login(PASSWORD);
+
+      expect(res.status).toBe(401);
+      expect(compareSpy).toHaveBeenCalledTimes(1);
+      const [compared, against] = compareSpy.mock.calls[0] as unknown as [string, string];
+      expect(compared).toBe(PASSWORD);
+      expect(against).toMatch(/^\$2b\$\d\d\$[./A-Za-z0-9]{53}$/);
+      expect(bcrypt.getRounds(against)).toBe(bcrypt.getRounds(await hashPassword("x")));
+    });
+
+    describe("rejections and failures of the other account writes", () => {
+      const failure = { status: 500, body: { error: "Internal server error" } };
+      const admin = (path: string) => post(path).set("Authorization", "Bearer sess_admin");
+      const newTeam = () => admin("/api/v1/teams").send({ name: "Team", slug: "team" });
+      const newInvite = () => admin("/api/v1/teams/t1/invites").send({ role: "MEMBER" });
+      const revoke = () =>
+        agent
+          .delete("/api/v1/invites/inv-1")
+          .set("X-Forwarded-For", `198.51.100.${(client += 1)}`)
+          .set("Authorization", "Bearer sess_admin");
+      const approve = () => admin("/api/v1/admin/users/user-2/approve").send({});
+      const addToTeam = () =>
+        admin("/api/v1/admin/users/user-2/add-to-team").send({ teamId: "t1", role: "ADMIN" });
+
+      beforeEach(() => {
+        mockedConfig.multiTenant = true;
+        mockedPrisma.session.findUnique.mockResolvedValue(makeSession());
+        mockedPrisma.user.findUnique.mockResolvedValue(makeUser({ id: "admin-1", role: "ADMIN" }));
+        mockedPrisma.teamMember.findUnique.mockResolvedValue({ id: "m1", teamId: "t1", role: "OWNER" });
+        mockedPrisma.teamInvite.findUnique.mockResolvedValue({ id: "inv-1", teamId: "t1" });
+      });
+
+      const rows: Array<{
+        name: string;
+        arrange: () => void;
+        send: () => supertest.Test;
+        status: number;
+        body: { error: string };
+      }> = [
+        {
+          name: "a team in single-tenant mode",
+          arrange: () => (mockedConfig.multiTenant = false),
+          send: newTeam,
+          status: 400,
+          body: { error: "Team creation is disabled in single-tenant mode" },
+        },
+        {
+          name: "a team with a taken slug",
+          arrange: () => mockedPrisma.team.create.mockRejectedValueOnce(prismaError("P2002")),
+          send: newTeam,
+          status: 409,
+          body: { error: "A team with this slug already exists" },
+        },
+        {
+          name: "a team after the session ended between the two checks",
+          arrange: () => {
+            mockedPrisma.session.findUnique.mockReset();
+            mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession()).mockResolvedValueOnce(null);
+          },
+          send: newTeam,
+          status: 401,
+          body: { error: "Unauthorized" },
+        },
+        {
+          name: "a team insert that misses a referenced row",
+          arrange: () => mockedPrisma.team.create.mockRejectedValueOnce(prismaError("P2003")),
+          send: newTeam,
+          ...failure,
+        },
+        {
+          name: "a team the database fails to create",
+          arrange: () => mockedPrisma.team.create.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: newTeam,
+          ...failure,
+        },
+        {
+          name: "an invite in single-tenant mode",
+          arrange: () => (mockedConfig.multiTenant = false),
+          send: newInvite,
+          status: 400,
+          body: { error: "Invites are disabled in single-tenant mode" },
+        },
+        {
+          name: "an invite the database fails to create",
+          arrange: () => mockedPrisma.teamInvite.create.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: newInvite,
+          ...failure,
+        },
+        {
+          name: "an invite for a team deleted meanwhile",
+          arrange: () => mockedPrisma.teamInvite.create.mockRejectedValueOnce(prismaError("P2003")),
+          send: newInvite,
+          status: 404,
+          body: { error: "Team not found" },
+        },
+        {
+          name: "a revoke whose row is reported missing",
+          arrange: () => mockedPrisma.teamInvite.deleteMany.mockRejectedValueOnce(prismaError("P2025")),
+          send: revoke,
+          status: 404,
+          body: { error: "Invite not found" },
+        },
+        {
+          name: "a revoke that finds no row any more",
+          arrange: () => mockedPrisma.teamInvite.deleteMany.mockResolvedValueOnce({ count: 0 }),
+          send: revoke,
+          status: 404,
+          body: { error: "Invite not found" },
+        },
+        {
+          name: "a revoke the database fails",
+          arrange: () => mockedPrisma.teamInvite.deleteMany.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: revoke,
+          ...failure,
+        },
+        {
+          name: "an approval of a missing user",
+          arrange: () => mockedPrisma.user.update.mockRejectedValueOnce(prismaError("P2025")),
+          send: approve,
+          status: 404,
+          body: { error: "User not found" },
+        },
+        {
+          name: "an approval the database fails",
+          arrange: () => mockedPrisma.user.update.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: approve,
+          ...failure,
+        },
+        {
+          name: "an add-to-team for a missing user or team",
+          arrange: () => {
+            mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
+            mockedPrisma.teamMember.create.mockRejectedValueOnce(prismaError("P2003"));
+          },
+          send: addToTeam,
+          status: 404,
+          body: { error: "User or team not found" },
+        },
+        {
+          name: "an add-to-team whose membership was removed meanwhile",
+          arrange: () => mockedPrisma.teamMember.update.mockRejectedValueOnce(prismaError("P2025")),
+          send: addToTeam,
+          status: 404,
+          body: { error: "User or team not found" },
+        },
+        {
+          name: "an add-to-team that lost a race for the membership",
+          arrange: () => {
+            mockedPrisma.teamMember.findUnique.mockResolvedValueOnce(null);
+            mockedPrisma.teamMember.create.mockRejectedValueOnce(prismaError("P2002"));
+          },
+          send: addToTeam,
+          status: 409,
+          body: { error: "User is already a member of this team" },
+        },
+        {
+          name: "an add-to-team the database fails",
+          arrange: () => mockedPrisma.teamMember.update.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: addToTeam,
+          ...failure,
+        },
+        {
+          name: "a registration the database fails",
+          arrange: () => mockedPrisma.user.findUnique.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: () => register("user@test.com"),
+          ...failure,
+        },
+        {
+          name: "a sign-up of a free address the database refuses, in approval mode",
+          arrange: () => {
+            mockedPrisma.user.findUnique.mockResolvedValueOnce(null);
+            mockedPrisma.user.create.mockRejectedValueOnce(prismaError("P2000"));
+          },
+          send: () => register("user@test.com"),
+          ...failure,
+        },
+        {
+          name: "a login the database fails",
+          arrange: () => mockedPrisma.user.findUnique.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: () => login(PASSWORD),
+          ...failure,
+        },
+      ];
+
+      it.each(rows)("$name: $status", async (row) => {
+        row.arrange();
+
+        const res = await row.send();
+
+        expect(res.status).toBe(row.status);
+        expect(res.body).toEqual(row.body);
+      });
+    });
+  });
+
+  // The parsers sit behind the general limiter, and what they refuse keeps the
+  // usual error shape. Own app: these requests need no bucket of the shared one.
+  describe("request bodies the JSON parser refuses", () => {
+    let agent: supertest.Agent;
+    let ownServer: Server;
+
+    beforeAll(async () => {
+      ({ agent, server: ownServer } = await listenOwnApp());
+    });
+
+    afterAll(async () => {
+      if (ownServer) await closeServer(ownServer);
+    });
+
+    const malformed = "Malformed request body";
+    const unsupported = "Unsupported request body encoding or charset";
+    const json = "application/json";
+    it.each([
+      { name: "malformed JSON", type: json, encoding: "", body: "{oops", status: 400, error: malformed },
+      {
+        name: "a body over 1 MB",
+        type: json,
+        encoding: "",
+        body: `{"password":"${"x".repeat(1_100_000)}"}`,
+        status: 413,
+        error: "Request body too large",
+      },
+      {
+        name: "an unsupported charset",
+        type: `${json}; charset=latin1`,
+        encoding: "",
+        body: "{}",
+        status: 415,
+        error: unsupported,
+      },
+      { name: "an unsupported encoding", type: json, encoding: "br", body: "{}", status: 415, error: unsupported },
+      { name: "a broken gzip stream", type: json, encoding: "gzip", body: "{}", status: 400, error: malformed },
+    ])("answers $status for $name, counted by the limiter first", async (row) => {
+      const req = agent.post("/api/v1/auth/login").set("Content-Type", row.type);
+      if (row.encoding) req.set("Content-Encoding", row.encoding);
+
+      const res = await req.send(row.body);
+
+      expect(res.status).toBe(row.status);
+      expect(res.body).toEqual({ error: row.error });
+      // Set by the general limiter: it ran before the parser answered.
+      expect(res.headers.ratelimit).toBeDefined();
     });
   });
 
@@ -1213,13 +1641,16 @@ describe("API Routes", () => {
       thrown?: () => unknown | Promise<unknown>;
       send?: () => supertest.Test;
       // The fields that identify the error; err and code are absent unless named.
-      logged: { errorClass: string; err?: string; code?: string };
+      // Absent for a refused body, which logs no error line.
+      logged?: { errorClass: string; err?: string; code?: string };
       // Strings that must appear nowhere in the logged call.
       absent: string[];
       // True when the thrown value is an Error whose stack the line must reduce to frames.
       frames?: boolean;
       // Strings of the message that must not come back through the stack.
       stackAbsent?: string[];
+      // Set for a body the parser refuses: its 4xx answer, and no error line.
+      refused?: { status: number; error: string };
       // Frames that must be in the stack.
       stackIncludes?: string[];
     }
@@ -1270,7 +1701,7 @@ describe("API Routes", () => {
           SECRET_PATH,
           SECRET_QUERY,
           "hooks.example.com",
-          "8443",
+          ":8443",
           "frag",
           "failed",
           "Other.Example.org",
@@ -1306,12 +1737,8 @@ describe("API Routes", () => {
               `${"a".repeat(1960)}https://user${nonce}:${CREDENTIAL}${"b".repeat(300)}@hooks.example.com/p`,
             )
             .send("{}"),
-        logged: {
-          errorClass: "UnsupportedMediaTypeError",
-          err: `unsupported content encoding "${"a".repeat(1960)}https://[c`,
-        },
+        refused: { status: 415, error: "Unsupported request body encoding or charset" },
         absent: [CREDENTIAL, `user${nonce}`, "hooks.example.com", "bbbb"],
-        frames: true,
       },
       {
         name: "a message longer than 2000 characters is cut off",
@@ -1483,10 +1910,8 @@ describe("API Routes", () => {
         name: "a body-parser SyntaxError: its raw body (err.body) is not logged",
         send: () =>
           ownAgent.post("/api/v1/auth/login").set("Content-Type", "application/json").send(rawBadJson),
-        logged: { errorClass: "SyntaxError", err: expect.stringContaining("JSON") as unknown as string },
+        refused: { status: 400, error: "Malformed request body" },
         absent: [SECRET_PATH, SECRET_QUERY, "hooks.example.com"],
-        frames: true,
-        stackAbsent: ["SyntaxError", "in JSON at position"],
       },
     ];
 
@@ -1509,6 +1934,15 @@ describe("API Routes", () => {
 
       const res = await req;
 
+      if (row.refused) {
+        expect(res.status).toBe(row.refused.status);
+        expect(res.body).toEqual({ error: row.refused.error });
+        // Nothing at error level, and no log line of any level carries what was sent.
+        expect(childLog.error).not.toHaveBeenCalled();
+        const lines = JSON.stringify([childLog.info.mock.calls, childLog.warn.mock.calls]);
+        for (const text of row.absent) expect(lines).not.toContain(text);
+        return;
+      }
       expect(res.status).toBe(500);
       expect(res.body).toEqual({ error: "Internal server error" });
       const calls = childLog.error.mock.calls.filter((call) => call[1] === "Unhandled error");
@@ -1519,10 +1953,9 @@ describe("API Routes", () => {
         err: undefined,
         ...row.logged,
       });
-      // The request id of X-Request-Id, which the access log line carries too;
-      // a body the parser rejects never reaches the layer that sets it.
+      // The request id of X-Request-Id, which the access log line carries too.
       expect(fields.requestId).toBe(res.headers["x-request-id"]);
-      if (!row.send) expect(fields.requestId).toEqual(expect.any(String));
+      expect(fields.requestId).toEqual(expect.any(String));
       const serialised = JSON.stringify(calls[0]);
       for (const text of row.absent) expect(serialised).not.toContain(text);
       if (row.frames) {
@@ -7215,19 +7648,19 @@ describe("API Routes", () => {
       expect(res.body.error.fieldErrors.query).toBeDefined();
     });
 
-    it("a ~9 MB search query is rejected without reaching queryService.search", async () => {
+    it("a ~900 KB search query is rejected without reaching queryService.search", async () => {
       const searchSpy = vi.spyOn(QueryService.prototype, "search");
       mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
       const res = await app
         .post("/api/v1/logs/search")
         .set("Authorization", "Bearer sess_admin")
-        .send({ teamId: "t1", query: "x".repeat(9_000_000) });
+        .send({ teamId: "t1", query: "x".repeat(900_000) });
       expect(res.status).toBe(400);
       expect(res.body.error.fieldErrors.query).toBeDefined();
       expect(searchSpy).not.toHaveBeenCalled();
     });
 
-    it("a ~9 MB natural query is rejected without reaching queryService.explainNaturalQuery", async () => {
+    it("a ~900 KB natural query is rejected without reaching queryService.explainNaturalQuery", async () => {
       const explainSpy = vi.spyOn(QueryService.prototype, "explainNaturalQuery");
       // One session lookup: the natural-query rate gate resolves the caller and
       // the handler reuses it.
@@ -7235,7 +7668,7 @@ describe("API Routes", () => {
       const res = await app
         .post("/api/v1/query/natural")
         .set("Authorization", "Bearer sess_admin")
-        .send({ teamId: "t1", query: "x".repeat(9_000_000) });
+        .send({ teamId: "t1", query: "x".repeat(900_000) });
       expect(res.status).toBe(400);
       expect(res.body.error.fieldErrors.query).toBeDefined();
       expect(explainSpy).not.toHaveBeenCalled();

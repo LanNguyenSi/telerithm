@@ -44,10 +44,18 @@ export const numberSchema = z.custom<number>(
 
 const levelSchema = z.enum(["debug", "info", "warn", "error", "fatal"]);
 
+// The database stores no NUL character and no unpaired surrogate. A sign-up name
+// is refused before the address is looked up: only a free address reaches the
+// insert, so its failure would tell a free address from a taken one. The email
+// check already refuses both, and the password is only hashed.
+function isStorableText(value: string): boolean {
+  return !value.includes("\0") && !/\p{Surrogate}/u.test(value);
+}
+
 export const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6),
-  name: z.string().min(2).max(100),
+  name: z.string().min(2).max(100).refine(isStorableText, "Name contains characters that cannot be stored"),
 });
 
 export const loginSchema = z.object({

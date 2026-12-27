@@ -9,10 +9,10 @@ import type {
   User,
 } from "../../types/domain.js";
 import { config } from "../../config/index.js";
-import { InviteRejectedError } from "../../errors.js";
+import { AuthenticationError, InviteRejectedError, NotFoundError, RejectedError } from "../../errors.js";
 import { prisma } from "../../repositories/prisma.js";
 import { generateId, hashValue } from "../../utils/id.js";
-import { hashPassword, verifyPassword } from "../../utils/password.js";
+import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from "../../utils/password.js";
 import { sourceKeyHint } from "../../utils/source-key-hint.js";
 import { createChildLogger } from "../../logger.js";
 import { findActiveSession } from "./active-session.js";
@@ -90,34 +90,63 @@ export function canManageInvites(role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER"):
 // no creator, no role and no status, so it reveals nothing about them.
 const INVITE_NO_LONGER_VALID = "Invite is no longer valid";
 
+const INVITE_ONLY = "Registration is currently invite-only";
+
+// The one answer to a failed login in approval mode.
+const INVALID_OR_UNAPPROVED = "Invalid credentials, or the account is not approved yet";
+
+function pendingRegistration(user: Parameters<typeof sanitizeUser>[0]): RegistrationResult {
+  return {
+    status: "pending_approval",
+    message: "Your account has been created and is waiting for admin approval.",
+    user: sanitizeUser(user),
+  };
+}
+
 export class TeamService {
+  // Sign-up is public. Invite-only mode refuses before the address is looked up,
+  // and approval mode answers a taken address like a free one (login names no
+  // pending account there, so signing in afterwards does not tell them apart).
+  // Open mode does tell: a free address gets a session, a taken one a 400.
   async register(email: string, password: string, name: string): Promise<RegistrationResult> {
     const normalizedEmail = email.trim().toLowerCase();
-    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
-    if (existing) {
-      throw new Error("User already exists");
-    }
-
     const isBootstrapAdmin =
       config.adminEmail !== undefined && normalizedEmail === config.adminEmail.trim().toLowerCase();
 
     if (config.registrationMode === "invite-only" && !isBootstrapAdmin) {
-      throw new Error("Registration is currently invite-only");
+      throw new RejectedError(INVITE_ONLY);
+    }
+
+    // Hashed before the lookup, so a taken address costs the same bcrypt run as
+    // a free one.
+    const passwordHash = await hashPassword(password);
+    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    if (existing) {
+      return this.answerTakenAddress(normalizedEmail, name);
     }
 
     const status: User["status"] =
       config.registrationMode === "approval" && !isBootstrapAdmin ? "PENDING" : "ACTIVE";
     const role: User["role"] = isBootstrapAdmin ? "ADMIN" : "USER";
 
-    const user = await prisma.user.create({
-      data: {
-        email: normalizedEmail,
-        passwordHash: await hashPassword(password),
-        name,
-        role,
-        status,
-      },
-    });
+    let user: Awaited<ReturnType<typeof prisma.user.create>>;
+    try {
+      user = await prisma.user.create({
+        data: {
+          email: normalizedEmail,
+          passwordHash,
+          name,
+          role,
+          status,
+        },
+      });
+    } catch (error) {
+      // A concurrent sign-up took the address after the lookup.
+      if ((error as { code?: unknown }).code === "P2002") {
+        return this.answerTakenAddress(normalizedEmail, name);
+      }
+      throw error;
+    }
 
     if (!config.multiTenant && status === "ACTIVE") {
       await this.addUserToDefaultTeam(user.id, role === "ADMIN" ? "OWNER" : "MEMBER");
@@ -126,33 +155,48 @@ export class TeamService {
     log.info({ userId: user.id, email: normalizedEmail, status, role }, "User registered");
 
     if (status === "PENDING") {
-      return {
-        status: "pending_approval",
-        message: "Your account has been created and is waiting for admin approval.",
-        user: sanitizeUser(user),
-      };
+      return pendingRegistration(user);
     }
 
     return this.createSession(user);
   }
 
+  // Approval mode answers a taken address like a new registration (a made-up
+  // PENDING user built from what was sent, nothing written). The other modes
+  // reject it with a text that does not name the account.
+  private answerTakenAddress(email: string, name: string): RegistrationResult {
+    if (config.registrationMode === "approval") {
+      return pendingRegistration({
+        id: generateId(),
+        email,
+        name,
+        role: "USER",
+        status: "PENDING",
+        createdAt: new Date(),
+      });
+    }
+    throw new RejectedError(config.registrationMode === "invite-only" ? INVITE_ONLY : "Registration failed");
+  }
+
+  // The account's status is named only to a caller who knows its password.
+  // Approval mode does not name a pending one at all: a sign-up for a taken
+  // address writes nothing, so "pending" for the chosen password would tell a
+  // free address from a taken one.
   async login(email: string, password: string): Promise<AuthResult> {
     const normalizedEmail = email.trim().toLowerCase();
     const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
-    if (!user) {
-      throw new Error("Invalid credentials");
+    const valid = await verifyPassword(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
+    const approval = config.registrationMode === "approval";
+    const failed = approval ? INVALID_OR_UNAPPROVED : "Invalid credentials";
+    if (!user || !valid) {
+      throw new AuthenticationError(failed);
     }
 
     if (user.status === "PENDING") {
-      throw new Error("Your account is pending admin approval");
+      throw new AuthenticationError(approval ? failed : "Your account is pending admin approval");
     }
     if (user.status === "DISABLED") {
-      throw new Error("Your account has been disabled");
-    }
-
-    const valid = await verifyPassword(password, user.passwordHash);
-    if (!valid) {
-      throw new Error("Invalid credentials");
+      throw new AuthenticationError("Your account has been disabled");
     }
 
     log.info({ userId: user.id }, "User logged in");
@@ -175,7 +219,7 @@ export class TeamService {
 
   async createTeam(token: string, name: string, slug: string): Promise<Team> {
     if (!config.multiTenant) {
-      throw new Error("Team creation is disabled in single-tenant mode");
+      throw new RejectedError("Team creation is disabled in single-tenant mode");
     }
     const session = await this.validateToken(token);
     const team = await prisma.team.create({
@@ -357,7 +401,7 @@ export class TeamService {
     email?: string,
   ): Promise<CreatedTeamInvite> {
     if (!config.multiTenant) {
-      throw new Error("Invites are disabled in single-tenant mode");
+      throw new RejectedError("Invites are disabled in single-tenant mode");
     }
     const token = `inv_${generateId().replace(/-/g, "").slice(0, 24)}`;
     const invite = await prisma.teamInvite.create({
@@ -453,7 +497,7 @@ export class TeamService {
   async revokeInvite(inviteId: string, teamId: string): Promise<void> {
     const result = await prisma.teamInvite.deleteMany({ where: { id: inviteId, teamId } });
     if (result.count === 0) {
-      throw new Error("Invite not found");
+      throw new NotFoundError("Invite not found");
     }
     log.info({ inviteId, teamId }, "Invite revoked");
   }
@@ -483,7 +527,7 @@ export class TeamService {
   private async validateToken(token: string) {
     const session = await findActiveSession(token);
     if (!session) {
-      throw new Error("Unauthorized");
+      throw new AuthenticationError();
     }
     return session;
   }

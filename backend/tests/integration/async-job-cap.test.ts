@@ -230,7 +230,7 @@ describe("async query job cap on the facets, histogram and patterns routes", () 
       const polled = await app
         .get(`/api/v1/query/jobs/${first.body.requestId}`)
         .set("Authorization", "Bearer sess_a");
-      expect(polled.body).toMatchObject({ status: "failed", error: "late failure" });
+      expect(polled.body).toMatchObject({ status: "failed", error: "Query failed" });
     });
 
     it("starts at most the cap's number of queries when plain requests arrive in parallel", async () => {

@@ -300,7 +300,6 @@ const REAL_APP_LAYERS: ExpectedLayer[] = [
   { layer: "middleware / expressInit /3" },
   { layer: "middleware / helmetMiddleware /3" },
   { layer: "middleware / corsMiddleware /3" },
-  { layer: "middleware / jsonParser /3" },
   // express-rate-limit's general limiter: an anonymous async wrapper.
   {
     layer: "middleware / <anonymous> /3",
@@ -308,6 +307,8 @@ const REAL_APP_LAYERS: ExpectedLayer[] = [
   },
   // The request-id, access-log and metrics middleware.
   { layer: "middleware / <anonymous> /3", sourceIncludes: "X-Request-Id" },
+  // The 1 MB JSON parser, which leaves the ingest routes to their own.
+  { layer: "middleware / parseJsonBody /3", sourceIncludes: "INGEST_PATH" },
   { layer: "route get /metrics" },
   { layer: "middleware /docs swaggerInitFn /3" },
   { layer: "middleware /docs serveStatic /3" },

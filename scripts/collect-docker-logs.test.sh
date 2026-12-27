@@ -787,19 +787,21 @@ if [ -n "${S23_SCRIPT_CAP}" ] && [ -n "${S23_API_CAP}" ] \
   && [ "${S23_SCRIPT_CAP}" = "${S23_API_CAP}" ]; then
   ok "cap drift pin: the script's MAX_INGEST_BATCH (${S23_SCRIPT_CAP}) equals the API's MAX_INGEST_BATCH (${S23_API_CAP})"
 else bad "cap drift pin: script='${S23_SCRIPT_CAP}' api='${S23_API_CAP}' (api source: ${S23_API})"; fi
-# The byte cap must stay below the body limit of express.json in
-# backend/src/app.ts (a larger body is refused before the ingest route). The
-# strict pattern is part of the pin: if the limit changes form (other unit,
-# other call shape) the capture is empty and this case fails until both sides
-# are reviewed. "10mb" is read as 10 x 1024 x 1024 bytes.
-S23_APP="${SCRIPT_DIR}/../backend/src/app.ts"
-S23_LIMIT_MB="$(grep -E '^ *app\.use\(express\.json\(\{ limit: "[0-9]+mb" \}\)\);$' "${S23_APP}" | head -n 1 | grep -oE '"[0-9]+mb"' | tr -dc '0-9')"
+# The byte cap must stay below the body limit of the ingest route's JSON parser
+# in backend/src/api/rest/router.ts (a larger body is refused; the global parser
+# of app.ts skips the ingest routes). The strict pattern is part of the pin: if
+# the limit changes form (other unit, other call shape) the capture is empty and
+# this case fails until both sides are reviewed. The route has to mount that
+# parser. "10mb" is read as 10 x 1024 x 1024 bytes.
+S23_ROUTER="${SCRIPT_DIR}/../backend/src/api/rest/router.ts"
+S23_LIMIT_MB="$(grep -E '^const jsonIngestBodyParser = express\.json\(\{ limit: "[0-9]+mb" \}\);$' "${S23_ROUTER}" | head -n 1 | grep -oE '"[0-9]+mb"' | tr -dc '0-9')"
 S23_BYTES="$(grep -E '^MAX_INGEST_BYTES=[0-9]+$' "${COLLECT_SH}" | head -n 1 | cut -d= -f2)"
-S23_LIMIT_CALLS="$(grep -c 'express\.json(' "${S23_APP}" || true)"
+S23_LIMIT_CALLS="$(grep -c 'express\.json(' "${S23_ROUTER}" || true)"
+S23_MOUNTS="$(grep -c '^  jsonIngestBodyParser,$' "${S23_ROUTER}" || true)"
 if [ -n "${S23_LIMIT_MB}" ] && [ -n "${S23_BYTES}" ] && [ "${S23_LIMIT_CALLS}" = "1" ] \
-  && [ "${S23_BYTES}" -lt $((S23_LIMIT_MB * 1024 * 1024)) ]; then
-  ok "byte cap drift pin: the script's MAX_INGEST_BYTES (${S23_BYTES}) is below the backend's express.json body limit (${S23_LIMIT_MB} MiB)"
-else bad "byte cap drift pin: script='${S23_BYTES}' limit_mb='${S23_LIMIT_MB}' (limit not parsed as <n>mb from ${S23_APP}, or express.json( called ${S23_LIMIT_CALLS} times instead of once)"; fi
+  && [ "${S23_MOUNTS}" = "1" ] && [ "${S23_BYTES}" -lt $((S23_LIMIT_MB * 1024 * 1024)) ]; then
+  ok "byte cap drift pin: the script's MAX_INGEST_BYTES (${S23_BYTES}) is below the ingest route's express.json body limit (${S23_LIMIT_MB} MiB)"
+else bad "byte cap drift pin: script='${S23_BYTES}' limit_mb='${S23_LIMIT_MB}' mounts='${S23_MOUNTS}' (limit not parsed as <n>mb from ${S23_ROUTER}, express.json( called ${S23_LIMIT_CALLS} times instead of once, or the parser not mounted once)"; fi
 
 # --- 24. tracing never prints the API key ---------------------------------------
 # The script handles an API key, so it switches xtrace off before expanding it:
@@ -831,8 +833,8 @@ esac
 # --- 25. the byte cap: no request body passes MAX_INGEST_BYTES ------------------
 # This case is also the "byte cap fires first" precedence case: 131 entries are
 # far below the entry cap, so the one forced send comes from the bytes alone.
-# backend/src/app.ts refuses a body over its express.json limit before the
-# ingest route runs, so few but very long lines can freeze a container's state
+# backend/src/api/rest/router.ts refuses a body over the limit of its ingest
+# parser before the ingest handler runs, so few but very long lines can freeze a container's state
 # like too many entries did. The collector tracks the byte size of the body jq
 # prints for the batch (18 bytes of wrapper, 96 bytes of braces, quotes, keys,
 # indentation and separators per entry, plus the escaped field values) and

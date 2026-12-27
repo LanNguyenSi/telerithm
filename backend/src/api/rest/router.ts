@@ -25,7 +25,14 @@ import {
   isSessionIdAuthorizedForTeam,
 } from "../../services/team/active-session.js";
 import { consumeStreamTicket, issueStreamTicket } from "../../services/streaming/stream-ticket.js";
-import { ConflictError, ForbiddenError, InviteRejectedError, NotFoundError } from "../../errors.js";
+import {
+  AuthenticationError,
+  ConflictError,
+  ForbiddenError,
+  InviteRejectedError,
+  NotFoundError,
+  RejectedError,
+} from "../../errors.js";
 import { hashValue } from "../../utils/id.js";
 import { createWriteRoute, teamFromBody, teamFromResource, type TeamRoleName } from "./write-route.js";
 import {
@@ -676,7 +683,9 @@ apiRouter.post(
       res.status(201).json(result);
     } catch (error) {
       log.warn({ email: parsed.data.email }, "Registration failed");
-      res.status(400).json({ error: error instanceof Error ? error.message : "Register failed" });
+      // No Prisma mapping here: a 409 would tell that the address is taken.
+      if (handleServiceError(error, res)) return;
+      throw error;
     }
   }),
 );
@@ -701,7 +710,8 @@ apiRouter.post(
       const result = await teamService.login(parsed.data.email, parsed.data.password);
       res.json(result);
     } catch (error) {
-      res.status(401).json({ error: error instanceof Error ? error.message : "Login failed" });
+      if (handleServiceError(error, res)) return;
+      throw error;
     }
   }),
 );
@@ -760,9 +770,6 @@ apiRouter.post(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    // Auth is already verified above; any error from createTeam is a
-    // business-rule failure (single-tenant mode disabled, slug taken,
-    // etc.), so 400 fits rather than 401.
     try {
       const team = await teamService.createTeam(
         parseToken(req.header("authorization")),
@@ -771,7 +778,9 @@ apiRouter.post(
       );
       res.status(201).json({ team });
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });
+      if (handleServiceError(error, res)) return;
+      if (handlePrismaError(error, res, { conflict: "A team with this slug already exists" })) return;
+      throw error;
     }
   }),
 );
@@ -878,11 +887,16 @@ writeRoute(
   },
 );
 
+// The global parser of app.ts skips the ingest routes and takes 1 MB. A batch
+// may be larger, so it is parsed here, after the limiter and the API-key check.
+const jsonIngestBodyParser = express.json({ limit: "10mb" });
+
 // 2.5 — Ingest with API-Key auth + rate limit + sanitization
 apiRouter.post(
   "/ingest/:sourceId",
   ingestLimiter,
   authenticateApiKey,
+  jsonIngestBodyParser,
   asyncHandler(async (req, res) => {
     // Forwarders such as Fluentd (out_http, json_array) and Vector (http sink,
     // json codec) can only post a bare JSON array of events, so treat an array
@@ -905,9 +919,9 @@ apiRouter.post(
 
 // Raw text ingest: one log line per line. The body must be sent as text
 // (Content-Type: text/plain). express.text parses only text/* bodies; any other
-// type leaves req.body as the JSON parser's result or `{}`, which the handler
-// answers with 415 instead of ingesting a stringified object. The parser sits
-// after the API-key check, so a text body is only read for a valid source.
+// type leaves req.body as `{}`, which the handler answers with 415 instead of
+// ingesting a stringified object. The parser sits after the API-key check, so a
+// text body is only read for a valid source.
 const rawIngestBodyParser = express.text({ type: "text/*", limit: "10mb" });
 
 apiRouter.post(
@@ -1746,6 +1760,8 @@ function requireResourceTeam(
 // Maps a Prisma known-request error to an HTTP response:
 //   P2025 (record not found)  -> 404
 //   P2002 (unique constraint) -> 409
+//   P2003 (a referenced row is missing) -> 404, only for a caller that passes
+//   `missingReference`
 // Returns true (and sends the response) when the error is one of these so the
 // caller can `return`; otherwise returns false so the caller rethrows and the
 // central error middleware turns it into a 500. Structural check so we don't
@@ -1753,10 +1769,14 @@ function requireResourceTeam(
 function handlePrismaError(
   error: unknown,
   res: Response,
-  messages: { notFound?: string; conflict?: string } = {},
+  messages: { notFound?: string; conflict?: string; missingReference?: string } = {},
 ): boolean {
   if (typeof error === "object" && error !== null && "code" in error) {
     const code = (error as { code?: unknown }).code;
+    if (code === "P2003" && messages.missingReference !== undefined) {
+      res.status(404).json({ error: messages.missingReference });
+      return true;
+    }
     if (code === "P2025") {
       res.status(404).json({ error: messages.notFound ?? "Not found" });
       return true;
@@ -1769,11 +1789,19 @@ function handlePrismaError(
   return false;
 }
 
-// Maps typed service-layer errors (NotFoundError/ForbiddenError/ConflictError) to an HTTP
-// response, mirroring handlePrismaError's return-true-if-handled contract so
-// callers can `return` on a hit or rethrow (and fall through to the central
-// error middleware) on a miss.
+// Maps typed service-layer errors (errors.ts) to an HTTP response, mirroring
+// handlePrismaError's return-true-if-handled contract so callers can `return`
+// on a hit or rethrow (and fall through to the central error middleware) on a
+// miss. Only these classes put their message into a response.
 function handleServiceError(error: unknown, res: Response): boolean {
+  if (error instanceof RejectedError) {
+    res.status(400).json({ error: error.message });
+    return true;
+  }
+  if (error instanceof AuthenticationError) {
+    res.status(401).json({ error: error.message });
+    return true;
+  }
   if (error instanceof NotFoundError) {
     res.status(404).json({ error: error.message });
     return true;
@@ -2320,7 +2348,10 @@ apiRouter.post(
       res.set("Cache-Control", "no-store");
       res.status(201).json({ invite });
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });
+      if (handleServiceError(error, res)) return;
+      // The team can be deleted between the role check and the insert.
+      if (handlePrismaError(error, res, { missingReference: "Team not found" })) return;
+      throw error;
     }
   }),
 );
@@ -2417,7 +2448,9 @@ apiRouter.delete(
       await teamService.revokeInvite(inviteId, invite.teamId);
       res.status(204).end();
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });
+      if (handleServiceError(error, res)) return;
+      if (handlePrismaError(error, res, { notFound: "Invite not found" })) return;
+      throw error;
     }
   }),
 );
@@ -2542,7 +2575,8 @@ apiRouter.post(
       const user = await teamService.approveUser(String(req.params.id));
       res.json({ user });
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });
+      if (handlePrismaError(error, res, { notFound: "User not found" })) return;
+      throw error;
     }
   }),
 );
@@ -2573,7 +2607,14 @@ apiRouter.post(
         },
       });
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Failed" });
+      const missing = "User or team not found";
+      const messages = {
+        notFound: missing,
+        missingReference: missing,
+        conflict: "User is already a member of this team",
+      };
+      if (handlePrismaError(error, res, messages)) return;
+      throw error;
     }
   }),
 );

@@ -148,9 +148,10 @@ where it stopped instead of replaying the container history:
   other failed send). Lines without a docker timestamp obey the cap too, and
   never advance the state.
 - A request is also capped by body size: `MAX_INGEST_BYTES` (8 MiB, below the
-  10 MiB `express.json` limit in `backend/src/app.ts`, which refuses a larger
-  body before the ingest route runs, so a few very long lines could freeze a
-  container's state like too many entries). The collector tracks the byte size
+  10 MiB `express.json` limit of the ingest route in
+  `backend/src/api/rest/router.ts`, which refuses a larger body with `413`, so
+  a few very long lines could freeze a container's state like too many
+  entries). The collector tracks the byte size
   of the body it will send and sends the batch before an entry would pass the
   cap. If the line that triggers the send opens a new timestamp, every line in
   the batch is older, so the send is a held send: the batch's last timestamp is
