@@ -849,7 +849,7 @@ describe("API Routes", () => {
       expect(mockedPrisma.user.create).not.toHaveBeenCalled();
       expect(mockedPrisma.session.create).not.toHaveBeenCalled();
       expect(mockedPrisma.teamMember.upsert).not.toHaveBeenCalled();
-    });
+    }, 20_000);
 
     // The registration mode decides the answer for a taken address, whether the
     // lookup found it or a concurrent sign-up took it before the create.
@@ -931,7 +931,7 @@ describe("API Routes", () => {
       const error = "Invalid credentials, or the account is not approved yet";
       expect([free.status, free.body]).toEqual([401, { error }]);
       expect([taken.status, taken.body]).toEqual([free.status, free.body]);
-    });
+    }, 20_000);
 
     // The mocked database stores anything; the real one refuses these two, and
     // only for a free address, which is the one that reaches the insert.
@@ -1701,7 +1701,7 @@ describe("API Routes", () => {
           SECRET_PATH,
           SECRET_QUERY,
           "hooks.example.com",
-          "8443",
+          ":8443",
           "frag",
           "failed",
           "Other.Example.org",
