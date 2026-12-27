@@ -49,7 +49,7 @@ export const openApiSpec = {
           },
           400: {
             description:
-              "Validation error, invite-only mode, or in open mode a registration that could not be completed. In approval mode an address that already has an account answers 201 `pending_approval` like a new one and nothing is written",
+              "Validation error, invite-only mode, or in open mode a registration that could not be completed. In approval mode an address that already has an account answers 201 `pending_approval` like a new one and nothing is written. In open mode the 201 or 400 tells whether an address has an account",
           },
         },
       },
@@ -69,7 +69,7 @@ export const openApiSpec = {
           },
           401: {
             description:
-              "Invalid credentials; a pending or disabled account is named only when the password is right",
+              "Invalid credentials; in approval mode every failed login, a pending account included, answers `Invalid credentials, or the account is not approved yet`. A disabled account, and in the other modes a pending one, is named only when the password is right",
           },
         },
       },

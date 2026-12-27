@@ -827,7 +827,9 @@ describe("API Routes", () => {
       mockedPrisma.user.create.mockClear();
       mockedPrisma.user.findUnique.mockResolvedValueOnce(takenAccount());
 
+      const sentAt = Date.now();
       const again = await register("Taken@Test.com");
+      const answeredAt = Date.now();
 
       expect(again.status).toBe(fresh.status);
       expect(Object.keys(again.body)).toEqual(Object.keys(fresh.body));
@@ -841,6 +843,8 @@ describe("API Routes", () => {
           createdAt: expect.any(String) as unknown as string,
         },
       });
+      expect(Date.parse(again.body.user.createdAt)).toBeGreaterThanOrEqual(sentAt);
+      expect(Date.parse(again.body.user.createdAt)).toBeLessThanOrEqual(answeredAt);
       expect(hashSpy).toHaveBeenCalledTimes(2);
       expect(mockedPrisma.user.create).not.toHaveBeenCalled();
       expect(mockedPrisma.session.create).not.toHaveBeenCalled();
@@ -875,15 +879,28 @@ describe("API Routes", () => {
     });
 
     const invalid = "Invalid credentials";
+    const unapproved = "Invalid credentials, or the account is not approved yet";
+    const disabled = "Your account has been disabled";
+    const notYet = "Your account is pending admin approval";
+    const wrong = "wrong-password";
     it.each([
-      { account: null, password: PASSWORD, status: 401, error: invalid },
-      { account: "ACTIVE", password: "wrong-password", status: 401, error: invalid },
-      { account: "PENDING", password: "wrong-password", status: 401, error: invalid },
-      { account: "DISABLED", password: "wrong-password", status: 401, error: invalid },
-      { account: "PENDING", password: PASSWORD, status: 401, error: "Your account is pending admin approval" },
-      { account: "DISABLED", password: PASSWORD, status: 401, error: "Your account has been disabled" },
-      { account: "ACTIVE", password: PASSWORD, status: 200, error: undefined },
-    ])("login to a $account account with $password: $status $error", async (row) => {
+      { mode: "open", account: null, password: PASSWORD, status: 401, error: invalid },
+      { mode: "open", account: "ACTIVE", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "PENDING", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "DISABLED", password: wrong, status: 401, error: invalid },
+      { mode: "open", account: "PENDING", password: PASSWORD, status: 401, error: notYet },
+      { mode: "invite-only", account: "PENDING", password: PASSWORD, status: 401, error: notYet },
+      { mode: "open", account: "DISABLED", password: PASSWORD, status: 401, error: disabled },
+      { mode: "open", account: "ACTIVE", password: PASSWORD, status: 200, error: undefined },
+      { mode: "approval", account: null, password: PASSWORD, status: 401, error: unapproved },
+      { mode: "approval", account: "ACTIVE", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "PENDING", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "DISABLED", password: wrong, status: 401, error: unapproved },
+      { mode: "approval", account: "PENDING", password: PASSWORD, status: 401, error: unapproved },
+      { mode: "approval", account: "DISABLED", password: PASSWORD, status: 401, error: disabled },
+      { mode: "approval", account: "ACTIVE", password: PASSWORD, status: 200, error: undefined },
+    ])("$mode mode, login to a $account account with $password: $status $error", async (row) => {
+      mockedConfig.registrationMode = row.mode as typeof mockedConfig.registrationMode;
       if (row.account) {
         mockedPrisma.user.findUnique.mockResolvedValueOnce(makeUser({ status: row.account, passwordHash }));
       }
@@ -893,6 +910,51 @@ describe("API Routes", () => {
       expect(res.status).toBe(row.status);
       expect(res.body.error).toBe(row.error);
       expect(mockedPrisma.session.create).toHaveBeenCalledTimes(row.status === 200 ? 1 : 0);
+    });
+
+    it("approval mode: signing in after a sign-up answers the same for a free and a taken address", async () => {
+      mockedConfig.adminEmail = undefined;
+      let stored: Record<string, unknown> = {};
+      mockedPrisma.user.create.mockImplementationOnce((args: { data: Record<string, unknown> }) => {
+        stored = args.data;
+        return Promise.resolve(makeUser({ ...stored, id: "new-id" }));
+      });
+      expect((await register("user@test.com")).status).toBe(201);
+      mockedPrisma.user.findUnique.mockResolvedValueOnce(makeUser(stored));
+      const free = await login(PASSWORD);
+
+      const owner = makeUser({ passwordHash: await bcrypt.hash("the-owners-password", 4) });
+      mockedPrisma.user.findUnique.mockResolvedValueOnce(owner).mockResolvedValueOnce(owner);
+      expect((await register("user@test.com")).status).toBe(201);
+      const taken = await login(PASSWORD);
+
+      const error = "Invalid credentials, or the account is not approved yet";
+      expect([free.status, free.body]).toEqual([401, { error }]);
+      expect([taken.status, taken.body]).toEqual([free.status, free.body]);
+    });
+
+    // The mocked database stores anything; the real one refuses these two, and
+    // only for a free address, which is the one that reaches the insert.
+    it.each([
+      { label: "a NUL character", name: "a\u0000b", status: 400 },
+      { label: "a lone high surrogate", name: "a\ud800b", status: 400 },
+      { label: "a lone low surrogate", name: "a\udc00b", status: 400 },
+      { label: "a paired surrogate", name: "a\ud83d\ude00b", status: 201 },
+    ])("approval mode, a name with $label: $status for a free and a taken address", async (row) => {
+      mockedConfig.adminEmail = undefined;
+      mockedPrisma.user.findUnique.mockImplementation((args: { where: { email?: string } }) =>
+        Promise.resolve(args.where.email === "taken@test.com" ? takenAccount() : null),
+      );
+      mockedPrisma.user.create.mockResolvedValue(makeUser({ name: row.name, status: "PENDING" }));
+      const signUp = (email: string) =>
+        post("/api/v1/auth/register").send({ email, password: PASSWORD, name: row.name });
+
+      const free = await signUp("new@test.com");
+      const taken = await signUp("taken@test.com");
+
+      expect([free.status, taken.status]).toEqual([row.status, row.status]);
+      expect(taken.body.error).toEqual(free.body.error);
+      expect(mockedPrisma.user.findUnique).toHaveBeenCalledTimes(row.status === 400 ? 0 : 2);
     });
 
     it("an unknown address costs a bcrypt comparison at the cost of a real hash", async () => {
@@ -960,6 +1022,12 @@ describe("API Routes", () => {
           send: newTeam,
           status: 401,
           body: { error: "Unauthorized" },
+        },
+        {
+          name: "a team insert that misses a referenced row",
+          arrange: () => mockedPrisma.team.create.mockRejectedValueOnce(prismaError("P2003")),
+          send: newTeam,
+          ...failure,
         },
         {
           name: "a team the database fails to create",
@@ -1056,6 +1124,15 @@ describe("API Routes", () => {
         {
           name: "a registration the database fails",
           arrange: () => mockedPrisma.user.findUnique.mockRejectedValueOnce(new Error(DB_ERROR)),
+          send: () => register("user@test.com"),
+          ...failure,
+        },
+        {
+          name: "a sign-up of a free address the database refuses, in approval mode",
+          arrange: () => {
+            mockedPrisma.user.findUnique.mockResolvedValueOnce(null);
+            mockedPrisma.user.create.mockRejectedValueOnce(prismaError("P2000"));
+          },
           send: () => register("user@test.com"),
           ...failure,
         },

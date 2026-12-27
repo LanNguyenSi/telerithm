@@ -92,6 +92,9 @@ const INVITE_NO_LONGER_VALID = "Invite is no longer valid";
 
 const INVITE_ONLY = "Registration is currently invite-only";
 
+// The one answer to a failed login in approval mode.
+const INVALID_OR_UNAPPROVED = "Invalid credentials, or the account is not approved yet";
+
 function pendingRegistration(user: Parameters<typeof sanitizeUser>[0]): RegistrationResult {
   return {
     status: "pending_approval",
@@ -101,9 +104,10 @@ function pendingRegistration(user: Parameters<typeof sanitizeUser>[0]): Registra
 }
 
 export class TeamService {
-  // Sign-up is public, so its answers must not tell whether an address has an
-  // account: the mode is checked before the address is looked up, and a taken
-  // address is answered by answerTakenAddress.
+  // Sign-up is public. Invite-only mode refuses before the address is looked up,
+  // and approval mode answers a taken address like a free one (login names no
+  // pending account there, so signing in afterwards does not tell them apart).
+  // Open mode does tell: a free address gets a session, a taken one a 400.
   async register(email: string, password: string, name: string): Promise<RegistrationResult> {
     const normalizedEmail = email.trim().toLowerCase();
     const isBootstrapAdmin =
@@ -175,16 +179,21 @@ export class TeamService {
   }
 
   // The account's status is named only to a caller who knows its password.
+  // Approval mode does not name a pending one at all: a sign-up for a taken
+  // address writes nothing, so "pending" for the chosen password would tell a
+  // free address from a taken one.
   async login(email: string, password: string): Promise<AuthResult> {
     const normalizedEmail = email.trim().toLowerCase();
     const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
     const valid = await verifyPassword(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
+    const approval = config.registrationMode === "approval";
+    const failed = approval ? INVALID_OR_UNAPPROVED : "Invalid credentials";
     if (!user || !valid) {
-      throw new AuthenticationError("Invalid credentials");
+      throw new AuthenticationError(failed);
     }
 
     if (user.status === "PENDING") {
-      throw new AuthenticationError("Your account is pending admin approval");
+      throw new AuthenticationError(approval ? failed : "Your account is pending admin approval");
     }
     if (user.status === "DISABLED") {
       throw new AuthenticationError("Your account has been disabled");

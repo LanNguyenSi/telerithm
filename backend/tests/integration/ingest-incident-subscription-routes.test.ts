@@ -200,18 +200,23 @@ describe("ingest bodies are parsed after the API-key check", () => {
   const send = (path: string, body: string, key = "lf_key") =>
     app.post(path).set("X-API-Key", key).set("Content-Type", "application/json").send(body);
 
-  // The global parser has to step aside for every spelling Express routes here.
-  it.each(["/api/v1/ingest/src-1", "/API/V1/Ingest/src-1", "/api/v1/ingest/src-1/"])(
-    "takes a 2 MB batch on POST %s",
-    async (path) => {
-      db.logSource.findUnique.mockResolvedValue({ id: "src-1" });
+  const lines = `${"x".repeat(9_999)}\n`.repeat(200);
 
-      const res = await send(path, batch);
+  // The global parser has to step aside for every spelling Express routes here,
+  // and the raw route's own parser takes as much.
+  it.each([
+    { path: "/api/v1/ingest/src-1", type: "application/json", body: batch },
+    { path: "/API/V1/Ingest/src-1", type: "application/json", body: batch },
+    { path: "/api/v1/ingest/src-1/", type: "application/json", body: batch },
+    { path: "/api/v1/ingest/src-1/raw", type: "text/plain", body: lines },
+  ])("takes a 2 MB body on POST $path", async ({ path, type, body }) => {
+    db.logSource.findUnique.mockResolvedValue({ id: "src-1" });
 
-      expect(res.status).toBe(202);
-      expect(mockIngest).toHaveBeenCalledTimes(1);
-    },
-  );
+    const res = await app.post(path).set("X-API-Key", "lf_key").set("Content-Type", type).send(body);
+
+    expect(res.status).toBe(202);
+    expect(mockIngest).toHaveBeenCalledTimes(1);
+  });
 
   // Malformed, so a parser that read it would answer 400.
   it.each(["/api/v1/ingest/src-1/raw", "/api/v1/ingest/src-1/RAW/"])(
@@ -225,12 +230,12 @@ describe("ingest bodies are parsed after the API-key check", () => {
   );
 
   it.each([
-    { path: "/api/v1/ingest/src-1", key: "lf_wrong" },
-    { path: "/api/v1/ingest/src-1/raw", key: "lf_wrong" },
-  ])("answers a wrong key on $path without reading the body", async ({ path, key }) => {
+    { path: "/api/v1/ingest/src-1", type: "application/json" },
+    { path: "/api/v1/ingest/src-1/raw", type: "text/plain; charset=nope" },
+  ])("answers a wrong key on $path without reading the body", async ({ path, type }) => {
     db.logSource.findUnique.mockResolvedValue(null);
 
-    const res = await send(path, "{oops", key);
+    const res = await app.post(path).set("X-API-Key", "lf_wrong").set("Content-Type", type).send("{oops");
 
     expect(res.status).toBe(403);
     expect(res.body).toEqual({ error: "Invalid API key" });

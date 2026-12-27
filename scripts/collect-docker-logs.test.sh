@@ -833,8 +833,8 @@ esac
 # --- 25. the byte cap: no request body passes MAX_INGEST_BYTES ------------------
 # This case is also the "byte cap fires first" precedence case: 131 entries are
 # far below the entry cap, so the one forced send comes from the bytes alone.
-# backend/src/app.ts refuses a body over its express.json limit before the
-# ingest route runs, so few but very long lines can freeze a container's state
+# backend/src/api/rest/router.ts refuses a body over the limit of its ingest
+# parser before the ingest handler runs, so few but very long lines can freeze a container's state
 # like too many entries did. The collector tracks the byte size of the body jq
 # prints for the batch (18 bytes of wrapper, 96 bytes of braces, quotes, keys,
 # indentation and separators per entry, plus the escaped field values) and
