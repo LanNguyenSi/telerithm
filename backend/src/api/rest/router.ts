@@ -2349,7 +2349,8 @@ apiRouter.post(
       res.status(201).json({ invite });
     } catch (error) {
       if (handleServiceError(error, res)) return;
-      if (handlePrismaError(error, res)) return;
+      // The team can be deleted between the role check and the insert.
+      if (handlePrismaError(error, res, { missingReference: "Team not found" })) return;
       throw error;
     }
   }),

@@ -737,6 +737,8 @@ describe("API Routes", () => {
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe("Registration is currently invite-only");
+      // The mode decides before the address is looked up.
+      expect(mockedPrisma.user.findUnique).not.toHaveBeenCalled();
       expect(mockedPrisma.user.create).not.toHaveBeenCalled();
     });
 
@@ -977,6 +979,20 @@ describe("API Routes", () => {
           arrange: () => mockedPrisma.teamInvite.create.mockRejectedValueOnce(new Error(DB_ERROR)),
           send: newInvite,
           ...failure,
+        },
+        {
+          name: "an invite for a team deleted meanwhile",
+          arrange: () => mockedPrisma.teamInvite.create.mockRejectedValueOnce(prismaError("P2003")),
+          send: newInvite,
+          status: 404,
+          body: { error: "Team not found" },
+        },
+        {
+          name: "a revoke whose row is reported missing",
+          arrange: () => mockedPrisma.teamInvite.deleteMany.mockRejectedValueOnce(prismaError("P2025")),
+          send: revoke,
+          status: 404,
+          body: { error: "Invite not found" },
         },
         {
           name: "a revoke that finds no row any more",
