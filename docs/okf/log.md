@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-27T12:08:09Z, account answers, request body limits and moved router citations. The claims that touch login, sign-up, body parsing and rate limits were read against the code; only line numbers moved. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, clickhouse-tenant-row-scoping.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
+
 - 2026-12-26T13:32:20Z, Re-verified the docs whose sources changed with the issue limit and the expiry. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
 
 - 2026-12-26T12:30:44Z, Re-verified the docs whose sources changed with the time window for log entries. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md.
