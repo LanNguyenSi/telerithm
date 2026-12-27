@@ -23,6 +23,23 @@ export class ConflictError extends Error {
   }
 }
 
+// A rule of the service refuses the request; the message is the answer (400).
+export class RejectedError extends Error {
+  constructor(message = "Request rejected") {
+    super(message);
+    this.name = "RejectedError";
+  }
+}
+
+// The credentials or the session do not admit the caller; the message is the
+// answer (401).
+export class AuthenticationError extends Error {
+  constructor(message = "Unauthorized") {
+    super(message);
+    this.name = "AuthenticationError";
+  }
+}
+
 export class InviteRejectedError extends Error {
   constructor(message = "Invite rejected") {
     super(message);

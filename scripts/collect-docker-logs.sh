@@ -44,9 +44,9 @@ STATE_DIR="${TELERITHM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/telerith
 # run. scripts/collect-docker-logs.test.sh pins the two values against each
 # other, so a cap change on either side fails that test until both are moved.
 MAX_INGEST_BATCH=1000
-# A second cap, on the request body. backend/src/app.ts mounts
-# express.json({ limit: "10mb" }), so a body over 10 MiB (10 x 1024 x 1024
-# bytes) is refused before the ingest route runs, and a batch past it would
+# A second cap, on the request body. The ingest route in
+# backend/src/api/rest/router.ts parses it with express.json({ limit: "10mb" }),
+# so a body over 10 MiB (10 x 1024 x 1024 bytes) is refused, and a batch past it would
 # fail every run and freeze that container's state like one past the entry
 # cap. Long lines reach that limit with far fewer than 1000 entries. The
 # batch loop tracks the exact byte size of the body jq prints for the batch
@@ -54,7 +54,7 @@ MAX_INGEST_BATCH=1000
 # MiB, below the limit with room for the wrapper). The count cap and this cap
 # are independent; whichever is reached first sends the batch.
 # scripts/collect-docker-logs.test.sh pins this value below the limit parsed
-# from backend/src/app.ts.
+# from backend/src/api/rest/router.ts.
 MAX_INGEST_BYTES=8388608
 # One log line is cut to this many raw bytes plus a marker before it is
 # batched, so a single line can never be a request the backend refuses (a

@@ -3,9 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const translateQueryMock = vi.fn();
 const searchMock = vi.fn();
 const getFacetsMock = vi.fn();
-const { nlqFilterPrunedTotalIncMock, nlqRelaxedFallbackUsedTotalIncMock } = vi.hoisted(() => ({
+const { nlqFilterPrunedTotalIncMock, nlqRelaxedFallbackUsedTotalIncMock, logErrorMock } = vi.hoisted(() => ({
   nlqFilterPrunedTotalIncMock: vi.fn(),
   nlqRelaxedFallbackUsedTotalIncMock: vi.fn(),
+  logErrorMock: vi.fn(),
+}));
+
+vi.mock("../../src/logger.js", () => ({
+  createChildLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: logErrorMock, debug: vi.fn() }),
 }));
 
 vi.mock("../../src/config/index.js", () => ({
@@ -833,13 +838,15 @@ describe("QueryService — async jobs", () => {
     expect(job!.data).toEqual({ data: "result" });
   });
 
-  it("getAsyncJob returns failed status after rejection", async () => {
+  it("a failed job reports a chosen text and keeps the query's error for the log", async () => {
     const service = new QueryService();
-    const { requestId } = service.startAsyncJob(OWNER_TEAM, () => Promise.reject(new Error("job failed")));
+    const failure = new Error("Code: 60. DB::Exception: Table telerithm.logs does not exist");
+    const { requestId } = service.startAsyncJob(OWNER_TEAM, () => Promise.reject(failure));
     await new Promise((resolve) => setTimeout(resolve, 10));
     const job = service.getAsyncJob(requestId);
     expect(job!.status).toBe("failed");
-    expect(job!.error).toBe("job failed");
+    expect(job!.error).toBe("Query failed");
+    expect(logErrorMock).toHaveBeenCalledWith({ err: failure, requestId }, "Async query job failed");
   });
 
   it("getMaxSyncRuntimeMs returns config value", () => {
@@ -1020,7 +1027,7 @@ describe("QueryService async job cap", () => {
     });
     await settle();
 
-    expect(service.getAsyncJob(requestId)).toMatchObject({ status: "failed", error: "sync boom" });
+    expect(service.getAsyncJob(requestId)).toMatchObject({ status: "failed", error: "Query failed" });
     expect(() => service.startAsyncJob("t1", pending().producer)).not.toThrow();
   });
 
@@ -1147,7 +1154,7 @@ describe("QueryService sync slots", () => {
     const job = slot.convertToJob(Promise.reject(new Error("late failure")));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(service.getAsyncJob(job.requestId)).toMatchObject({ status: "failed", error: "late failure" });
+    expect(service.getAsyncJob(job.requestId)).toMatchObject({ status: "failed", error: "Query failed" });
     expect(() => service.reserveSyncSlot("t1")).not.toThrow();
   });
 

@@ -44,6 +44,29 @@ function redactTokenPath(url: string): string {
 // for series continuity with existing dashboards.
 export const UNMATCHED_ROUTE = "_unmatched";
 
+// The two ingest routes, matched the way Express matches them (any letter case,
+// an optional trailing slash). The global JSON parser leaves their bodies alone:
+// router.ts parses them after the ingest limiter and the API-key check.
+const INGEST_PATH = /^\/api\/v1\/ingest\/[^/]+(\/raw)?\/?$/i;
+
+// What a request body the parsers refuse is answered with, by the status the
+// parser put on its error.
+const BODY_REJECTIONS: Record<number, string> = {
+  400: "Malformed request body",
+  413: "Request body too large",
+  415: "Unsupported request body encoding or charset",
+};
+
+// The parsers' errors carry `expose` (the sender's fault) and the status. The
+// text is ours: the parser's message can quote the body or a header.
+function bodyRejection(err: unknown): { status: number; error: string } | null {
+  if (typeof err !== "object" || err === null) return null;
+  const { expose, status } = err as { expose?: unknown; status?: unknown };
+  if (expose !== true || typeof status !== "number") return null;
+  const error = BODY_REJECTIONS[status];
+  return error === undefined ? null : { status, error };
+}
+
 export function createApp() {
   const app = express();
 
@@ -70,9 +93,9 @@ export function createApp() {
     }),
   );
 
-  app.use(express.json({ limit: "10mb" }));
-
   // 2.1 — Rate limiting: general
+  // Before any body parser, so a refused request is not read into memory and
+  // parsed.
   app.use(
     rateLimit({
       windowMs: 60_000,
@@ -107,6 +130,17 @@ export function createApp() {
     });
 
     next();
+  });
+
+  // JSON bodies, 1 MB; behind the limiter, and behind the access log so a
+  // refused body is logged and counted like any other answer.
+  const jsonBodyParser = express.json({ limit: "1mb" });
+  app.use(function parseJsonBody(req, res, next) {
+    if (INGEST_PATH.test(req.path)) {
+      next();
+      return;
+    }
+    jsonBodyParser(req, res, next);
   });
 
   // 5.1 — Prometheus metrics endpoint
@@ -146,9 +180,15 @@ export function createApp() {
   // back as a frame, or real frames are lost (the cases are in error-log.ts).
   // The error object itself is never logged (a body-parser SyntaxError carries
   // the raw body).
-  // requestId is the one the access log line and X-Request-Id carry; an error
-  // thrown before the metrics middleware (an unparseable JSON body) has none.
+  // requestId is the one the access log line and X-Request-Id carry.
+  // A body the parsers refuse is the sender's error, not ours: it gets its 4xx
+  // here and only the access log line.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const rejected = bodyRejection(err);
+    if (rejected) {
+      res.status(rejected.status).json({ error: rejected.error });
+      return;
+    }
     const requestId = res.getHeader("X-Request-Id");
     log.error(
       { requestId: typeof requestId === "string" ? requestId : undefined, ...describeUnhandledError(err) },

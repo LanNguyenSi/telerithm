@@ -260,7 +260,12 @@ describe("a session whose user is not ACTIVE", () => {
   });
 
   it("cannot log in while DISABLED", async () => {
-    db.user.findUnique.mockResolvedValue({ id: "u1", email: "u1@test.com", status: "DISABLED" });
+    db.user.findUnique.mockResolvedValue({
+      id: "u1",
+      email: "u1@test.com",
+      passwordHash: "hash",
+      status: "DISABLED",
+    });
 
     const login = await app
       .post("/api/v1/auth/login")

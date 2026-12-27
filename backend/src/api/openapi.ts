@@ -10,7 +10,8 @@ export const openApiSpec = {
   info: {
     title: "Telerithm API",
     version: "1.0.0",
-    description: "AI-powered log analytics platform",
+    description:
+      "AI-powered log analytics platform. JSON request bodies are limited to 1 MB (10 MB on the ingest routes): a larger body answers 413, malformed JSON 400 and an unsupported charset or encoding 415, each as `{ error }`.",
   },
   servers: [{ url: "/api/v1" }],
   paths: {
@@ -46,7 +47,10 @@ export const openApiSpec = {
             description: "User registered",
             content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } },
           },
-          400: { description: "Validation error or user exists" },
+          400: {
+            description:
+              "Validation error, invite-only mode, or in open mode a registration that could not be completed. In approval mode an address that already has an account answers 201 `pending_approval` like a new one and nothing is written",
+          },
         },
       },
     },
@@ -63,7 +67,10 @@ export const openApiSpec = {
             description: "Login successful",
             content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } },
           },
-          401: { description: "Invalid credentials" },
+          401: {
+            description:
+              "Invalid credentials; a pending or disabled account is named only when the password is right",
+          },
         },
       },
     },
@@ -108,7 +115,12 @@ export const openApiSpec = {
           required: true,
           content: { "application/json": { schema: { $ref: "#/components/schemas/CreateTeamRequest" } } },
         },
-        responses: { 201: { description: "Team created" }, 401: { description: "Unauthorized" } },
+        responses: {
+          201: { description: "Team created" },
+          400: { description: "Validation error, or single-tenant mode" },
+          401: { description: "Unauthorized" },
+          409: { description: "A team with this slug already exists" },
+        },
       },
     },
     "/sources": {
@@ -205,12 +217,13 @@ export const openApiSpec = {
           },
           400: {
             description:
-              "Batch body invalid, or its content rejected by storage (must not be resent unchanged)",
+              "Malformed JSON, batch body invalid, or its content rejected by storage (must not be resent unchanged)",
           },
           401: { description: "Missing API key" },
           403: { description: "Invalid API key" },
           404: { description: "Source not found" },
-          413: { description: "More parsed log entries than the batch cap allows" },
+          413: { description: "Body over 10 MB, or more parsed log entries than the batch cap allows" },
+          415: { description: "Unsupported body encoding or charset" },
           503: {
             description: "Storage temporarily unavailable; Retry-After header, send the batch again later",
           },
@@ -238,8 +251,8 @@ export const openApiSpec = {
           401: { description: "Missing API key" },
           403: { description: "Invalid API key" },
           404: { description: "Source not found" },
-          413: { description: "More lines than the batch cap allows" },
-          415: { description: "Content type is not text/*" },
+          413: { description: "Body over 10 MB, or more lines than the batch cap allows" },
+          415: { description: "Content type is not text/*, or unsupported body encoding or charset" },
           503: {
             description: "Storage temporarily unavailable; Retry-After header, send the batch again later",
           },
