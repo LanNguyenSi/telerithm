@@ -9,6 +9,9 @@ import { createChildLogger } from "../../logger.js";
 
 const log = createChildLogger("notification-dispatcher");
 const MAX_RETRIES = 3;
+// Slack takes at most 3000 characters in the text object of a section block.
+const SLACK_SECTION_TEXT_MAX_CHARS = 3000;
+const SLACK_CUT_MARK = "… [truncated]";
 
 interface SubscriberInfo {
   id: string;
@@ -185,6 +188,15 @@ export class NotificationDispatcher {
   }
 }
 
+function cutToSlackSection(text: string): string {
+  if (text.length <= SLACK_SECTION_TEXT_MAX_CHARS) return text;
+  // A high surrogate left at the end is half of a pair the cut split: drop it.
+  const kept = text
+    .slice(0, SLACK_SECTION_TEXT_MAX_CHARS - SLACK_CUT_MARK.length)
+    .replace(/[\uD800-\uDBFF]$/, "");
+  return kept + SLACK_CUT_MARK;
+}
+
 async function sendSlackMessage(webhookUrl: string, incident: IncidentInfo): Promise<void> {
   const severityEmoji: Record<string, string> = {
     CRITICAL: ":red_circle:",
@@ -199,8 +211,15 @@ async function sendSlackMessage(webhookUrl: string, incident: IncidentInfo): Pro
         type: "section",
         text: {
           type: "mrkdwn",
-          text: `${severityEmoji[incident.severity] ?? ":warning:"} *${incident.severity} Alert*\n${incident.message}`,
+          text: `${severityEmoji[incident.severity] ?? ":warning:"} *${incident.severity} Alert*`,
         },
+      },
+      // The message holds text a user typed into the rule, so it is never
+      // mrkdwn: a plain_text object is shown as written (no links, mentions or
+      // formatting), and emoji: false keeps a `:code:` as typed too.
+      {
+        type: "section",
+        text: { type: "plain_text", text: cutToSlackSection(incident.message), emoji: false },
       },
       {
         type: "context",

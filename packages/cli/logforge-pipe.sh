@@ -19,6 +19,19 @@
 #                        failure (default: 60, at most 9 digits; 0 reports
 #                        every failed batch)
 #
+# Lines go to the source's raw ingest route (POST
+# /api/v1/ingest/:sourceId/raw) as a text/plain body on curl's stdin, one line
+# per entry and as they were read, so the server needs that route. Nothing is
+# escaped or re-encoded, and no log content is in curl's argv or in a file. Blank
+# lines (empty or only ASCII white space) are left out before the send and do not
+# count towards BATCH_SIZE. NUL bytes are removed: a shell variable cannot hold
+# one. A line of only non-ASCII white space (U+00A0, U+2028, U+FEFF and the
+# like) is sent, but the server does not store it, and a batch of only such
+# lines is refused and reported.
+#
+# A host name with non-ASCII letters in TELERITHM_URL is given in its xn-- form:
+# the script runs curl in the C locale when the caller exports LC_ALL.
+#
 # Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
 # never reaches it, is dropped. The pipe never retries and never blocks the
 # app, so it says so on stderr instead. A kind of failure is a status code or
@@ -48,6 +61,15 @@
 { set +x; } 2>/dev/null
 
 set -euo pipefail
+
+# The whole script works on bytes, not on the caller's characters: read and the
+# blank test take any line as it is (bash 3.2 under a UTF-8 locale takes a lone
+# 0xA0 byte, a line of invalid UTF-8, for white space). Set once, never per
+# line: with a caller's LC_ALL that names a locale which is not installed,
+# bash 5 warns on stderr every time that value comes back, and a warning per
+# line can block the pipe or kill it. A caller's exported LC_ALL reaches curl,
+# sed and date as C too.
+LC_ALL=C
 
 : "${TELERITHM_URL:=http://localhost:4000}"
 : "${TELERITHM_SOURCE_ID:?TELERITHM_SOURCE_ID is required}"
@@ -90,6 +112,8 @@ if ! is_plain_secret "$TELERITHM_API_KEY"; then
   exit 1
 fi
 
+# The source's ingest endpoint, which the reports name. flush posts to its raw
+# route (ENDPOINT/raw).
 ENDPOINT="${TELERITHM_URL}/api/v1/ingest/${TELERITHM_SOURCE_ID}"
 # ENDPOINT as the report lines print it: TELERITHM_URL may carry credentials
 # as userinfo (http://user:pass@host) and those must never reach stderr, so
@@ -120,7 +144,8 @@ FLUSH_INTERVAL_US=$(( FLUSH_INTERVAL * 1000000 ))
 
 now_us() {
   if [ -n "${EPOCHREALTIME:-}" ]; then
-    # $EPOCHREALTIME honors LC_NUMERIC's radix character: on comma-decimal
+    # $EPOCHREALTIME honors the locale's radix character, which is "." under
+    # the LC_ALL=C set above; the split below also takes a ",": on comma-decimal
     # locales (e.g. LC_NUMERIC=de_DE.UTF-8) it is "<sec>,<usec>", not
     # "<sec>.<usec>". Normalize the separator to '.' before splitting, or a
     # literal-dot pattern silently fails to split and the resulting
@@ -136,25 +161,17 @@ now_us() {
 
 LAST_FLUSH=$(now_us)
 
+# Buffer one line for the next batch, unless it is blank: the raw route drops
+# blank lines and answers 400 when a body holds no other. Blank is ASCII white
+# space here (LC_ALL=C above).
+buffer_line() {
+  case $1 in
+    *[![:space:]]*) BUFFER+=("$1") ;;
+  esac
+}
+
 flush() {
   if [ ${#BUFFER[@]} -gt 0 ]; then
-    # Build JSON array of log strings
-    local json="["
-    local first=true
-    for line in "${BUFFER[@]}"; do
-      if [ "$first" = true ]; then
-        first=false
-      else
-        json+=","
-      fi
-      # Escape JSON special chars
-      escaped=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g')
-      json+="\"${escaped}\""
-    done
-    json+="]"
-
-    local payload="{\"logs\":${json}}"
-
     # The ingest key is kept out of curl's argv: a local process reads any
     # command line through ps or /proc/<pid>/cmdline, so a key passed as a
     # -H argument would be world-readable on the machine for the whole
@@ -172,11 +189,16 @@ flush() {
     # never left (6 DNS, 7 connection, 28 timeout) from both: on such a
     # failure curl writes 000 and exits non-zero. Any 2xx counts as
     # delivered; anything else is one dropped batch, reported by its kind.
+    #
+    # The batch goes to curl on stdin (--data-binary keeps the line breaks,
+    # -d would strip them), from a process substitution and not from a pipe, so
+    # that the status below is curl's alone: a printf that curl stops reading
+    # early cannot turn a delivered batch into a failed one.
     local code="" rc=0
-    code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ENDPOINT" \
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ENDPOINT/raw" \
       --config <(printf 'header = "X-API-Key: %s"\n' "$TELERITHM_API_KEY") \
-      -H "Content-Type: application/json" \
-      -d "$payload" 2>/dev/null) || rc=$?
+      -H "Content-Type: text/plain" \
+      --data-binary @- 2>/dev/null < <(printf '%s\n' "${BUFFER[@]}" 2>/dev/null)) || rc=$?
 
     if [ "$rc" -ne 0 ] || [ "${code:-000}" = "000" ]; then
       report_drop "curl exit $rc" "${#BUFFER[@]}"
@@ -351,6 +373,14 @@ on_exit() {
   end_write
 }
 
+# bash 3.2 ends a line at a NUL byte and loses the rest of it (a later bash only
+# leaves the NUL out), so there the NULs are removed before bash reads them.
+# command -p takes the system tr, whose -u writes each read on at once: without
+# it a slow input would sit in tr's buffer.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  exec < <(LC_ALL=C command -p tr -u -d '\000')
+fi
+
 trap on_exit EXIT
 
 # Main read loop, restructured to avoid a busy-loop/flush-storm under a slow
@@ -361,8 +391,8 @@ trap on_exit EXIT
 # non-zero. On a clean EOF (final line WAS newline-terminated) or a genuine
 # mid-stream timeout (input still open, just idle), `read` itself DOES
 # clear `line` to empty on failure - verified directly, not a stale value.
-# The actual trigger was `flush`'s own `for line in "${BUFFER[@]}"` (not
-# declared `local`), which reuses that same global `line`: whenever the
+# The actual trigger was a `for line in "${BUFFER[@]}"` loop that `flush` had
+# then (not declared `local`), which reused that same global `line`: whenever the
 # `||` branch called `flush` and BUFFER still held un-sent lines at that
 # exact moment, its loop silently overwrote `line` back to the buffer's
 # last element right after `read` had cleared it, so `[ -n "$line" ]`
@@ -443,7 +473,7 @@ while true; do
 
   if [ "$read_status" -eq 0 ]; then
     instant_fail_streak=0
-    BUFFER+=("$line")
+    buffer_line "$line"
 
     if [ ${#BUFFER[@]} -ge "$BATCH_SIZE" ]; then
       flush
@@ -475,7 +505,7 @@ while true; do
   # immediately, before the retry/backoff logic below runs, or it would be
   # discarded the moment a following retry resets `line` to empty.
   if [ -n "$line" ]; then
-    BUFFER+=("$line")
+    buffer_line "$line"
   fi
 
   read_elapsed_us=$(( $(now_us) - read_start_us ))

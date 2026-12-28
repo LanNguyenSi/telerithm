@@ -38,10 +38,12 @@ export async function sendMsTeamsMessage(webhookUrl: string, incident: IncidentP
               text: `${incident.severity} Alert`,
               color: SEVERITY_COLOR[incident.severity] ?? "default",
             },
+            // The message holds text a user typed into the rule. A TextBlock
+            // reads Markdown (links among it); a TextRun of a RichTextBlock
+            // does not, and it wraps by itself.
             {
-              type: "TextBlock",
-              text: incident.message,
-              wrap: true,
+              type: "RichTextBlock",
+              inlines: [{ type: "TextRun", text: incident.message }],
             },
             {
               type: "FactSet",
