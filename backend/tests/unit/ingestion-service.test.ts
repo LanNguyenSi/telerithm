@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClickHouseError } from "@clickhouse/client";
-import type { IngestRequestPayload, LogEntry } from "../../src/types/domain.js";
+import type { IngestRequestPayload, LogEntry, LogLevel } from "../../src/types/domain.js";
 
 // ---------------------------------------------------------------------------
 // Mocks — must appear before any import that resolves the mocked modules
@@ -305,13 +305,14 @@ describe("IngestionService.ingest", () => {
     );
   });
 
-  it("collects a per-item error and continues when a raw string log entry fails to parse, without dropping valid entries", async () => {
+  it("collects a per-item error and continues when a raw string log entry stated json and does not parse, without dropping valid entries", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
     mockLogRepoInsert.mockResolvedValue(undefined);
     mockCacheDelete.mockResolvedValue(undefined);
 
     const result = await service.ingest(SOURCE_ID, {
       logs: ["{ not valid json", { message: "still ok" }],
+      format: "json",
     });
 
     expect(result.accepted).toBe(1);
@@ -323,11 +324,12 @@ describe("IngestionService.ingest", () => {
     expect(mockIngestLogsInc).toHaveBeenCalledWith(1);
   });
 
-  it("does not write, invalidate cache, or emit when every entry is rejected", async () => {
+  it("does not write, invalidate cache, or emit when every entry is rejected because it stated json and does not parse", async () => {
     mockFindSourceById.mockResolvedValue(makeSource());
 
     const result = await service.ingest(SOURCE_ID, {
       logs: ["{ still not valid json"],
+      format: "json",
     });
 
     expect(result.accepted).toBe(0);
@@ -449,6 +451,119 @@ describe("IngestionService.ingest", () => {
 
     expect(result).toMatchObject({ accepted: 1 });
     expect(emitted).toHaveLength(1);
+  });
+});
+
+// A raw string that only looks like JSON is a plain line when the request
+// states no format: the whole text becomes the message, the level comes from
+// the line's own words, and the line counts as accepted (so an error word in it
+// can open an issue). A stated `format: "json"` stays strict, and an element
+// that parses as JSON but cannot be read as an entry stays rejected either way.
+describe("IngestionService.ingest lines that only look like JSON", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockFindSourceById.mockResolvedValue(makeSource());
+    service = new IngestionService();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  // Each row is one shape sent with no format stated, beside the shapes that do
+  // parse. Catches: the fallback missing (the row lands in `errors` instead of
+  // `accepted`), a plain line stored cut or reshaped instead of whole, the
+  // level of such a line not taken from its words, and a JSON array read as one
+  // line instead of one entry per element.
+  const acceptedBatches: Array<{
+    name: string;
+    logs: IngestRequestPayload["logs"];
+    messages: string[];
+    levels: LogLevel[];
+  }> = [
+    {
+      name: "a bracketed line that is no JSON",
+      logs: ["[notice] server started"],
+      messages: ["[notice] server started"],
+      levels: ["info"],
+    },
+    {
+      name: "a line that opens a JSON object and is no JSON",
+      logs: ["{ not json"],
+      messages: ["{ not json"],
+      levels: ["info"],
+    },
+    {
+      name: "a JSON array cut in the middle",
+      logs: ['[{"message":"a"},'],
+      messages: ['[{"message":"a"},'],
+      levels: ["info"],
+    },
+    {
+      name: "a plain-looking line whose words name an error",
+      logs: ["[err] disk full"],
+      messages: ["[err] disk full"],
+      levels: ["error"],
+    },
+    {
+      name: "a JSON array of scalars",
+      logs: ["[1, 2, 3]"],
+      messages: ["1", "2", "3"],
+      levels: ["info", "info", "info"],
+    },
+    {
+      name: "a mixed batch of both kinds",
+      logs: [
+        "[notice] server started",
+        "{ not json",
+        "[1, 2,",
+        JSON.stringify({ message: "json line", level: "warn" }),
+        { message: "structured entry" },
+      ],
+      messages: ["[notice] server started", "{ not json", "[1, 2,", "json line", "structured entry"],
+      levels: ["info", "info", "info", "warn", "info"],
+    },
+  ];
+
+  it.each(acceptedBatches)("$name is accepted whole", async ({ logs, messages, levels }) => {
+    const result = await service.ingest(SOURCE_ID, { logs });
+
+    expect(result).toMatchObject({ accepted: messages.length, rejected: 0, errors: [] });
+    expect(stored().map((entry) => entry.message)).toEqual(messages);
+    expect(stored().map((entry) => entry.level)).toEqual(levels);
+  });
+
+  // An empty JSON array parses, so it is read as JSON and yields no entry at
+  // all: nothing is written and nothing is rejected. Catches a fallback that
+  // turns it into one plain line holding "[]".
+  it("writes and rejects nothing for a batch whose only entry is an empty JSON array", async () => {
+    const result = await service.ingest(SOURCE_ID, { logs: ["[]"] });
+
+    expect(result).toMatchObject({ accepted: 0, rejected: 0, errors: [] });
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
+  });
+
+  // The fallback covers the parse alone: `[null]` parses as JSON, and reading
+  // the entry out of it is what fails, so the entry is rejected as it was
+  // before, with no format stated or with one stated. Catches a catch moved
+  // around the mapping, which would store the whole line as a plain entry.
+  it.each([
+    { name: "no stated format", payload: { logs: ["[null]"] } satisfies IngestRequestPayload },
+    {
+      name: "a stated json format",
+      payload: { logs: ["[null]"], format: "json" } satisfies IngestRequestPayload,
+    },
+  ])("rejects the JSON array element the mapping cannot read, with $name", async ({ payload }) => {
+    const result = await service.ingest(SOURCE_ID, payload);
+
+    expect(result).toMatchObject({ accepted: 0, rejected: 1 });
+    expect(result.errors).toEqual([{ index: 0, error: expect.any(String) }]);
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
   });
 });
 
@@ -768,6 +883,70 @@ describe("IngestionService.ingest time window", () => {
     expect(entries[29].timestamp).toBe(items[29].timestamp);
     expect(entries[30].timestamp).toBe(NOW_ISO);
     expect(entries[100].timestamp).toBe(NOW_ISO);
+  });
+});
+
+// One receive time is read per batch, before anything is parsed, so the lines
+// of one batch are stored at the same instant. The clock here is a Date whose
+// argumentless calls advance by an hour, which a faked clock cannot do: it
+// stands still between the reads of one synchronous loop, so a service that
+// asked the clock again per line would still look right under `setSystemTime`.
+// With this clock every extra read moves the stored time.
+describe("IngestionService.ingest one receive time per batch", () => {
+  const START = new Date("2026-06-15T12:00:00.000Z").getTime();
+  const HOUR = 60 * 60 * 1000;
+
+  let service: IngestionService;
+  let realDate: DateConstructor;
+  let reads: number;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockFindSourceById.mockResolvedValue(makeSource());
+    service = new IngestionService();
+    realDate = Date;
+    reads = 0;
+    class AdvancingDate extends Date {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) {
+          super(START + reads * HOUR);
+          reads += 1;
+        } else {
+          super(args[0] as string | number);
+        }
+      }
+    }
+    globalThis.Date = AdvancingDate as unknown as DateConstructor;
+  });
+
+  afterEach(() => {
+    globalThis.Date = realDate;
+  });
+
+  function stored(call: number): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[call][0] as LogEntry[];
+  }
+
+  it("stores both lines of one batch at the same receive time while the clock moves, and the next batch at the moved one", async () => {
+    const first = await service.ingest(SOURCE_ID, { logs: ["first line", "second line"] });
+
+    expect(first).toMatchObject({ accepted: 2, rejected: 0 });
+    expect(stored(0).map((entry) => entry.timestamp)).toEqual([
+      new Date(START).toISOString(),
+      new Date(START).toISOString(),
+    ]);
+    // The clock is really the advancing one, and the batch read it exactly
+    // once: a second read would have moved the second line's timestamp above.
+    expect(reads).toBe(1);
+
+    const second = await service.ingest(SOURCE_ID, { logs: ["third line"] });
+
+    expect(second).toMatchObject({ accepted: 1 });
+    expect(stored(1).map((entry) => entry.timestamp)).toEqual([new Date(START + HOUR).toISOString()]);
+    expect(reads).toBe(2);
   });
 });
 

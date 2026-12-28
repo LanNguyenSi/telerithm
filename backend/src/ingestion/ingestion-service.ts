@@ -97,8 +97,10 @@ export class IngestionService {
     payload.logs.forEach((item, index) => {
       try {
         if (typeof item === "string") {
-          const format = payload.format ?? this.parser.detectFormat(item);
-          accepted.push(...this.parser.parseRaw(item, format, source.teamId, sourceId, receivedAt));
+          // The stated format is handed on as it is: undefined tells the parser
+          // to detect it, and only then a line that looks like JSON but is not
+          // becomes a plain line.
+          accepted.push(...this.parser.parseRaw(item, payload.format, source.teamId, sourceId, receivedAt));
           return;
         }
 
