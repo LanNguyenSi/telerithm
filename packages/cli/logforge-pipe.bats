@@ -409,23 +409,25 @@ awkward_lines() {
   fail_env
   export BATCH_SIZE=1000
   export FLUSH_INTERVAL=5
-  # A UTF-8 caller locale: the one under which bytes can pass for something else.
-  export LC_ALL=C.UTF-8
   awkward_lines > "$FAKE_BIN_DIR/input"
   LC_ALL=C tr -d '\000' < "$FAKE_BIN_DIR/input" > "$FAKE_BIN_DIR/expected"
   shells=(bash)
   [ -x /bin/bash ] && shells+=(/bin/bash)
-  for shell in "${shells[@]}"; do
+  # A UTF-8 caller locale is the one under which bytes can pass for something
+  # else. The script's own LC_ALL reaches its children only when the caller
+  # exports LC_ALL; with LANG alone each child needs its own.
+  for caller in LC_ALL LANG; do for shell in "${shells[@]}"; do
     : > "$CAPTURE_FILE"
     rm -f "$FAKE_BIN_DIR"/sent.*
+    echo "caller sets $caller, shell $shell"
 
-    run "$shell" -c '"$2" "$1" < "$3" 2>"$4"' _ "$SCRIPT" "$shell" "$FAKE_BIN_DIR/input" "$ERR_FILE"
+    run env -u LC_ALL -u LC_CTYPE -u LANG "$caller=C.UTF-8" "$shell" -c '"$2" "$1" < "$3" 2>"$4"' _ "$SCRIPT" "$shell" "$FAKE_BIN_DIR/input" "$ERR_FILE"
 
     [ "$status" -eq 0 ]
     [ ! -s "$ERR_FILE" ]
     [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
     cmp "$FAKE_BIN_DIR/expected" "$FAKE_BIN_DIR/sent.1"
-  done
+  done; done
 }
 
 # bash 5 warns when it sets a locale that is not installed, so a script that

@@ -29,6 +29,9 @@
 # like) is sent, but the server does not store it, and a batch of only such
 # lines is refused and reported.
 #
+# A host name with non-ASCII letters in TELERITHM_URL is given in its xn-- form:
+# the script runs curl in the C locale when the caller exports LC_ALL.
+#
 # Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
 # never reaches it, is dropped. The pipe never retries and never blocks the
 # app, so it says so on stderr instead. A kind of failure is a status code or
