@@ -19,15 +19,14 @@ export const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
 const ORIGINAL_TIMESTAMP_FIELD = "original_timestamp";
 const ORIGINAL_TIMESTAMP_MAX_CHARS = 100;
 
-// The kept text, cut to its length and then free of unpaired surrogates (the
-// cut can split a pair): ClickHouse refuses a whole batch for one of them.
-// Node has `toWellFormed`; only its type is newer than the ES2022 target.
+// The text free of unpaired surrogates: ClickHouse refuses a whole batch for one
+// of them. Node has `toWellFormed`; only its type is newer than the ES2022 target.
 function wellFormed(text: string): string {
-  const cut = text.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS);
-  return (cut as unknown as { toWellFormed(): string }).toWellFormed();
+  return (text as unknown as { toWellFormed(): string }).toWellFormed();
 }
 
-// Add the kept text to an entry's `fields`. A field of that name the sender
+// Add the kept text to an entry's `fields`, cut to its length first, because the
+// cut can split a surrogate pair. A field of that name the sender
 // already sent is kept as sent, and a `fields` that is not a plain object (an
 // array, which storage already refuses for its own reason, or null) is returned
 // untouched so the entry fails, if it fails, only for the reason it already
@@ -36,7 +35,7 @@ export function addOriginalTimestamp(fields: unknown, text: string): unknown {
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return fields;
   const carried = fields as Record<string, unknown>;
   if (ORIGINAL_TIMESTAMP_FIELD in carried) return fields;
-  return { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: wellFormed(text) };
+  return { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: wellFormed(text.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS)) };
 }
 
 // A timestamp is read as a UTC instant. A value that is no date (not a string,
@@ -120,12 +119,15 @@ export class LogParser {
   }
 
   // `format` is the format the sender stated, or undefined when it stated none.
-  // A stated format is followed exactly, so text that does not parse throws and
-  // the caller rejects that entry. Without a stated format the format is
+  // A stated format is never replaced by a detected one. For a stated json, text
+  // that does not parse throws and the caller rejects that entry; a line that
+  // does not match a stated syslog format is stored as a plain line. Without a stated format the format is
   // detected, and a line that only looks like JSON (it starts with `{` or `[`)
   // but does not parse is stored as a plain line: the fallback covers the
   // `JSON.parse` call alone, so a failure while the parsed value is mapped to
-  // entries stays a failure and is never read as a plain line.
+  // entries stays a failure and is never read as a plain line. The line was
+  // refused alone before, so an unpaired surrogate in it (a forwarder's cut can
+  // leave one) is replaced: it must not cost the other lines of the batch.
   parseRaw(
     raw: string,
     format: LogFormat | undefined,
@@ -144,7 +146,7 @@ export class LogParser {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
+      return [this.parsePlain(wellFormed(raw), teamId, sourceId, receivedAt)];
     }
     return this.entriesFromJson(parsed, teamId, sourceId, receivedAt);
   }

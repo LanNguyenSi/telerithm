@@ -172,6 +172,18 @@ describe("LogParser: parseRaw with a stated or an unstated format", () => {
       levels: ["error"],
     },
     {
+      name: "stores a long line with white space around it unchanged",
+      raw: `  [notice] ${"x".repeat(5000)} end \t`,
+      messages: [`  [notice] ${"x".repeat(5000)} end \t`],
+      levels: ["info"],
+    },
+    {
+      name: "replaces an unpaired surrogate in such a plain line",
+      raw: '{"message":"cut \uD83D',
+      messages: ['{"message":"cut \uFFFD'],
+      levels: ["info"],
+    },
+    {
       name: "still detects an RFC 3164 line",
       raw: "<34>Oct 11 22:14:15 mymachine su: pam_unix",
       messages: ["pam_unix"],
@@ -182,6 +194,18 @@ describe("LogParser: parseRaw with a stated or an unstated format", () => {
     expect(entries.map((entry) => entry.message)).toEqual(messages);
     expect(entries.map((entry) => entry.level)).toEqual(levels);
   });
+
+  // A stated format wins over the detection, so a line that would be read as JSON
+  // stays one plain line under any other stated format (a syslog format it does
+  // not match stores it as a plain line). Catches a stated format that is
+  // detected again.
+  it.each(["plain", "syslog_rfc3164", "syslog_rfc5424"] as LogFormat[])(
+    "reads a JSON line as one plain line when %s is stated",
+    (format) => {
+      const raw = '{"message":"a","level":"warn"}';
+      expect(parser.parseRaw(raw, format, "t1", "s1", RECEIVED).map((entry) => entry.message)).toEqual([raw]);
+    },
+  );
 
   // Only a failed `JSON.parse` falls back to the plain line, so a stated format
   // stays as strict as it was and an entry the mapping cannot read stays
