@@ -2266,6 +2266,85 @@ describe("API Routes", () => {
       // Missing X-API-Key header → 401 before body validation
       expect(res.status).toBe(401);
     });
+
+    // A raw string that only looks like JSON (it starts with `[` or `{`) is
+    // stored as a plain line when the request states no format, so the whole
+    // batch is accepted; a stated `format: "json"` stays strict. Its own app
+    // instance, because the suite-wide one shares its 200-per-minute global
+    // limiter bucket and this suite already runs close to that budget.
+    describe("a raw string that only looks like JSON", () => {
+      let ownApp: supertest.Agent;
+      let ownServer: Server;
+
+      const SOURCE_ROW = {
+        id: "source-1",
+        teamId: "t1",
+        name: "web",
+        type: "HTTP",
+        config: {},
+        retentionDays: 7,
+        apiKeyHash: hashValue("lf_looks_like_json"),
+        keyHint: "****",
+        createdAt: new Date("2026-03-23T00:00:00.000Z"),
+      };
+
+      beforeAll(async () => {
+        ({ agent: ownApp, server: ownServer } = await listenOwnApp());
+      });
+
+      afterAll(async () => {
+        await closeServer(ownServer);
+      });
+
+      beforeEach(() => {
+        // One source row answers both lookups of the request: the API-key check
+        // (by apiKeyHash) and the service's source lookup (by id).
+        mockedPrisma.logSource.findUnique.mockImplementation(
+          async (args: { where: { id?: string; apiKeyHash?: string } }) =>
+            args.where.id !== undefined
+              ? args.where.id === SOURCE_ROW.id
+                ? SOURCE_ROW
+                : null
+              : args.where.apiKeyHash === SOURCE_ROW.apiKeyHash
+                ? SOURCE_ROW
+                : null,
+        );
+      });
+
+      const insertCalls = () => clickhouse.insert as unknown as ReturnType<typeof vi.fn>;
+
+      it.each([
+        {
+          name: "stores every line of a mixed batch as sent and accepts the batch whole",
+          body: {
+            logs: ["[notice] server started", "{ not json", "[1, 2,", JSON.stringify({ message: "json line" })],
+          },
+          answer: { accepted: 4, rejected: 0, errors: [] },
+          messages: ["[notice] server started", "{ not json", "[1, 2,", "json line"],
+        },
+        {
+          name: "still answers 202 with a rejection when the json format is stated",
+          body: { logs: ["[notice] server started"], format: "json" },
+          answer: { accepted: 0, rejected: 1 },
+          messages: [],
+        },
+      ])("with $name", async ({ body, answer, messages }) => {
+        const res = await ownApp
+          .post("/api/v1/ingest/source-1")
+          .set("X-API-Key", "lf_looks_like_json")
+          .send(body);
+
+        expect(res.status).toBe(202);
+        expect(res.body).toMatchObject(answer);
+        if (messages.length === 0) {
+          expect(res.body.errors).toEqual([{ index: 0, error: expect.any(String) }]);
+          expect(insertCalls()).not.toHaveBeenCalled();
+          return;
+        }
+        const values = (insertCalls().mock.calls[0][0] as { values: Array<{ message: string }> }).values;
+        expect(values.map((value) => value.message)).toEqual(messages);
+      });
+    });
   });
 
   describe("POST /api/v1/logs/search", () => {

@@ -119,9 +119,45 @@ export class LogParser {
     return "plain";
   }
 
-  parseRaw(raw: string, format: LogFormat, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
+  // `format` is the format the sender stated, or undefined when it stated none.
+  // A stated format is followed exactly, so text that does not parse throws and
+  // the caller rejects that entry. Without a stated format the format is
+  // detected, and a line that only looks like JSON (it starts with `{` or `[`)
+  // but does not parse is stored as a plain line: the fallback covers the
+  // `JSON.parse` call alone, so a failure while the parsed value is mapped to
+  // entries stays a failure and is never read as a plain line.
+  parseRaw(
+    raw: string,
+    format: LogFormat | undefined,
+    teamId: string,
+    sourceId: string,
+    receivedAt: Date,
+  ): LogEntry[] {
+    if (format !== undefined) {
+      return this.parseAs(format, raw, teamId, sourceId, receivedAt);
+    }
+    const detected = this.detectFormat(raw);
+    if (detected !== "json") {
+      return this.parseAs(detected, raw, teamId, sourceId, receivedAt);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
+    }
+    return this.entriesFromJson(parsed, teamId, sourceId, receivedAt);
+  }
+
+  private parseAs(
+    format: LogFormat,
+    raw: string,
+    teamId: string,
+    sourceId: string,
+    receivedAt: Date,
+  ): LogEntry[] {
     if (format === "json") {
-      return this.parseJson(raw, teamId, sourceId, receivedAt);
+      return this.entriesFromJson(JSON.parse(raw), teamId, sourceId, receivedAt);
     }
     if (format === "syslog_rfc3164") {
       return [this.parseRfc3164(raw, teamId, sourceId, receivedAt)];
@@ -132,8 +168,7 @@ export class LogParser {
     return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
   }
 
-  private parseJson(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
-    const parsed = JSON.parse(raw);
+  private entriesFromJson(parsed: unknown, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
     const items = Array.isArray(parsed) ? parsed : [parsed];
     return items.map((entry) => {
       const record = entry as Record<string, unknown>;

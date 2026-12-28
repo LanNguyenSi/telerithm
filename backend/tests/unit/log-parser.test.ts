@@ -123,6 +123,81 @@ describe("LogParser — parseRaw syslog formats", () => {
   });
 });
 
+describe("LogParser: parseRaw with a stated or an unstated format", () => {
+  const parser = new LogParser();
+  const RECEIVED = new Date("2026-06-15T12:00:00.000Z");
+
+  // With no format stated the detection decides how the line is read, and a
+  // line that only looks like JSON (it starts with `{` or `[`) but does not
+  // parse is stored as a plain line: its whole text is the message and its
+  // level comes from its words. Each row names the reading that wins. Catches:
+  // the fallback missing (the call throws and the caller loses the entry), a
+  // fallback that stores less than the whole line, the level of such a line not
+  // coming from its words, and a detection that never reaches the JSON path.
+  it.each([
+    {
+      name: "reads a JSON object line as JSON",
+      raw: '{"message":"a","level":"error"}',
+      messages: ["a"],
+      levels: ["error"],
+    },
+    {
+      name: "reads a JSON array line as JSON",
+      raw: '[{"message":"a"},{"message":"b"}]',
+      messages: ["a", "b"],
+      levels: ["info", "info"],
+    },
+    {
+      name: "stores a bracketed line that is no JSON as a plain line",
+      raw: "[notice] server started",
+      messages: ["[notice] server started"],
+      levels: ["info"],
+    },
+    {
+      name: "stores a line that opens a JSON object and is no JSON as a plain line",
+      raw: "{ not json",
+      messages: ["{ not json"],
+      levels: ["info"],
+    },
+    {
+      name: "stores a JSON array cut in the middle as a plain line",
+      raw: '[{"message":"a"},',
+      messages: ['[{"message":"a"},'],
+      levels: ["info"],
+    },
+    {
+      name: "takes the level of such a plain line from its words",
+      raw: "[err] disk full",
+      messages: ["[err] disk full"],
+      levels: ["error"],
+    },
+    {
+      name: "still detects an RFC 3164 line",
+      raw: "<34>Oct 11 22:14:15 mymachine su: pam_unix",
+      messages: ["pam_unix"],
+      levels: ["info"],
+    },
+  ])("with no stated format, $name", ({ raw, messages, levels }) => {
+    const entries = parser.parseRaw(raw, undefined, "t1", "s1", RECEIVED);
+    expect(entries.map((entry) => entry.message)).toEqual(messages);
+    expect(entries.map((entry) => entry.level)).toEqual(levels);
+  });
+
+  // Only a failed `JSON.parse` falls back to the plain line, so a stated format
+  // stays as strict as it was and an entry the mapping cannot read stays
+  // rejected: `[null]` parses as JSON, and reading the entry is what fails.
+  // Catches: a catch that widened around the mapping (every row here would
+  // become a stored plain line), and a stated format given the fallback too.
+  it.each([
+    { name: "a stated json format that does not parse", raw: "[notice] server started", format: "json" as LogFormat },
+    { name: "a stated json format holding a broken object", raw: "{ not json", format: "json" as LogFormat },
+    { name: "an unstated format whose JSON element the mapping cannot read", raw: "[null]", format: undefined },
+    { name: "a stated json format whose element the mapping cannot read", raw: "[null]", format: "json" as LogFormat },
+  ])("throws for $name", ({ raw, format }) => {
+    expect(() => parser.parseRaw(raw, format, "t1", "s1", RECEIVED)).toThrow();
+  });
+});
+
 describe("LogParser — JSON edge cases", () => {
   const parser = new LogParser();
 
@@ -218,9 +293,9 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
   // the next year still lies within 24 hours ahead of it. The receive time is
   // passed to parseRaw, so each row is absolute. Each row is the regression it
   // catches: the previous-year rule, its bound one second off, the next-year
-  // rule, its bound one hour off, and a previous year without 29 February
-  // (that day is then read as the following one, so the line stays a valid
-  // date and is never dropped).
+  // rule, its bound exactly on and one second beyond, and a previous year
+  // without 29 February (that day is then read as the following one, so the
+  // line stays a valid date and is never dropped).
   it.each([
     {
       name: "keeps the current year for a line already in the past",
@@ -253,6 +328,12 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
       expected: "2027-01-01T00:00:00.000Z",
     },
     {
+      name: "keeps the current year when the same day with the next year is 24 hours and 1 second ahead",
+      receivedAt: "2026-12-30T23:59:59.000Z",
+      stamp: "Jan 01 00:00:00",
+      expected: "2026-01-01T00:00:00.000Z",
+    },
+    {
       name: "keeps the current year when the same day with the next year is more than 24 hours ahead",
       receivedAt: "2026-12-01T00:00:00.000Z",
       stamp: "Jan 01 00:00:00",
@@ -282,23 +363,57 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
     expect(entry.fields).toEqual({});
   });
 
-  it("fills the year from UTC, not from the local zone of the server", () => {
-    // UTC-11: at this instant the local year is still 2026 while the UTC year
-    // is already 2027. The line is read as UTC, so 2027 is its year; with the
-    // local year the line would be read as 1 January 2026, nearly a year back.
-    // Only Date is faked: nothing here waits on a timer.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const savedZone = process.env.TZ;
-    process.env.TZ = "Pacific/Pago_Pago";
-    try {
-      vi.setSystemTime(new Date("2027-01-01T05:00:00.000Z"));
-      const [entry] = parser.parseRaw("<34>Jan 01 04:00:00 mymachine su: msg", "syslog_rfc3164", "t1", "s1", new Date());
-      expect(entry.timestamp).toBe("2027-01-01T04:00:00.000Z");
-    } finally {
-      if (savedZone === undefined) delete process.env.TZ;
-      else process.env.TZ = savedZone;
-    }
-  });
+  // The stamp is read as UTC, never as the wall-clock time of the zone the
+  // server runs in. The zone is set inside the test (and restored), so these
+  // rows fail on a runner whose own zone is UTC as soon as one of the three
+  // readings below loses its ` UTC` suffix: in Pacific/Pago_Pago (UTC-11, no
+  // daylight saving) a stamp read without a zone lands 11 hours later than the
+  // same text read as UTC, which moves each row's timestamp, or moves it out of
+  // the 24-hour bound and so out of the branch the row pins. One row per branch
+  // of the year choice, because the current-, previous- and next-year readings
+  // are three separate reads.
+  it.each([
+    {
+      zone: "Pacific/Pago_Pago",
+      name: "keeps a line of the current year",
+      receivedAt: "2026-06-15T12:00:00.000Z",
+      stamp: "Jun 10 12:00:00",
+      expected: "2026-06-10T12:00:00.000Z",
+    },
+    {
+      zone: "Pacific/Pago_Pago",
+      name: "takes the previous year for a line already past",
+      receivedAt: "2027-01-02T00:00:00.000Z",
+      stamp: "Dec 31 23:00:00",
+      expected: "2026-12-31T23:00:00.000Z",
+    },
+    {
+      zone: "Pacific/Pago_Pago",
+      name: "takes the next year for a line that has not happened yet",
+      receivedAt: "2026-12-31T00:00:00.000Z",
+      stamp: "Jan 01 00:00:00",
+      expected: "2027-01-01T00:00:00.000Z",
+    },
+  ])(
+    "fills the year from UTC, not from the local zone of the server ($zone), when it $name",
+    ({ zone, receivedAt, stamp, expected }) => {
+      const savedZone = process.env.TZ;
+      process.env.TZ = zone;
+      try {
+        const [entry] = parser.parseRaw(
+          `<34>${stamp} mymachine su: msg`,
+          "syslog_rfc3164",
+          "t1",
+          "s1",
+          new Date(receivedAt),
+        );
+        expect(entry.timestamp).toBe(expected);
+      } finally {
+        if (savedZone === undefined) delete process.env.TZ;
+        else process.env.TZ = savedZone;
+      }
+    },
+  );
 
   // A timestamp the parser cannot read no longer reaches the ingest time window
   // as its own text: the parser stores the entry at the batch's receive time
