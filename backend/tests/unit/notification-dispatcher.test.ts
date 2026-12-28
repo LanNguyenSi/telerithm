@@ -313,6 +313,11 @@ describe("NotificationDispatcher.dispatch: SLACK message text", () => {
     ["at the limit, left whole", "a".repeat(3000), "a".repeat(3000)],
     ["one over the limit, cut and marked", "a".repeat(3001), "a".repeat(3000 - MARK.length) + MARK],
     [
+      "cut right after a surrogate pair, which stays whole",
+      `${"a".repeat(3000 - MARK.length - 2)}\u{1F600}${"b".repeat(100)}`,
+      `${"a".repeat(3000 - MARK.length - 2)}\u{1F600}${MARK}`,
+    ],
+    [
       "cut before a surrogate pair rather than inside it",
       `${beforeCut}\u{1F600}${"b".repeat(100)}`,
       beforeCut + MARK,

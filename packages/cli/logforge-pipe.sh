@@ -25,7 +25,9 @@
 # escaped or re-encoded, and no log content is in curl's argv or in a file. Blank
 # lines (empty or only ASCII white space) are left out before the send and do not
 # count towards BATCH_SIZE. NUL bytes are removed: a shell variable cannot hold
-# one.
+# one. A line of only non-ASCII white space (U+00A0, U+2028, U+FEFF and the
+# like) is sent, but the server does not store it, and a batch of only such
+# lines is refused and reported.
 #
 # Delivery is at-most-once: a batch the ingest endpoint refuses, or one that
 # never reaches it, is dropped. The pipe never retries and never blocks the
@@ -56,6 +58,15 @@
 { set +x; } 2>/dev/null
 
 set -euo pipefail
+
+# The whole script works on bytes, not on the caller's characters: read and the
+# blank test take any line as it is (bash 3.2 under a UTF-8 locale takes a lone
+# 0xA0 byte, a line of invalid UTF-8, for white space). Set once, never per
+# line: with a caller's LC_ALL that names a locale which is not installed,
+# bash 5 warns on stderr every time that value comes back, and a warning per
+# line can block the pipe or kill it. A caller's exported LC_ALL reaches curl,
+# sed and date as C too.
+LC_ALL=C
 
 : "${TELERITHM_URL:=http://localhost:4000}"
 : "${TELERITHM_SOURCE_ID:?TELERITHM_SOURCE_ID is required}"
@@ -130,7 +141,8 @@ FLUSH_INTERVAL_US=$(( FLUSH_INTERVAL * 1000000 ))
 
 now_us() {
   if [ -n "${EPOCHREALTIME:-}" ]; then
-    # $EPOCHREALTIME honors LC_NUMERIC's radix character: on comma-decimal
+    # $EPOCHREALTIME honors the locale's radix character, which is "." under
+    # the LC_ALL=C set above; the split below also takes a ",": on comma-decimal
     # locales (e.g. LC_NUMERIC=de_DE.UTF-8) it is "<sec>,<usec>", not
     # "<sec>.<usec>". Normalize the separator to '.' before splitting, or a
     # literal-dot pattern silently fails to split and the resulting
@@ -147,11 +159,9 @@ now_us() {
 LAST_FLUSH=$(now_us)
 
 # Buffer one line for the next batch, unless it is blank: the raw route drops
-# blank lines and answers 400 when a body holds no other. The C locale makes the
-# test byte wise; bash 3.2 under a UTF-8 locale takes a lone 0xA0 byte, which is
-# a line of invalid UTF-8, for white space.
+# blank lines and answers 400 when a body holds no other. Blank is ASCII white
+# space here (LC_ALL=C above).
 buffer_line() {
-  local LC_ALL=C
   case $1 in
     *[![:space:]]*) BUFFER+=("$1") ;;
   esac

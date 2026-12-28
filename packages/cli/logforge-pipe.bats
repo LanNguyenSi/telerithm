@@ -428,6 +428,32 @@ awkward_lines() {
   done
 }
 
+# bash 5 warns when it sets a locale that is not installed, so a script that
+# sets and restores its locale per line floods stderr. bash 3.2 never warns:
+# with /bin/bash on macOS this case passes either way.
+@test "a caller's LC_ALL that names no installed locale costs no stderr line per input line, on either bash" {
+  fail_env
+  export BATCH_SIZE=1000
+  export FLUSH_INTERVAL=5
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    local counts=() count
+    for count in 1 50; do
+      : > "$CAPTURE_FILE"
+      rm -f "$FAKE_BIN_DIR"/sent.*
+
+      run bash -c 'seq "$4" | env LC_ALL=xx_XX.UTF-8 "$2" "$1" 2>"$3"' _ "$SCRIPT" "$shell" "$ERR_FILE" "$count"
+
+      [ "$status" -eq 0 ]
+      diff <(seq "$count") "$FAKE_BIN_DIR/sent.1"
+      counts+=("$(grep -c '' "$ERR_FILE" || true)")
+    done
+    echo "shell $shell: ${counts[0]} stderr lines for 1 input line, ${counts[1]} for 50"
+    [ "${counts[0]}" -eq "${counts[1]}" ]
+  done
+}
+
 @test "blank lines are left out before the send, and only blank lines send nothing" {
   fail_env
   export BATCH_SIZE=2
