@@ -275,6 +275,56 @@ describe("NotificationDispatcher.dispatch — SLACK SSRF guard", () => {
 });
 
 // ---------------------------------------------------------------------------
+// The text of a rule is shown literally in Slack
+// ---------------------------------------------------------------------------
+
+describe("NotificationDispatcher.dispatch: SLACK message text", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSafeFetch.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+  });
+
+  // What Slack would be sent for an incident with this message.
+  async function sentBlocks(message: string) {
+    mockFindForIncident.mockResolvedValue([makeSlackSubscriber()]);
+    await new NotificationDispatcher().dispatch({ ...INCIDENT, message });
+    const [, init] = mockSafeFetch.mock.calls[0] as [string, SafeFetchInit];
+    return (JSON.parse(init.body as string) as { blocks: { text?: { text: string } }[] }).blocks;
+  }
+
+  it("carries the message only in a plain_text object, beside the unchanged header and context", async () => {
+    const message = 'Alert "<!channel> <https://evil.example|log in> *bold* :red_circle:" triggered';
+
+    expect(await sentBlocks(message)).toEqual([
+      { type: "section", text: { type: "mrkdwn", text: ":red_circle: *CRITICAL Alert*" } },
+      { type: "section", text: { type: "plain_text", text: message, emoji: false } },
+      {
+        type: "context",
+        elements: [{ type: "mrkdwn", text: "Incident `inc-001` | Status: *OPEN* | 2024-01-15T10:00:00.000Z" }],
+      },
+    ]);
+  });
+
+  const MARK = "… [truncated]";
+  // U+1F600 is two UTF-16 code units; "straddling" puts its first one in the
+  // last place the cut would keep.
+  const beforeCut = "a".repeat(3000 - MARK.length - 1);
+  it.each([
+    ["at the limit, left whole", "a".repeat(3000), "a".repeat(3000)],
+    ["one over the limit, cut and marked", "a".repeat(3001), "a".repeat(3000 - MARK.length) + MARK],
+    [
+      "cut before a surrogate pair rather than inside it",
+      `${beforeCut}\u{1F600}${"b".repeat(100)}`,
+      beforeCut + MARK,
+    ],
+  ])("keeps the message within a section's 3000 characters: %s", async (_row, message, shown) => {
+    const blocks = await sentBlocks(message);
+
+    expect(blocks[1].text?.text).toBe(shown);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Early return on empty subscribers
 // ---------------------------------------------------------------------------
 

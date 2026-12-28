@@ -111,6 +111,27 @@ describe("sendMsTeamsMessage — HTTP request properties", () => {
     expect(JSON.stringify(body)).toContain(SAMPLE_INCIDENT.message);
   });
 
+  // A TextBlock and a FactSet read Markdown, so the message must be in neither.
+  it("carries the message only in a TextRun, beside the unchanged title and facts", async () => {
+    const message = 'Alert "[log in](https://evil.example) **bold**" triggered';
+    await sendMsTeamsMessage(TEAMS_URL, { ...SAMPLE_INCIDENT, message });
+    const [, init] = mockSafeFetch.mock.calls[0] as [string, SafeFetchInit & { body: string }];
+    const body = JSON.parse(init.body) as { attachments: { content: { body: unknown[] } }[] };
+    expect(body.attachments[0].content.body).toEqual([
+      { type: "TextBlock", size: "medium", weight: "bolder", text: "CRITICAL Alert", color: "attention" },
+      { type: "RichTextBlock", inlines: [{ type: "TextRun", text: message }] },
+      {
+        type: "FactSet",
+        facts: [
+          { title: "Incident", value: "inc-001" },
+          { title: "Status", value: "OPEN" },
+          { title: "Severity", value: "CRITICAL" },
+          { title: "Time", value: "2024-01-15T10:00:00.000Z" },
+        ],
+      },
+    ]);
+  });
+
   it("includes the incident ID in the body", async () => {
     await sendMsTeamsMessage(TEAMS_URL, SAMPLE_INCIDENT);
     const [, init] = mockSafeFetch.mock.calls[0] as [string, SafeFetchInit & { body: string }];

@@ -29,6 +29,12 @@ scripts check what a section above describes in full.
 
 ## Log Collection
 
+The examples below use `https://yourdomain.example/api/v1`, the API address of
+the deployed stack: `docker-compose.traefik.yml` publishes no backend port on
+the host, and Traefik serves the API under `/api` on your domain (see
+[DEPLOYMENT.md](../DEPLOYMENT.md)). On a local `docker-compose.yml` stack use
+`http://localhost:4000/api/v1` instead, which is also the scripts' default.
+
 ### Setup Log Sources
 
 Create log sources in Telerithm for Docker containers:
@@ -49,11 +55,12 @@ Create log sources in Telerithm for Docker containers:
 printf 'Telerithm password: '; IFS= read -rs PW; echo
 export TELERITHM_AUTH_TOKEN="$(jq -jnc --arg email 'you@example.com' --arg pw "$PW" \
   '{email: $email, password: $pw}' \
-  | curl -s -X POST http://localhost:4000/api/v1/auth/login \
+  | curl -s -X POST https://yourdomain.example/api/v1/auth/login \
       -H 'Content-Type: application/json' --data-binary @- | jq -r .token)"
 unset PW
 
 # 2. Set environment variables
+export TELERITHM_API="https://yourdomain.example/api/v1"
 export TELERITHM_TEAM_ID='team_abc123'  # Get from GET /api/v1/teams (Bearer token), or the UI
 
 # 3. Run setup script
@@ -83,7 +90,7 @@ Send Docker container logs to Telerithm:
 
 ```bash
 # Set configuration
-export TELERITHM_API="http://localhost:4000/api/v1"
+export TELERITHM_API="https://yourdomain.example/api/v1"
 export TELERITHM_SOURCE_ID="src_abc123"  # From setup-sources.sh output
 # The key (from the setup-sources.sh output) is typed, so it stays out of the
 # shell history. Run the read line by itself: a line pasted after it would be
@@ -222,7 +229,7 @@ install -m 600 -o root -g root /dev/null /etc/telerithm-collector.env
 #    read line by itself: a line pasted after it would be taken as the key.
 printf 'Ingest API key: '; IFS= read -rs KEY; echo
 cat > /etc/telerithm-collector.env <<EOF
-TELERITHM_API=http://localhost:4000/api/v1
+TELERITHM_API=https://yourdomain.example/api/v1
 TELERITHM_SOURCE_ID=src_abc123
 TELERITHM_API_KEY=$KEY
 EOF
@@ -555,7 +562,7 @@ Update `TELERITHM_CONTAINERS` to match actual container names.
 The backend answers 401 `Missing X-API-Key header` when a request carries no `X-API-Key` header at all. The collector always sets it, so a 401 means something between the script and the backend dropped the header (a reverse proxy, for example). A wrong key answers 403 `Invalid API key`, and a valid key used with another source's ID answers 403 `API key does not match source`. A successful batch answers 202. Check the key and source ID with (bash: `printf` is a shell builtin and `--config` reads the header from a file descriptor, so the key reaches curl the same way the collector sends it, not through argv; see the note under "Configuration Options"):
 
 ```bash
-curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID \
+curl -X POST https://yourdomain.example/api/v1/ingest/$SOURCE_ID \
   --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
   -H "Content-Type: application/json" \
   -d '{"logs":[{"level":"info","message":"test"}]}'
@@ -577,7 +584,7 @@ apt-get install -y jq
 4. Test manual ingest (same `--config` form as above, so the key stays out of
    curl's argv):
    ```bash
-   curl -X POST http://localhost:4000/api/v1/ingest/$SOURCE_ID \
+   curl -X POST https://yourdomain.example/api/v1/ingest/$SOURCE_ID \
      --config <(printf 'header = "X-API-Key: %s"\n' "$API_KEY") \
      -H "Content-Type: application/json" \
      -d '{"logs":[{"level":"error","service":"test","message":"Manual test log"}]}'

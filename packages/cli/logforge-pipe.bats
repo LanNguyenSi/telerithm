@@ -30,6 +30,10 @@ setup() {
   # overrides the code per call, so call N answers with the Nth code; that is
   # how a case changes the failure kind in the middle of one run.
   # $FAKE_CURL_EXITS does the same for the exit code.
+  #
+  # A body it is told to take from stdin (@-) lands in $FAKE_BIN_DIR/sent.N for
+  # call N. As the real curl, --data-binary keeps every byte and -d/--data
+  # drops CR and LF. With $FAKE_CURL_NO_READ set it answers without reading.
   cat > "$FAKE_BIN_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
 {
@@ -39,10 +43,17 @@ setup() {
   done
   printf 'END\n'
 } >> "$FAKE_CURL_CAPTURE"
+sent="${0%/*}/sent.$(grep -c '^CALL$' "$FAKE_CURL_CAPTURE")"
 prev=""
 has_write_out=0
 output_file=""
 for arg in "$@"; do
+  if [ "$arg" = "@-" ] && [ -z "${FAKE_CURL_NO_READ:-}" ]; then
+    case "$prev" in
+      --data-binary) cat > "$sent" ;;
+      -d | --data) LC_ALL=C tr -d '\r\n' > "$sent" ;;
+    esac
+  fi
   if [ "$prev" = "--config" ] || [ "$prev" = "-K" ]; then
     cat -- "$arg" >> "$FAKE_CURL_CONFIG"
   fi
@@ -135,8 +146,10 @@ teardown() {
   [ "$status" -eq 0 ]
   [ -s "$CAPTURE_FILE" ]
 
-  grep -qF "http://fake-host:4000/api/v1/ingest/src123" "$CAPTURE_FILE"
-  grep -qF '{"logs":["hello world"]}' "$CAPTURE_FILE"
+  grep -qxF "http://fake-host:4000/api/v1/ingest/src123/raw" "$CAPTURE_FILE"
+  diff <(printf 'hello world\n') "$FAKE_BIN_DIR/sent.1"
+  # the line is in the body curl read from stdin, in none of its arguments
+  ! grep -qF -- "hello world" "$CAPTURE_FILE"
 }
 
 @test "passes the API key through a curl config, never through curl argv" {
@@ -158,8 +171,8 @@ teardown() {
   # header (the stub copied every config it was given to $FAKE_CURL_CONFIG).
   grep -qF -- "--config" "$CAPTURE_FILE"
   grep -qF -- "X-API-Key: key123" "$CONFIG_FILE"
-  # The other header is unchanged and still a plain -H argument.
-  grep -qxF -- "Content-Type: application/json" "$CAPTURE_FILE"
+  # The content type is still a plain -H argument, the one the raw route takes.
+  grep -qxF -- "Content-Type: text/plain" "$CAPTURE_FILE"
 }
 
 @test "refuses a key containing a newline without printing the value" {
@@ -231,10 +244,10 @@ teardown() {
   [ -s "$CAPTURE_FILE" ]
   ! grep -qF -- "lf_pl-a1n._9key" "$CAPTURE_FILE"
   grep -qF -- "X-API-Key: lf_pl-a1n._9key" "$CONFIG_FILE"
-  grep -qF '{"logs":["hello world"]}' "$CAPTURE_FILE"
+  diff <(printf 'hello world\n') "$FAKE_BIN_DIR/sent.1"
 }
 
-@test "joins a full batch of multiple lines into a single JSON array in one POST" {
+@test "joins a full batch of multiple lines into one body in one POST" {
   export TELERITHM_SOURCE_ID="src123"
   export TELERITHM_API_KEY="key123"
   export TELERITHM_URL="http://fake-host:4000"
@@ -247,7 +260,7 @@ teardown() {
   [ "$status" -eq 0 ]
   [ -s "$CAPTURE_FILE" ]
 
-  grep -qF '{"logs":["line one","line two"]}' "$CAPTURE_FILE"
+  diff <(printf 'line one\nline two\n') "$FAKE_BIN_DIR/sent.1"
   # Exactly one flush/POST for the full batch.
   [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
 }
@@ -310,7 +323,7 @@ teardown() {
   [ "$call_count" -le 4 ]
 
   # No lines lost or duplicated across the periodic flushes.
-  total_lines="$(grep -o '"line [0-9][0-9]*"' "$CAPTURE_FILE" | wc -l | tr -d ' ')"
+  total_lines="$(cat "$FAKE_BIN_DIR"/sent.* | grep -c '^line [0-9][0-9]*$')"
   [ "$total_lines" -eq 6 ]
 }
 
@@ -360,9 +373,106 @@ teardown() {
   [ "$call_count" -le 4 ]
 
   # All three lines, including the unterminated "TAIL", captured exactly once.
-  [ "$(grep -o '"a"' "$CAPTURE_FILE" | wc -l | tr -d ' ')" -eq 1 ]
-  [ "$(grep -o '"b"' "$CAPTURE_FILE" | wc -l | tr -d ' ')" -eq 1 ]
-  [ "$(grep -o '"TAIL"' "$CAPTURE_FILE" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(cat "$FAKE_BIN_DIR"/sent.* | grep -cx 'a')" -eq 1 ]
+  [ "$(cat "$FAKE_BIN_DIR"/sent.* | grep -cx 'b')" -eq 1 ]
+  [ "$(cat "$FAKE_BIN_DIR"/sent.* | grep -cx 'TAIL')" -eq 1 ]
+}
+
+# --- lines arrive as they are -------------------------------------------------
+
+# One line per row of bytes that once broke the send or that a shell is known to
+# mangle. NUL is the one byte a line cannot keep.
+awkward_lines() {
+  local code
+  printf 'first\n'
+  for code in 1 2 3 4 5 6 7 8 9 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 127; do
+    printf "control \\$(printf '%03o' "$code") inside\n"
+  done
+  printf '\001\n\010\n\033\n\177\n'
+  printf '\033[31mred\033[0m\n'
+  printf '\000NUL first\n'
+  printf 'NUL in the\000middle\n'
+  printf 'CR at the end\r\n'
+  printf 'CR in\rthe middle\n'
+  printf '\240\n\377\n\200\n'
+  printf 'cut off \303\n'
+  printf 'cut off \342\202\n'
+  printf 'cut off \360\237\230\n'
+  printf '\303\251 \342\202\254\n'
+  printf 'say "hi" and '\''bye'\''\n'
+  printf '%s\n' 'C:\temp\new \\ \" \u0000' 'ends in a backslash \' '@/etc/hostname' '-d x=1' '{"level":"error","message":"a \"b\""}' '%s %n $(id) `id` *'
+  printf '\tindented and trailing  \n'
+  printf 'last\n'
+}
+
+@test "every line arrives byte for byte, whatever it and its neighbours hold, on either bash" {
+  fail_env
+  export BATCH_SIZE=1000
+  export FLUSH_INTERVAL=5
+  # A UTF-8 caller locale: the one under which bytes can pass for something else.
+  export LC_ALL=C.UTF-8
+  awkward_lines > "$FAKE_BIN_DIR/input"
+  LC_ALL=C tr -d '\000' < "$FAKE_BIN_DIR/input" > "$FAKE_BIN_DIR/expected"
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    : > "$CAPTURE_FILE"
+    rm -f "$FAKE_BIN_DIR"/sent.*
+
+    run "$shell" -c '"$2" "$1" < "$3" 2>"$4"' _ "$SCRIPT" "$shell" "$FAKE_BIN_DIR/input" "$ERR_FILE"
+
+    [ "$status" -eq 0 ]
+    [ ! -s "$ERR_FILE" ]
+    [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+    cmp "$FAKE_BIN_DIR/expected" "$FAKE_BIN_DIR/sent.1"
+  done
+}
+
+@test "blank lines are left out before the send, and only blank lines send nothing" {
+  fail_env
+  export BATCH_SIZE=2
+  export FLUSH_INTERVAL=5
+  # rows: input | the bodies sent, one per POST, joined with "+"
+  rows=(
+    'a\n\n   \n\t\r\n\v\f\nb\n|a\nb\n'
+    '\na\n\n\n\nb\n\nc\n|a\nb\n+c\n'
+    'a\n   |a\n'
+    '\n\n \t\n\r\n|'
+    '   |'
+  )
+  for row in "${rows[@]}"; do
+    : > "$CAPTURE_FILE"
+    rm -f "$FAKE_BIN_DIR"/sent.*
+
+    run bash -c 'printf "$2" | "$1" 2>"$3"' _ "$SCRIPT" "${row%|*}" "$ERR_FILE"
+
+    echo "row $row"
+    [ "$status" -eq 0 ]
+    [ ! -s "$ERR_FILE" ]
+    local bodies="${row#*|}" n=0 body
+    while [ -n "$bodies" ]; do
+      body="${bodies%%+*}"
+      n=$((n + 1))
+      diff <(printf "$body") "$FAKE_BIN_DIR/sent.$n"
+      [ "$body" = "$bodies" ] && break
+      bodies="${bodies#*+}"
+    done
+    [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq "$n" ]
+  done
+}
+
+@test "an answer given before the whole body was read still counts as delivered" {
+  # curl's status is the batch's, not that of whatever fed it: a body larger
+  # than a pipe buffer that nobody reads must not turn a 202 into a failure.
+  fail_env
+  export FAKE_CURL_NO_READ=1
+  head -c 300000 /dev/zero | tr '\0' 'x' > "$FAKE_BIN_DIR/input"
+
+  run bash -c '"$1" < "$2" 2>"$3"' _ "$SCRIPT" "$FAKE_BIN_DIR/input" "$ERR_FILE"
+
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 1 ]
+  [ ! -s "$ERR_FILE" ]
 }
 
 # --- tracing must never print the API key -------------------------------------
@@ -890,6 +1000,30 @@ EOF
 logforge-pipe: dropped 1 lines in 1 batches (HTTP 403) sending to http://fake-host:4000/api/v1/ingest/src123; check TELERITHM_API_KEY and TELERITHM_SOURCE_ID, the batch is dropped
 logforge-pipe: dropped 2 lines in 2 batches (HTTP 502) $to
 EOF
+  done
+}
+
+# A line, then silence until the pipe has posted it (or the wait has run out).
+line_then_silence() {
+  printf 'a\n'
+  wait_until calls_made 1 && : > "$FAKE_BIN_DIR/posted-while-open"
+  printf 'b\n'
+}
+
+@test "a line is posted while the input is still open and idle, on either bash" {
+  fail_env
+  export BATCH_SIZE=100
+  shells=(bash)
+  [ -x /bin/bash ] && shells+=(/bin/bash)
+  for shell in "${shells[@]}"; do
+    : > "$CAPTURE_FILE"
+    rm -f "$FAKE_BIN_DIR/posted-while-open"
+
+    line_then_silence | "$shell" "$SCRIPT"
+
+    echo "shell $shell"
+    [ -e "$FAKE_BIN_DIR/posted-while-open" ]
+    [ "$(grep -c '^CALL$' "$CAPTURE_FILE")" -eq 2 ]
   done
 }
 
