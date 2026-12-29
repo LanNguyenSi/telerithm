@@ -4725,6 +4725,100 @@ describe("API Routes", () => {
   });
 
   // ---------------------------------------------------------------------------
+  // Member e-mail addresses by team role. One table: every role on each read
+  // that answers with another person. Its own app instance, for a fresh general
+  // rate limiter.
+  // ---------------------------------------------------------------------------
+
+  describe("member addresses in team reads, by role", () => {
+    let readApp: supertest.Agent;
+    let readServer: Server;
+
+    beforeAll(async () => {
+      ({ agent: readApp, server: readServer } = await listenOwnApp());
+    });
+
+    afterAll(async () => {
+      await closeServer(readServer);
+    });
+
+    type Person = { id: string; name: string; email?: string } | null;
+    const person = { id: "user-2", name: "Other Member", email: "other@test.com" };
+    const issue = { id: "issue-1", teamId: "t1", assigneeId: "user-2", title: "Timeout" };
+    const unassigned = { id: "issue-2", teamId: "t1", assigneeId: null, title: "Refused", assignee: null };
+    const event = {
+      id: "ev-1",
+      incidentId: "inc-1",
+      userId: "user-2",
+      action: "ACKNOWLEDGED",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const reads = [
+      {
+        route: "GET /issues",
+        path: "/api/v1/issues?teamId=t1",
+        arrange: () => {
+          mockedPrisma.issue.findMany.mockResolvedValueOnce([{ ...issue, assignee: person }, unassigned]);
+          mockedPrisma.issue.count.mockResolvedValueOnce(2);
+        },
+        body: (seen: Person) => ({ issues: [{ ...issue, assignee: seen }, unassigned], total: 2 }),
+      },
+      {
+        route: "GET /issues/:id",
+        path: "/api/v1/issues/issue-1",
+        arrange: () => {
+          mockedPrisma.issue.findUnique.mockResolvedValueOnce({ ...issue, assignee: person });
+        },
+        body: (seen: Person) => ({ issue: { ...issue, assignee: seen } }),
+      },
+      {
+        route: "GET /alerts/incidents/:id/timeline",
+        path: "/api/v1/alerts/incidents/inc-1/timeline",
+        arrange: () => {
+          mockedPrisma.alertIncident.findUnique.mockResolvedValueOnce({ rule: { teamId: "t1" } });
+          mockedPrisma.incidentEvent.findMany.mockResolvedValueOnce([{ ...event, user: person }]);
+        },
+        body: (seen: Person) => ({ events: [{ ...event, user: seen }], nextCursor: null }),
+      },
+    ];
+
+    const roles = [
+      { role: "OWNER", seesAddress: true },
+      { role: "ADMIN", seesAddress: true },
+      { role: "MEMBER", seesAddress: true },
+      { role: "VIEWER", seesAddress: false },
+      // A role nobody has opted in.
+      { role: "AUDITOR", seesAddress: false },
+    ];
+
+    it.each(reads.flatMap((read) => roles.map((r) => ({ ...read, ...r }))))(
+      "$route as $role (address shown: $seesAddress)",
+      async ({ path, arrange, body, role, seesAddress }) => {
+        mockedPrisma.session.findUnique.mockResolvedValueOnce(makeSession({ userId: "user-1" }));
+        mockedPrisma.teamMember.findUnique.mockResolvedValueOnce({
+          id: "member-1",
+          teamId: "t1",
+          userId: "user-1",
+          role,
+          joinedAt: new Date("2026-03-23T00:00:00.000Z"),
+        });
+        arrange();
+
+        const res = await readApp.get(path).set("Authorization", "Bearer sess_admin");
+
+        expect(res.status).toBe(200);
+        // Strict: for the other roles the `email` key is absent, not empty.
+        expect(res.body).toStrictEqual(body(seesAddress ? person : { id: person.id, name: person.name }));
+        // The role is the caller's role in the team that owns the data.
+        expect(mockedPrisma.teamMember.findUnique).toHaveBeenCalledWith({
+          where: { teamId_userId: { teamId: "t1", userId: "user-1" } },
+        });
+      },
+    );
+  });
+
+  // ---------------------------------------------------------------------------
   // Team invites — IDOR scoping (task 8d46bc7b)
   // ---------------------------------------------------------------------------
 

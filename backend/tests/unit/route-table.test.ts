@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
@@ -7,9 +8,10 @@ import {
   teamFromBody,
   type WriteRouteDeps,
 } from "../../src/api/rest/write-route.js";
-import { ROUTE_WRITE_GUARDS, type Guard } from "./route-guards.js";
+import { ROUTE_READ_ACCESS, ROUTE_WRITE_GUARDS, type Guard, type ReadRoles } from "./route-guards.js";
 
-// Runtime guard for the "VIEWER is read-only on team-scoped writes" rule.
+// Runtime guard for the "VIEWER is read-only on team-scoped writes" rule and
+// for the classification of the reads.
 //
 // router-write-role.test.ts reads router.ts as text, so it only sees the
 // spellings it knows (callee names, literal paths, the apiRouter receiver). An
@@ -30,7 +32,11 @@ import { ROUTE_WRITE_GUARDS, type Guard } from "./route-guards.js";
 //   4. every state-changing route of the API router is classified in
 //      ROUTE_WRITE_GUARDS: "write" routes are served by exactly one handler,
 //      the one writeRoute registered (write-route.ts tags it), and allowlisted
-//      routes are not served by the wrapper.
+//      routes are not served by the wrapper;
+//   5. every other (reading) route of the API router is classified by role in
+//      ROUTE_READ_ACCESS, and no entry is left without a route. Reads outside
+//      that router are covered by 1. This pins that someone decided who may
+//      read the route, not that the handler enforces it.
 // Threat model: these checks catch an accidental gap, a route or middleware
 // someone added or moved without the wrapper or a classification. They do not
 // promise to catch deliberate obfuscation: a known layer replaced by a look-alike
@@ -159,6 +165,7 @@ interface AuditConfig {
   // Every non-route layer of the API router (router-level middleware).
   routerLayers: ExpectedLayer[];
   guards: Record<string, Guard>;
+  reads: Record<string, ReadRoles>;
   // Recognises the wrapper's handler tag. Defaults to this file's
   // write-route.js import; an app built after vi.resetModules() carries the
   // tag of its own fresh write-route.js instance.
@@ -253,15 +260,22 @@ function auditApp(app: express.Express, config: AuditConfig): string[] {
 
   const seen = new Set<string>();
   const runtimeKeys = new Set<string>();
+  const runtimeReadKeys = new Set<string>();
   for (const entry of entries) {
     const method = entry.method.toLowerCase();
-    if (SAFE_METHODS.has(method)) continue;
     const key = `${method.toUpperCase()} ${entry.path}`;
     const where = entry.chain.map((link) => link.mount).join(" > ") || "app";
     const inApiRouter =
       entry.chain.length === 1 &&
       entry.chain[0].handle === config.apiRouter &&
       entry.chain[0].mount === config.apiMount;
+    if (SAFE_METHODS.has(method)) {
+      if (!inApiRouter) continue;
+      if (runtimeReadKeys.has(key)) violations.push(`${key} is registered more than once`);
+      runtimeReadKeys.add(key);
+      if (!config.reads[key]) violations.push(`unclassified read route ${key}`);
+      continue;
+    }
     if (!inApiRouter) {
       violations.push(`state-changing route ${key} outside the API router (mounted at ${where})`);
       continue;
@@ -289,6 +303,11 @@ function auditApp(app: express.Express, config: AuditConfig): string[] {
   }
   for (const key of Object.keys(config.guards)) {
     if (!runtimeKeys.has(key)) violations.push(`stale classification ${key}: no such route at runtime`);
+  }
+  for (const key of Object.keys(config.reads)) {
+    if (!runtimeReadKeys.has(key)) {
+      violations.push(`stale read classification ${key}: no such route at runtime`);
+    }
   }
   return violations;
 }
@@ -337,11 +356,12 @@ function realConfig(): AuditConfig {
     appLayers: REAL_APP_LAYERS,
     routerLayers: [],
     guards: ROUTE_WRITE_GUARDS,
+    reads: ROUTE_READ_ACCESS,
   };
 }
 
 describe("the runtime route table of createApp()", () => {
-  it("every layer is known, every state-changing route is classified, and every write route is served by the wrapper", () => {
+  it("every layer is known, every route is classified, and every write route is served by the wrapper", () => {
     expect(auditApp(realApp, realConfig())).toEqual([]);
   });
 
@@ -387,6 +407,14 @@ describe("the runtime route table of createApp()", () => {
     for (const key of ["post /logs/context", "post /logs/facets", "get /logs/:id", "get /health"]) {
       expect(stacks.get(key)?.join("") ?? "", key).not.toContain(pin);
     }
+  });
+
+  it("ENGINEERING.md states the same read routes and roles as the classification", () => {
+    const doc = readFileSync(new URL("../../../ENGINEERING.md", import.meta.url), "utf8");
+    const rows = [...doc.matchAll(/^\| `(GET [^`]+)` \| ([^|]+?) \|/gm)].map((m) => [m[1], m[2]]);
+    expect(Object.fromEntries(rows)).toEqual(ROUTE_READ_ACCESS);
+    // A route listed twice would collapse into one key above.
+    expect(rows).toHaveLength(Object.keys(ROUTE_READ_ACCESS).length);
   });
 
   it("every anonymous layer of the app is pinned by a source fragment", () => {
@@ -551,6 +579,10 @@ const CONTROL_GUARDS: Record<string, Guard> = {
   "POST /logs/search": { kind: "allowlist", reason: "Reading POST: mutates nothing, membership required." },
 };
 
+const CONTROL_READS: Record<string, ReadRoles> = {
+  "GET /sources": "OWNER, ADMIN, MEMBER, VIEWER",
+};
+
 function controlConfig(built: Built, overrides: Partial<AuditConfig> = {}): AuditConfig {
   return {
     apiRouter: built.apiRouter,
@@ -562,6 +594,7 @@ function controlConfig(built: Built, overrides: Partial<AuditConfig> = {}): Audi
     ],
     routerLayers: [],
     guards: CONTROL_GUARDS,
+    reads: CONTROL_READS,
     ...overrides,
   };
 }
@@ -719,6 +752,14 @@ describe("controls: each escape a spelling-based scan misses is reported at runt
     ]);
   });
 
+  it("the same read route registered twice", () => {
+    const [read] = Object.keys(CONTROL_READS);
+    const built = build(({ apiRouter }) => {
+      apiRouter.get(read.replace("GET ", ""), noop);
+    });
+    expect(auditApp(built.app, controlConfig(built))).toEqual([`${read} is registered more than once`]);
+  });
+
   it("a classification whose route is gone", () => {
     const built = build();
     expect(
@@ -727,6 +768,23 @@ describe("controls: each escape a spelling-based scan misses is reported at runt
         guards: { ...CONTROL_GUARDS, "DELETE /gone": { kind: "write" } },
       }),
     ).toEqual(["stale classification DELETE /gone: no such route at runtime"]);
+  });
+
+  it("a new read route on the API router without a classification", () => {
+    const built = build(({ apiRouter }) => {
+      apiRouter.get("/widgets", noop);
+    });
+    expect(auditApp(built.app, controlConfig(built))).toEqual(["unclassified read route GET /widgets"]);
+  });
+
+  it("a read classification whose route is gone", () => {
+    const built = build();
+    expect(
+      auditApp(built.app, {
+        ...controlConfig(built),
+        reads: { ...CONTROL_READS, "GET /gone": "public" },
+      }),
+    ).toEqual(["stale read classification GET /gone: no such route at runtime"]);
   });
 
   it("a second router in place of the real one under /api/v1", () => {

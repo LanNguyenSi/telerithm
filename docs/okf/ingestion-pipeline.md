@@ -3,7 +3,7 @@ type: overview
 title: Ingestion pipeline — where it's documented, and the source types
 description: Pointer doc, the ingestion pipeline (POST /ingest/:sourceId entrypoint and its /raw variant, IngestionService normalisation, issue grouping for error and fatal entries after the insert) is authoritatively documented in docs/architecture.md's "Ingestion pipeline" section and docs/configuration.md's "Ingestion sources" section; this entry only points there and cross-references the API-key-per-source tenant binding.
 tags: [ingestion, sources, pointer]
-timestamp: 2026-12-28T14:52:28Z
+timestamp: 2026-12-29T09:12:05Z
 sources:
   - docs/architecture.md
   - docs/configuration.md
