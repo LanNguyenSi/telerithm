@@ -224,5 +224,6 @@ export interface Issue {
   firstSeen: string;
   lastSeen: string;
   eventCount: number;
-  assignee?: { id: string; name: string; email: string } | null;
+  // `email` is absent for a VIEWER token.
+  assignee?: { id: string; name: string; email?: string } | null;
 }

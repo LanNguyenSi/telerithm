@@ -1,9 +1,11 @@
 import type { Verify } from "./router-ast.js";
 
-// The classification of every state-changing route in router.ts, shared by the
-// static meta-test (router-write-role.test.ts, which reads router.ts as text)
-// and the runtime route-table test (route-table.test.ts, which walks the
-// Express stack of the real app).
+// The classification of every route in router.ts. The state-changing ones
+// (ROUTE_WRITE_GUARDS) are shared by the static meta-test
+// (router-write-role.test.ts, which reads router.ts as text) and the runtime
+// route-table test (route-table.test.ts, which walks the Express stack of the
+// real app); the reading ones (ROUTE_READ_ACCESS) are checked by the runtime
+// route-table test.
 
 // "write": a team-scoped mutation registered through writeRoute (VIEWER gets
 // 403). "allowlist": an explicit, justified exception registered with
@@ -208,4 +210,45 @@ export const ROUTE_WRITE_GUARDS: Record<string, Guard> = {
     reason: "Same requireAdmin global-admin gate as PUT /admin/users/:id.",
     verify: { type: "call", callee: "requireAdmin" },
   },
+};
+
+// Who may read each GET route of the API router, keyed like ROUTE_WRITE_GUARDS.
+// The table "who may read what" in ENGINEERING.md states the same routes and
+// roles; route-table.test.ts fails for a GET route missing here, for an entry
+// without a route and for a difference between the two. A team role list means
+// membership in the team is required. Which fields a role gets is written in
+// ENGINEERING.md.
+export type ReadRoles =
+  | "public"
+  | "any signed-in user"
+  | "instance admin"
+  | "OWNER, ADMIN"
+  | "OWNER, ADMIN, MEMBER, VIEWER";
+
+export const ROUTE_READ_ACCESS: Record<string, ReadRoles> = {
+  "GET /health": "public",
+  "GET /auth/settings": "public",
+  "GET /auth/me": "any signed-in user",
+  "GET /teams": "any signed-in user",
+  "GET /sources": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /logs": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /logs/:id": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /query/jobs/:id": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /logs/views": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /alerts/rules": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /alerts/incidents": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /alerts/incidents/:id/timeline": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /maintenance-windows": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /dashboards/overview": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /subscriptions": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /issues": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /issues/:id": "OWNER, ADMIN, MEMBER, VIEWER",
+  "GET /teams/:id/invites": "OWNER, ADMIN",
+  "GET /admin/users": "instance admin",
+  "GET /admin/teams": "instance admin",
+  "GET /admin/teams/:id/members": "instance admin",
+  "GET /admin/stats": "instance admin",
+  // The live tail: the header or a one-time ticket, membership re-checked on
+  // every heartbeat.
+  "GET /stream/logs": "OWNER, ADMIN, MEMBER, VIEWER",
 };

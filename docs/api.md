@@ -36,9 +36,9 @@ All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET
 | `POST` | `/alerts/rules/:id/mute`, `/alerts/rules/:id/unmute` | Mute and unmute a rule |
 | `GET`  | `/alerts/incidents`               | Alert incidents (list)            |
 | `POST` | `/alerts/incidents/:id/acknowledge`, `/resolve`, `/reopen` | Incident workflow |
-| `GET`  | `/alerts/incidents/:id/timeline`  | Incident event timeline (paginated, see Incident timeline pagination below) |
+| `GET`  | `/alerts/incidents/:id/timeline`  | Incident event timeline (paginated, see Incident timeline pagination below). An event's `user` carries the `email` for OWNER, ADMIN and MEMBER only |
 | `GET`  | `/dashboards/overview`            | Overview dashboard                |
-| `GET`  | `/issues`, `/issues/:id`          | Grouped errors (capped per team and expiring, see Issue volume limit and expiry below) |
+| `GET`  | `/issues`, `/issues/:id`          | Grouped errors (capped per team and expiring, see Issue volume limit and expiry below). The `assignee` carries the `email` for OWNER, ADMIN and MEMBER only; a VIEWER gets `id` and `name` |
 | `PUT`  | `/issues/:id`                     | Update an issue (status, assignment) |
 | `GET`, `POST` | `/subscriptions`           | Notification subscriptions (list; create, capped per user and team, see Subscription create limit below) |
 | `PUT`, `DELETE` | `/subscriptions/:id`     | Update, delete a subscription     |
@@ -52,6 +52,8 @@ All API endpoints live under `/api/v1`; the app also serves `GET /metrics`, `GET
 The `/admin/*` routes need the instance admin (global `ADMIN` user role, given to the `ADMIN_EMAIL` account at signup; team roles do not apply).
 
 There are two role systems: the instance role (`USER` or `ADMIN`) gates `/admin/*`, and the team role (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`) gates team-scoped routes.
+
+A `VIEWER` reads what a `MEMBER` reads, except that the persons in its answers (the `assignee` of an issue, the `user` of an incident timeline event) carry no `email` key. Source key hints and invites stay with OWNER and ADMIN. The read policy per route is a table in [ENGINEERING.md](../ENGINEERING.md#backend-who-may-read-what).
 
 ### Account answers
 
@@ -111,7 +113,7 @@ An incident is `OPEN`, `ACKNOWLEDGED` or `RESOLVED`. The actions only apply from
 
 Any other combination answers `409` with a message such as `Cannot acknowledge an incident that is RESOLVED; acknowledge applies to OPEN incidents`, and writes nothing (no status change, no timeline event). `409` is also the answer when another request changed the status between the check and the write. An unknown id answers `404`, and so does an incident of a team the caller does not belong to (same body), so the answer does not reveal whether an id exists. A member of the incident's team without write access (`VIEWER`) gets `403`.
 
-The by-id read routes follow the same rule: `GET /issues/:id`, `GET /alerts/incidents/:id/timeline` and `GET /query/jobs/:id` answer a caller who is not a member of the owning team with the `404` and the body they give for an unknown id (`Issue not found`, `Incident not found`, `Job not found`), and so does `DELETE /invites/:id` (`Invite not found`). A member of the invite's team who may not manage invites gets the same `404` and body (`Invite not found`), so the status does not reveal inside a team either whether an invite exists. If the membership lookup itself fails, the route answers `500`, never `403` or `404`.
+The by-id read routes follow the same rule: `GET /issues/:id`, `GET /alerts/incidents/:id/timeline` and `GET /query/jobs/:id` answer a caller who is not a member of the owning team with the `404` and the body they give for an unknown id (`Issue not found`, `Incident not found`, `Job not found`), and so does `DELETE /invites/:id` (`Invite not found`). A member of the invite's team who may not manage invites gets the same `404` and body (`Invite not found`), so the status does not reveal inside a team either whether an invite exists. If the membership lookup itself fails, the route answers `500`, never `403` or `404`. For a member, the role in the team of the issue or incident decides whether the person in the answer carries an `email` (not for a `VIEWER`).
 
 ### Alert rule create limit
 
@@ -119,7 +121,7 @@ The by-id read routes follow the same rule: `GET /issues/:id`, `GET /alerts/inci
 
 ### Incident timeline pagination
 
-`GET /alerts/incidents/:id/timeline` answers one page of the incident's events, ordered by `createdAt` then `id` ascending, as `{ "events": [...], "nextCursor": "..." }`. `limit` (query parameter) is 100 when absent; a given value is 1 to `MAX_PAGE_SIZE` (default 500, see [configuration.md](configuration.md)), and above that maximum the answer is `400 {"error":"limit exceeds maximum of 500"}` with the default maximum (the same message shape as the search limits) and a non-integer or non-positive `limit` answers `400 {"error":"limit must be a positive integer"}`. `nextCursor` is an opaque string (base64url of `<incidentId>:<createdAt>:<eventId>`), `null` on the last page; send it back as `?cursor=` to get the events after the last row of the page. A `cursor` answers `400 {"error":"Invalid cursor"}` before any query when it does not decode, when its incident id is not the requested incident (a cursor from another incident is refused, not a foreign keyset position), when its event id is empty, or when its timestamp is not the exact round-tripping UTC ISO form the server writes or lies outside the years 1970 to 9999 (an extended-year timestamp would reach the database and throw). Authz is unchanged: any member of the incident's team may read it (a `VIEWER` included), and a non-member gets the same `404` as for an unknown id.
+`GET /alerts/incidents/:id/timeline` answers one page of the incident's events, ordered by `createdAt` then `id` ascending, as `{ "events": [...], "nextCursor": "..." }`. `limit` (query parameter) is 100 when absent; a given value is 1 to `MAX_PAGE_SIZE` (default 500, see [configuration.md](configuration.md)), and above that maximum the answer is `400 {"error":"limit exceeds maximum of 500"}` with the default maximum (the same message shape as the search limits) and a non-integer or non-positive `limit` answers `400 {"error":"limit must be a positive integer"}`. `nextCursor` is an opaque string (base64url of `<incidentId>:<createdAt>:<eventId>`), `null` on the last page; send it back as `?cursor=` to get the events after the last row of the page. A `cursor` answers `400 {"error":"Invalid cursor"}` before any query when it does not decode, when its incident id is not the requested incident (a cursor from another incident is refused, not a foreign keyset position), when its event id is empty, or when its timestamp is not the exact round-tripping UTC ISO form the server writes or lies outside the years 1970 to 9999 (an extended-year timestamp would reach the database and throw). Any member of the incident's team may read it (a `VIEWER` included, without the `email` of an event's `user`), and a non-member gets the same `404` as for an unknown id.
 
 ### Sessions
 

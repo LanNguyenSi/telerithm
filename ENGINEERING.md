@@ -40,3 +40,37 @@ Team membership alone is not enough for a mutating route. The team role `VIEWER`
 - Threat model: the wrapper and the tests target accidental gaps, a route added without the wrapper or with work placed before the gate. Deliberately obfuscated registrations are a review concern, not something the tests promise to catch.
 - Outside this rule: invite management (`canManageInvites`, OWNER and ADMIN only), subscriptions (per user), the admin routes (`requireAdmin`), and the saved-view routes (`/logs/views`). Saved views are not read-only for a `VIEWER`: any member may create and edit private views. Team-wide state (`isShared: true`, `isDefault: true`, and changes to a view that is already shared or default) needs `canManageShared` (OWNER or ADMIN). [docs/okf/api-authz-and-team-scoping.md](docs/okf/api-authz-and-team-scoping.md) describes the saved-view rules in full.
 - Upgrading: `VIEWER` members of existing installations lose any write access they had before this rule. To check whether an instance has any, run `SELECT count(*) FROM "TeamMember" WHERE role = 'VIEWER'` against Postgres.
+
+## Backend: who may read what
+
+A team read needs membership in the team (`requireTeamRole`, or `requireResourceTeam` for the incident timeline); a non-member gets `403`, or on a by-id route the `404` of an unknown id. What a role gets within a route is narrowed by three allow lists in `router.ts`, so a role added later gets none of it until it is added on purpose: `canSeeSourceKeys` (key hints), `canManageInvites` (invites) and `canSeeMemberAddresses` (the `email` of another person). `ROUTE_READ_ACCESS` in `backend/tests/unit/route-guards.ts` classifies every `GET` route of the API router; `backend/tests/unit/route-table.test.ts` fails for an unclassified route, for an entry without a route and when the routes or roles of this table differ from it. The test does not check that a handler enforces its row.
+
+In the Roles column `public` needs no session, `any signed-in user` needs no team and `instance admin` is the global `ADMIN` user role.
+
+| Route | Roles | Sensitive fields |
+| ----- | ----- | ---------------- |
+| `GET /health` | public | Instance data: which dependency is down (`checks`) is answered only with `METRICS_TOKEN`. |
+| `GET /auth/settings` | public | Instance data: the registration mode. |
+| `GET /auth/me` | any signed-in user | The caller's own address and instance role. |
+| `GET /teams` | any signed-in user | The caller's own teams and team role. |
+| `GET /sources` | OWNER, ADMIN, MEMBER, VIEWER | Key hints: OWNER, ADMIN. No route returns a stored ingest key. |
+| `GET /logs` | OWNER, ADMIN, MEMBER, VIEWER | Log content. |
+| `GET /logs/:id` | OWNER, ADMIN, MEMBER, VIEWER | Log content. |
+| `GET /query/jobs/:id` | OWNER, ADMIN, MEMBER, VIEWER | Log content (facet, histogram and pattern results). |
+| `GET /logs/views` | OWNER, ADMIN, MEMBER, VIEWER | Shared views and the caller's own; a view names its owner by user id only. |
+| `GET /alerts/rules` | OWNER, ADMIN, MEMBER, VIEWER | None: a rule holds no notification target. |
+| `GET /alerts/incidents` | OWNER, ADMIN, MEMBER, VIEWER | None. |
+| `GET /alerts/incidents/:id/timeline` | OWNER, ADMIN, MEMBER, VIEWER | Member addresses (`email` of an event's `user`): OWNER, ADMIN, MEMBER. Comments are free text. |
+| `GET /maintenance-windows` | OWNER, ADMIN, MEMBER, VIEWER | None. |
+| `GET /dashboards/overview` | OWNER, ADMIN, MEMBER, VIEWER | Figures and service names derived from log content, recent incidents. |
+| `GET /subscriptions` | OWNER, ADMIN, MEMBER, VIEWER | Notification targets: the caller's own subscriptions only, with their `config`. |
+| `GET /issues` | OWNER, ADMIN, MEMBER, VIEWER | Member addresses (`email` of the `assignee`): OWNER, ADMIN, MEMBER. Titles come from log content. |
+| `GET /issues/:id` | OWNER, ADMIN, MEMBER, VIEWER | As `GET /issues`. |
+| `GET /teams/:id/invites` | OWNER, ADMIN | Invites, with the invitee's address; neither the token nor its hash. |
+| `GET /admin/users` | instance admin | Instance data: every user's address. |
+| `GET /admin/teams` | instance admin | Instance data: every team. |
+| `GET /admin/teams/:id/members` | instance admin | Member addresses of any team. |
+| `GET /admin/stats` | instance admin | Instance data: user, team and source counts. |
+| `GET /stream/logs` | OWNER, ADMIN, MEMBER, VIEWER | Log content, live. |
+
+Log content (the log, job and stream routes above, the reading `POST`s `/logs/*` and `/query/natural`, and what is derived from it) may hold anything a sender logged, addresses and secrets included; no role restriction redacts it. A member of any role sees the `config` of their own subscriptions (webhook URL, Slack or Teams hook URL, signing secret); no route returns another member's.

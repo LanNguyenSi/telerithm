@@ -1694,6 +1694,27 @@ export function canSeeSourceKeys(role: TeamRoleName): boolean {
   return role === "OWNER" || role === "ADMIN";
 }
 
+// Who may see the e-mail address of a person in a team read (the assignee of an
+// issue, the user of an incident timeline event): OWNER, ADMIN and MEMBER.
+// Written as an allow list so a role added later sees no address until someone
+// opts it in here. Every role that may read sees the person's id and name.
+function canSeeMemberAddresses(role: TeamRoleName): boolean {
+  return role === "OWNER" || role === "ADMIN" || role === "MEMBER";
+}
+
+// A person as the given role may see them: unchanged for a role that
+// canSeeMemberAddresses accepts, otherwise without the `email` key. Applied
+// where a response is built, so it holds whatever the query selected.
+function personFor<P extends { email: string }>(
+  person: P | null | undefined,
+  role: TeamRoleName,
+): P | Omit<P, "email"> | null | undefined {
+  if (!person || canSeeMemberAddresses(role)) return person;
+  const visible: Partial<P> = { ...person };
+  delete visible.email;
+  return visible as Omit<P, "email">;
+}
+
 // Who may delete a source or rotate its ingest key: OWNER and ADMIN only, the
 // same allow list as canSeeSourceKeys (rotating hands out a new credential,
 // deleting is irreversible). Kept as its own predicate so the two rules can
@@ -1731,8 +1752,9 @@ async function requireTeamWriteRole(
 // another team's resource by enumerating its id (cross-tenant IDOR; the bug
 // class fixed across four PRs on 2026-07-12: #97 invites, #98 incident
 // actions/timeline, #100 alert-rule mute/unmute, #101 maintenance-window
-// delete). Returns the teamId on success, or null once a 404/403 has already
-// been sent.
+// delete). Returns the teamId and the caller's role in that team on success
+// (the role decides which fields the handler may answer with), or null once a
+// 404/403 has already been sent.
 //
 // This is deliberately not a write gate: it checks membership only, so a
 // VIEWER passes. A mutating route cannot use it to skip the write rule,
@@ -1744,7 +1766,7 @@ async function requireTeamWriteRole(
 function requireResourceTeam(
   loadTeamId: (id: string) => Promise<string | null>,
   notFoundMessage: string,
-): (id: string, userId: string, res: Response) => Promise<string | null> {
+): (id: string, userId: string, res: Response) => Promise<{ teamId: string; role: TeamRoleName } | null> {
   return async (id, userId, res) => {
     const teamId = await loadTeamId(id);
     if (teamId === null) {
@@ -1753,7 +1775,7 @@ function requireResourceTeam(
     }
     const role = await requireTeamRole(userId, teamId, res, notFoundMessage);
     if (role === null) return null;
-    return teamId;
+    return { teamId, role };
   };
 }
 
@@ -1910,8 +1932,8 @@ apiRouter.get(
   asyncHandler(async (req, res) => {
     const userId = await requireAuth(req, res);
     if (userId === null) return;
-    const teamId = await requireIncidentTeam(String(req.params.id), userId, res);
-    if (teamId === null) return;
+    const access = await requireIncidentTeam(String(req.params.id), userId, res);
+    if (access === null) return;
     let limit = TIMELINE_DEFAULT_LIMIT;
     if (req.query.limit !== undefined) {
       const parsed = Number(req.query.limit);
@@ -1935,7 +1957,7 @@ apiRouter.get(
       }
       after = decoded;
     }
-    const { events, hasMore } = await alertService.getIncidentTimeline(String(req.params.id), teamId, {
+    const { events, hasMore } = await alertService.getIncidentTimeline(String(req.params.id), access.teamId, {
       limit,
       after,
     });
@@ -1944,7 +1966,10 @@ apiRouter.get(
       hasMore && last !== undefined
         ? encodeTimelineCursor(String(req.params.id), last.createdAt, last.id)
         : null;
-    res.json({ events, nextCursor });
+    res.json({
+      events: events.map((event) => ({ ...event, user: personFor(event.user, access.role) })),
+      nextCursor,
+    });
   }),
 );
 
@@ -2231,15 +2256,19 @@ apiRouter.get(
       return;
     }
     const { teamId, query, status, service, level, sortBy, sortDirection, limit, offset } = parsed.data;
-    if ((await requireTeamRole(userId, teamId, res)) === null) return;
-    const result = await issueService.list(
+    const role = await requireTeamRole(userId, teamId, res);
+    if (role === null) return;
+    const { issues, total } = await issueService.list(
       teamId,
       { query, status, service, level },
       { sortBy, sortDirection },
       limit,
       offset,
     );
-    res.json(result);
+    res.json({
+      issues: issues.map((issue) => ({ ...issue, assignee: personFor(issue.assignee, role) })),
+      total,
+    });
   }),
 );
 
@@ -2256,8 +2285,9 @@ apiRouter.get(
     // Scope by the issue's own team, not mere existence, otherwise any
     // authenticated user could read any issue by enumerating its id (IDOR).
     // A non-member gets the same 404 as for an unknown id.
-    if ((await requireTeamRole(userId, issue.teamId, res, "Issue not found")) === null) return;
-    res.json({ issue });
+    const role = await requireTeamRole(userId, issue.teamId, res, "Issue not found");
+    if (role === null) return;
+    res.json({ issue: { ...issue, assignee: personFor(issue.assignee, role) } });
   }),
 );
 
