@@ -8,6 +8,7 @@ import {
   MAX_FUTURE_SKEW_MS,
   addOriginalTimestamp,
   wellFormedEntry,
+  type ReadOutcome,
 } from "../parser/log-parser.js";
 import { IssueService, cutShortText } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
@@ -18,9 +19,11 @@ import { MAX_INGEST_BATCH } from "../validation/schemas.js";
 
 const log = createChildLogger("ingestion");
 
-// The schema cap on ingestSchema.logs bounds array elements; this error
-// reports a request whose parsed entry count exceeds MAX_INGEST_BATCH (a raw
-// string element can expand into many entries), so the router can answer 413.
+// The schema cap on ingestSchema.logs bounds array elements; this error reports a
+// request whose parsed outcomes exceed MAX_INGEST_BATCH. Outcomes, not entries: a
+// raw string element expands into any number of them (a leading "[" is read as a
+// JSON array) and an element of it that cannot be read is an outcome too, so the
+// array length bounds nothing. The router answers 413 for it.
 export class IngestBatchTooLargeError extends Error {
   constructor(readonly maxEntries: number) {
     super(`Too many log entries: an ingest request is capped at ${maxEntries} parsed entries`);
@@ -72,9 +75,12 @@ export class IngestContentRejectedError extends Error {
 }
 
 // One element of the request that could not be turned into a stored entry is
-// reported with its own text: the fixed text `wellFormedEntry` gives for a value
-// that cannot be written, and otherwise the message of whatever the reading of
-// that element gave. The element's own content is never part of it.
+// reported with the text of what the reading of that element gave: the fixed text
+// `wellFormedEntry` gives for a value that cannot be written, otherwise the
+// message of the error, and "Invalid log entry" for a thrown value that is no
+// error. Only one of those can carry the element's own text: a failed `JSON.parse`
+// quotes the first characters of what it was given, which is the reason an element
+// that stated `json` and does not parse reports.
 function notStoredText(error: unknown): string {
   return error instanceof Error ? error.message : "Invalid log entry";
 }
@@ -106,6 +112,26 @@ export class IngestionService {
     const accepted: LogEntry[] = [];
     const errors: Array<{ index: number; error: string }> = [];
 
+    // One outcome of a request element with the index of that element: the entry it
+    // gave, or what the reading of it gave.
+    type CountedOutcome = { index: number } & ReadOutcome;
+
+    // The one place an outcome is recorded, and so the one place they are counted:
+    // an entry and an element that could not be read weigh the same, because a line
+    // holding nothing but unreadable elements costs as much work as a line holding
+    // entries. Nothing else grows these two arrays, so no outcome is lost and none
+    // is reported outside the count. Past the cap the request is refused at once,
+    // before anything is written, emitted or tracked, and the count cannot grow
+    // again on the way out: the catch that reports a failure of an element gives
+    // this error right back rather than swallowing it.
+    const countOutcome = (outcome: CountedOutcome): void => {
+      if (outcome.entry !== undefined) accepted.push(outcome.entry);
+      else errors.push({ index: outcome.index, error: notStoredText(outcome.error) });
+      if (accepted.length + errors.length > MAX_INGEST_BATCH) {
+        throw new IngestBatchTooLargeError(MAX_INGEST_BATCH);
+      }
+    };
+
     // One receive time per batch, read before anything is parsed, and used for
     // the parser (which needs it to give an unreadable stamp a valid timestamp
     // and to pick an RFC 3164 line's year), for a structured entry that names
@@ -119,27 +145,29 @@ export class IngestionService {
         if (typeof item === "string") {
           // The stated format is handed on as it is: undefined tells the parser
           // to detect it, and only then a line that looks like JSON but is not
-          // becomes a plain line. One raw element can hold any number of entries
-          // (a line that parses as a JSON array), so the entries are repaired one
-          // by one: one of them whose text cannot be written rejects that entry
-          // alone, with the index of the element it came in, and its siblings of
-          // the same element are stored like every other entry of the batch.
-          // The parser reports an element it cannot read the same way.
-          const reject = (error: unknown): void => {
-            errors.push({ index, error: notStoredText(error) });
-          };
-          for (const entry of this.parser.parseRaw(
+          // becomes a plain line. One raw element holds any number of outcomes (a
+          // line that parses as a JSON array) and they arrive one by one, so the
+          // entries are repaired one by one: one whose text cannot be written
+          // rejects that entry alone, with the index of the element it came in, and
+          // its siblings of the same element are stored like every other entry of
+          // the batch. An element the parser could not read is the same kind of
+          // outcome, so both are counted at the one place, and the outcomes past the
+          // cap are never read.
+          for (const outcome of this.parser.parseRaw(
             item,
             payload.format,
             source.teamId,
             sourceId,
             receivedAt,
-            reject,
           )) {
+            if (outcome.entry === undefined) {
+              countOutcome({ index, error: outcome.error });
+              continue;
+            }
             try {
-              accepted.push(wellFormedEntry(entry));
+              countOutcome({ index, entry: wellFormedEntry(outcome.entry) });
             } catch (error) {
-              reject(error);
+              countOutcome({ index, error });
             }
           }
           return;
@@ -147,8 +175,9 @@ export class IngestionService {
 
         // The same repair as the raw route above, so both routes and every
         // format store the same well formed text.
-        accepted.push(
-          wellFormedEntry({
+        countOutcome({
+          index,
+          entry: wellFormedEntry({
             id: generateLogId(),
             teamId: source.teamId,
             sourceId,
@@ -159,20 +188,11 @@ export class IngestionService {
             message: item.message ?? "",
             fields: item.fields ?? {},
           }),
-        );
+        });
       } catch (error) {
-        errors.push({ index, error: notStoredText(error) });
+        countOutcome({ index, error });
       }
     });
-
-    // The schema bounds the array elements; bound the parsed entries here.
-    // A string element can expand into any number of entries (a leading "["
-    // is parsed as a JSON array), so a request inside the schema cap can
-    // still hold more than MAX_INGEST_BATCH entries. Reject the whole batch
-    // before anything is written or tracked.
-    if (accepted.length > MAX_INGEST_BATCH) {
-      throw new IngestBatchTooLargeError(MAX_INGEST_BATCH);
-    }
 
     // The ingest time window, in one pass over the accepted entries, after the
     // batch cap and before anything is written, emitted or tracked: an entry

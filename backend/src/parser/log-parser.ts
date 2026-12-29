@@ -215,6 +215,15 @@ function normalizeLevel(input?: string): LogLevel {
   return "info";
 }
 
+// One outcome of a request element: the entry the parser read out of it, or the
+// error of the element it could not read. Exactly one of the two is set, and
+// `LogParser.parseRaw` is the only channel outcomes travel over: an element can
+// therefore be neither dropped nor reported twice.
+export interface ReadOutcome {
+  entry?: LogEntry;
+  error?: unknown;
+}
+
 export class LogParser {
   detectFormat(sample: string): LogFormat {
     const trimmed = sample.trim();
@@ -232,81 +241,70 @@ export class LogParser {
 
   // `format` is the format the sender stated, or undefined when it stated none.
   // A stated format is never replaced by a detected one. For a stated json, text
-  // that does not parse throws and the caller rejects that entry; a line that
-  // does not match a stated syslog format is stored as a plain line. Without a stated format the format is
-  // detected, and a line that only looks like JSON (it starts with `{` or `[`)
-  // but does not parse is stored as a plain line: the fallback covers the
-  // `JSON.parse` call alone, so a failure while the parsed value is mapped to
-  // entries stays a failure and is never read as a plain line. The line was
-  // refused alone before, so an unpaired surrogate in it (a forwarder's cut can
-  // leave one) is replaced: it must not cost the other lines of the batch. Every
-  // other text the line yields (a JSON line's message, service, host and fields,
-  // a syslog line's host, app name and message) is repaired by `wellFormedEntry`,
-  // which `IngestionService.ingest` calls on every entry it accepts, whichever
-  // format the line came in. One JSON line can hold several entries (an array):
-  // with `onRejected`, an element that cannot be read as an entry is handed to it
-  // and its siblings are still returned; without it the first one throws.
-  parseRaw(
+  // that does not parse throws, and that throw is the one outcome of the request
+  // element. A line that does not match a stated syslog format is stored as a
+  // plain line. Without a stated format the format is detected, and a line that
+  // only looks like JSON (it starts with `{` or `[`) but does not parse is stored
+  // as a plain line: the fallback covers the `JSON.parse` call alone, so an
+  // element the mapping cannot read is never read as a plain line. Every text the
+  // line yields (a JSON line's message, service, host and fields, a syslog line's
+  // host, app name and message) is repaired by `wellFormedEntry`, which
+  // `IngestionService.ingest` calls on every entry it accepts, whichever format
+  // the line came in; the plain fallback repairs its text itself, because what the
+  // parser hands out is already text.
+  //
+  // The outcomes come out here one after another and lazily: the elements of a
+  // JSON array are mapped only as far as the caller reads, so a caller that stops
+  // at its own limit never maps the rest of the line.
+  *parseRaw(
     raw: string,
     format: LogFormat | undefined,
     teamId: string,
     sourceId: string,
     receivedAt: Date,
-    onRejected?: (error: unknown) => void,
-  ): LogEntry[] {
-    if (format !== undefined) {
-      return this.parseAs(format, raw, teamId, sourceId, receivedAt, onRejected);
-    }
-    const detected = this.detectFormat(raw);
-    if (detected !== "json") {
-      return this.parseAs(detected, raw, teamId, sourceId, receivedAt, onRejected);
+  ): Generator<ReadOutcome> {
+    const reading = format ?? this.detectFormat(raw);
+    if (reading !== "json") {
+      yield { entry: this.parseText(reading, raw, teamId, sourceId, receivedAt) };
+      return;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
-    } catch {
-      return [this.parsePlain(wellFormed(raw), teamId, sourceId, receivedAt)];
+    } catch (error) {
+      if (format === "json") throw error;
+      yield { entry: this.parsePlain(wellFormed(raw), teamId, sourceId, receivedAt) };
+      return;
     }
-    return this.entriesFromJson(parsed, teamId, sourceId, receivedAt, onRejected);
+    for (const element of Array.isArray(parsed) ? parsed : [parsed]) {
+      yield this.readOne(element, teamId, sourceId, receivedAt);
+    }
   }
 
-  private parseAs(
+  // The element's failure is carried as the error of its outcome, so an element
+  // is never reported anywhere else and never silently dropped.
+  private readOne(element: unknown, teamId: string, sourceId: string, receivedAt: Date): ReadOutcome {
+    try {
+      return { entry: this.entryFromJson(element, teamId, sourceId, receivedAt) };
+    } catch (error) {
+      return { error };
+    }
+  }
+
+  private parseText(
     format: LogFormat,
     raw: string,
     teamId: string,
     sourceId: string,
     receivedAt: Date,
-    onRejected?: (error: unknown) => void,
-  ): LogEntry[] {
-    if (format === "json") {
-      return this.entriesFromJson(JSON.parse(raw), teamId, sourceId, receivedAt, onRejected);
-    }
+  ): LogEntry {
     if (format === "syslog_rfc3164") {
-      return [this.parseRfc3164(raw, teamId, sourceId, receivedAt)];
+      return this.parseRfc3164(raw, teamId, sourceId, receivedAt);
     }
     if (format === "syslog_rfc5424") {
-      return [this.parseRfc5424(raw, teamId, sourceId, receivedAt)];
+      return this.parseRfc5424(raw, teamId, sourceId, receivedAt);
     }
-    return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
-  }
-
-  private entriesFromJson(
-    parsed: unknown,
-    teamId: string,
-    sourceId: string,
-    receivedAt: Date,
-    onRejected?: (error: unknown) => void,
-  ): LogEntry[] {
-    const items = Array.isArray(parsed) ? parsed : [parsed];
-    return items.flatMap((entry) => {
-      try {
-        return [this.entryFromJson(entry, teamId, sourceId, receivedAt)];
-      } catch (error) {
-        if (onRejected === undefined) throw error;
-        onRejected(error);
-        return [];
-      }
-    });
+    return this.parsePlain(raw, teamId, sourceId, receivedAt);
   }
 
   private entryFromJson(entry: unknown, teamId: string, sourceId: string, receivedAt: Date): LogEntry {

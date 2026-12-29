@@ -74,6 +74,22 @@ vi.mock("../../src/metrics/index.js", () => ({
   ingestLogsTotal: { inc: mockIngestLogsInc },
 }));
 
+// One test below needs to know how many entries the parser really built: both the
+// parser and the service call `generateLogId` once per entry, so the real module is
+// kept behind a spy that only counts. Nothing about the reading changes.
+const { mockGenerateLogId } = vi.hoisted(() => ({ mockGenerateLogId: vi.fn() }));
+
+vi.mock("../../src/utils/id.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/utils/id.js")>();
+  return {
+    ...actual,
+    generateLogId: () => {
+      mockGenerateLogId();
+      return actual.generateLogId();
+    },
+  };
+});
+
 import {
   IngestionService,
   IngestBatchTooLargeError,
@@ -379,6 +395,99 @@ describe("IngestionService.ingest", () => {
     expect(mockIngestLogsInc).toHaveBeenCalledWith(MAX_INGEST_BATCH);
   });
 
+  // A raw element holds any number of outcomes and the request's outcomes are
+  // counted at one place, so an element that could not be read weighs the same as
+  // an entry: a line of nothing but unreadable elements costs the same work as a
+  // line of entries and fills the cap the same way. Each row is one side of the
+  // bound, with both kinds of outcome spread over several request elements. Catches:
+  // a count of accepted entries only (the refused row would be answered 202 with
+  // 998 stored), a count of rejected elements only, a check moved after the write,
+  // and a refusal that writes or tracks what it read before it stopped.
+  it.each([
+    { name: "exactly the cap", good: MAX_INGEST_BATCH - 3, bad: 3, refused: false },
+    { name: "one past the cap", good: MAX_INGEST_BATCH - 2, bad: 3, refused: true },
+  ])(
+    "answers a batch of $name mixed outcomes, refused past the cap and stored up to it",
+    async ({ good, bad, refused }) => {
+      const logs: IngestRequestPayload["logs"] = [
+        JSON.stringify(Array.from({ length: good }, (_, i) => ({ message: `line ${i}` }))),
+        ...Array.from({ length: bad }, () => "[null]"),
+      ];
+
+      if (refused) {
+        await expect(service.ingest(SOURCE_ID, { logs })).rejects.toThrow(IngestBatchTooLargeError);
+        await flushChain();
+        expect(mockLogRepoInsert).not.toHaveBeenCalled();
+        expect(mockCacheDelete).not.toHaveBeenCalled();
+        expect(mockTrackErrors).not.toHaveBeenCalled();
+        expect(mockIngestBatchInc).not.toHaveBeenCalled();
+        return;
+      }
+
+      const result = await service.ingest(SOURCE_ID, { logs });
+
+      expect(result).toMatchObject({ accepted: good, rejected: bad });
+      expect(result.errors.map((item) => item.index)).toEqual([1, 2, 3]);
+      expect(mockLogRepoInsert.mock.calls[0][0]).toHaveLength(good);
+    },
+  );
+
+  // A single line of nothing but unreadable elements is refused by the same count,
+  // not answered with one error per element: before this count it gave two million
+  // errors, a 150 MB answer and seconds of a blocked event loop.
+  it("refuses one line holding far more unreadable elements than the cap, writing nothing", async () => {
+    const line = `[${Array.from({ length: MAX_INGEST_BATCH * 4 }, () => "null").join(",")}]`;
+
+    await expect(service.ingest(SOURCE_ID, { logs: [line] })).rejects.toThrow(IngestBatchTooLargeError);
+    await flushChain();
+
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
+    expect(mockCacheDelete).not.toHaveBeenCalled();
+    expect(mockTrackErrors).not.toHaveBeenCalled();
+    expect(mockIngestBatchInc).not.toHaveBeenCalled();
+    expect(mockIngestLogsInc).not.toHaveBeenCalled();
+  });
+
+  // Laziness, proven by behaviour: the elements past the outcome that broke the cap
+  // are never read. `generateLogId` is called once per entry the parser builds, so
+  // its count is how many of this line's 40000 elements were mapped. Catches a
+  // parser that maps the whole line before the first outcome is counted, and a
+  // service that reads every outcome before it looks at the count.
+  it("refuses a line far above the cap without mapping its elements past the cap", async () => {
+    const line = JSON.stringify(
+      Array.from({ length: MAX_INGEST_BATCH * 40 }, (_, i) => ({ message: `line ${i}` })),
+    );
+
+    await expect(service.ingest(SOURCE_ID, { logs: [line] })).rejects.toThrow(IngestBatchTooLargeError);
+
+    expect(mockGenerateLogId).toHaveBeenCalledTimes(MAX_INGEST_BATCH + 1);
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
+  });
+
+  // The count is what refuses the request, so an outcome recorded by the catch that
+  // reports an element's failure counts with the rest: here it is the entry whose
+  // value cannot be written that breaks the cap, and the request is refused rather
+  // than answered with the 1000 entries that came before it. Catches that catch
+  // reporting a failure outside the count, which would store 1000 entries and
+  // answer 202 for a request over the cap.
+  it("refuses a request that reaches the cap on an entry whose field value cannot be written", async () => {
+    const refersToItself: Record<string, unknown> = {};
+    refersToItself.self = refersToItself;
+    const logs: IngestRequestPayload["logs"] = [
+      JSON.stringify(Array.from({ length: MAX_INGEST_BATCH }, (_, i) => ({ message: `line ${i}` }))),
+      {
+        message: "bad secret payload",
+        fields: { bad: refersToItself } as unknown as LogEntry["fields"],
+      },
+    ];
+
+    await expect(service.ingest(SOURCE_ID, { logs })).rejects.toThrow(IngestBatchTooLargeError);
+    await flushChain();
+
+    expect(mockLogRepoInsert).not.toHaveBeenCalled();
+    expect(mockTrackErrors).not.toHaveBeenCalled();
+  });
+
   it("propagates the error when the source lookup itself fails, instead of reporting a missing source", async () => {
     // A database failure on the lookup is not a missing source: the router
     // must see the failure (a 503), not SourceNotFoundError (a 404).
@@ -564,6 +673,21 @@ describe("IngestionService.ingest lines that only look like JSON", () => {
     expect(result).toMatchObject({ accepted: 0, rejected: 1 });
     expect(result.errors).toEqual([{ index: 0, error: expect.any(String) }]);
     expect(mockLogRepoInsert).not.toHaveBeenCalled();
+  });
+
+  // A line stating `json` that holds one readable and one unreadable element keeps
+  // the readable one: the failure of an element is that element's own outcome, so
+  // the line is neither refused whole (the readable entry would be lost) nor read
+  // as a plain line (which would store the whole line as one entry).
+  it("stores the readable element of a stated json line that holds an unreadable element", async () => {
+    const result = await service.ingest(SOURCE_ID, {
+      logs: ['[{"message":"kept"},null]'],
+      format: "json",
+    });
+
+    expect(result).toMatchObject({ accepted: 1, rejected: 1 });
+    expect(result.errors).toEqual([{ index: 0, error: expect.any(String) }]);
+    expect(stored().map((entry) => entry.message)).toEqual(["kept"]);
   });
 });
 
@@ -1399,8 +1523,10 @@ describe("IngestionService.ingest field values that are no text", () => {
   selfReferencing.self = selfReferencing;
 
   // A value `DEPTH` objects deep: `JSON.parse` reads it, the repair runs out of
-  // stack walking it.
-  const DEPTH = 2000;
+  // stack walking it. The depth is far above the level where the repair stops
+  // (about 1500, and the exact number depends on the stack the server runs with),
+  // so the row means the same thing on any Node build and at any warm-up.
+  const DEPTH = 50000;
   const deepValue = `${'{"n":'.repeat(DEPTH)}{"v":1}${"}".repeat(DEPTH)}`;
   const deepLine = `{"message":"bad secret payload","fields":{"bad":${deepValue}}}`;
 
