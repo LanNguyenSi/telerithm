@@ -271,6 +271,7 @@ function auditApp(app: express.Express, config: AuditConfig): string[] {
       entry.chain[0].mount === config.apiMount;
     if (SAFE_METHODS.has(method)) {
       if (!inApiRouter) continue;
+      if (runtimeReadKeys.has(key)) violations.push(`${key} is registered more than once`);
       runtimeReadKeys.add(key);
       if (!config.reads[key]) violations.push(`unclassified read route ${key}`);
       continue;
@@ -749,6 +750,14 @@ describe("controls: each escape a spelling-based scan misses is reported at runt
     expect(auditApp(built.app, controlConfig(built))).toEqual([
       "POST /logs/search is registered more than once",
     ]);
+  });
+
+  it("the same read route registered twice", () => {
+    const [read] = Object.keys(CONTROL_READS);
+    const built = build(({ apiRouter }) => {
+      apiRouter.get(read.replace("GET ", ""), noop);
+    });
+    expect(auditApp(built.app, controlConfig(built))).toEqual([`${read} is registered more than once`]);
   });
 
   it("a classification whose route is gone", () => {
