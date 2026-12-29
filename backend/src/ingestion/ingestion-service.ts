@@ -3,7 +3,13 @@ import { ClickHouseError } from "@clickhouse/client";
 import type { IngestRequestPayload, IngestResponse, LogEntry } from "../types/domain.js";
 import { LogRepository } from "../repositories/log-repository.js";
 import { TeamService } from "../services/team/team-service.js";
-import { LogParser, MAX_FUTURE_SKEW_MS, addOriginalTimestamp } from "../parser/log-parser.js";
+import {
+  LogParser,
+  MAX_FUTURE_SKEW_MS,
+  addOriginalTimestamp,
+  wellFormedEntry,
+  type ReadOutcome,
+} from "../parser/log-parser.js";
 import { IssueService, cutShortText } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
 import { createChildLogger } from "../logger.js";
@@ -13,9 +19,11 @@ import { MAX_INGEST_BATCH } from "../validation/schemas.js";
 
 const log = createChildLogger("ingestion");
 
-// The schema cap on ingestSchema.logs bounds array elements; this error
-// reports a request whose parsed entry count exceeds MAX_INGEST_BATCH (a raw
-// string element can expand into many entries), so the router can answer 413.
+// The schema cap on ingestSchema.logs bounds array elements; this error reports a
+// request whose parsed outcomes exceed MAX_INGEST_BATCH. Outcomes, not entries: a
+// raw string element expands into any number of them (a leading "[" is read as a
+// JSON array) and an element of it that cannot be read is an outcome too, so the
+// array length bounds nothing. The router answers 413 for it.
 export class IngestBatchTooLargeError extends Error {
   constructor(readonly maxEntries: number) {
     super(`Too many log entries: an ingest request is capped at ${maxEntries} parsed entries`);
@@ -37,12 +45,19 @@ export class SourceNotFoundError extends Error {
 // never be stored, so the router answers 400 and a forwarder that retries only
 // 429/503 drops the batch instead of resending bytes the server always rejects
 // (a retry that never succeeds blocks the shipper's queue). The names, as
-// ClickHouse's errorCodeToName gives them: 25 CANNOT_PARSE_ESCAPE_SEQUENCE
-// (an unpaired surrogate), 26 CANNOT_PARSE_QUOTED_STRING, 27
-// CANNOT_PARSE_INPUT_ASSERTION_FAILED (an array as `fields`), 38
+// ClickHouse's errorCodeToName gives them: 25 CANNOT_PARSE_ESCAPE_SEQUENCE, 26
+// CANNOT_PARSE_QUOTED_STRING, 27 CANNOT_PARSE_INPUT_ASSERTION_FAILED, 38
 // CANNOT_PARSE_DATE, 41 CANNOT_PARSE_DATETIME, 72 CANNOT_PARSE_NUMBER, 117
 // INCORRECT_DATA. 252 TOO_MANY_PARTS is not here on purpose: the server also
 // raises it under write pressure, so it stays a 503 the shipper retries.
+// The two causes an ingest request used to reach the insert with are gone: an
+// unpaired surrogate is replaced by U+FFFD (the cause behind code 25, a broken
+// escape sequence), and a `fields` value that is no string is written as its JSON
+// text (the cause behind code 27 was a `fields` that is a JSON array), by
+// `wellFormedEntry`, at the two places an entry is accepted, before the batch is
+// inserted. The codes stay mapped: whatever else arrives under one of them is
+// content the store reads the same way every time, so the answer must still be a
+// 400 no forwarder retries.
 const CLICKHOUSE_CONTENT_REJECT_CODES = new Set(["25", "26", "27", "38", "41", "72", "117"]);
 
 // The insert failed with a ClickHouse content rejection. It carries only the
@@ -57,6 +72,17 @@ export class IngestContentRejectedError extends Error {
     super("Log batch content rejected by storage");
     this.name = "IngestContentRejectedError";
   }
+}
+
+// One element of the request that could not be turned into a stored entry is
+// reported with the text of what the reading of that element gave: the fixed text
+// `wellFormedEntry` gives for a value that cannot be written, otherwise the
+// message of the error, and "Invalid log entry" for a thrown value that is no
+// error. Only one of those can carry the element's own text: a failed `JSON.parse`
+// quotes the first characters of what it was given, which is the reason an element
+// that stated `json` and does not parse reports.
+function notStoredText(error: unknown): string {
+  return error instanceof Error ? error.message : "Invalid log entry";
 }
 
 // The past edge of the ingest time window. An entry further back than this at
@@ -86,6 +112,26 @@ export class IngestionService {
     const accepted: LogEntry[] = [];
     const errors: Array<{ index: number; error: string }> = [];
 
+    // One outcome of a request element with the index of that element: the entry it
+    // gave, or what the reading of it gave.
+    type CountedOutcome = { index: number } & ReadOutcome;
+
+    // The one place an outcome is recorded, and so the one place they are counted:
+    // an entry and an element that could not be read weigh the same, because a line
+    // holding nothing but unreadable elements costs as much work as a line holding
+    // entries. Nothing else grows these two arrays, so no outcome is lost and none
+    // is reported outside the count. Past the cap the request is refused at once,
+    // before anything is written, emitted or tracked, and the count cannot grow
+    // again on the way out: the catch that reports a failure of an element gives
+    // this error right back rather than swallowing it.
+    const countOutcome = (outcome: CountedOutcome): void => {
+      if (outcome.entry !== undefined) accepted.push(outcome.entry);
+      else errors.push({ index: outcome.index, error: notStoredText(outcome.error) });
+      if (accepted.length + errors.length > MAX_INGEST_BATCH) {
+        throw new IngestBatchTooLargeError(MAX_INGEST_BATCH);
+      }
+    };
+
     // One receive time per batch, read before anything is parsed, and used for
     // the parser (which needs it to give an unreadable stamp a valid timestamp
     // and to pick an RFC 3164 line's year), for a structured entry that names
@@ -99,38 +145,54 @@ export class IngestionService {
         if (typeof item === "string") {
           // The stated format is handed on as it is: undefined tells the parser
           // to detect it, and only then a line that looks like JSON but is not
-          // becomes a plain line.
-          accepted.push(...this.parser.parseRaw(item, payload.format, source.teamId, sourceId, receivedAt));
+          // becomes a plain line. One raw element holds any number of outcomes (a
+          // line that parses as a JSON array) and they arrive one by one, so the
+          // entries are repaired one by one: one whose text cannot be written
+          // rejects that entry alone, with the index of the element it came in, and
+          // its siblings of the same element are stored like every other entry of
+          // the batch. An element the parser could not read is the same kind of
+          // outcome, so both are counted at the one place, and the outcomes past the
+          // cap are never read.
+          for (const outcome of this.parser.parseRaw(
+            item,
+            payload.format,
+            source.teamId,
+            sourceId,
+            receivedAt,
+          )) {
+            if (outcome.entry === undefined) {
+              countOutcome({ index, error: outcome.error });
+              continue;
+            }
+            try {
+              countOutcome({ index, entry: wellFormedEntry(outcome.entry) });
+            } catch (error) {
+              countOutcome({ index, error });
+            }
+          }
           return;
         }
 
-        accepted.push({
-          id: generateLogId(),
-          teamId: source.teamId,
-          sourceId,
-          timestamp: item.timestamp ?? receiveTime,
-          level: item.level ?? "info",
-          service: item.service ?? source.name,
-          host: item.host ?? "unknown",
-          message: item.message ?? "",
-          fields: item.fields ?? {},
+        // The same repair as the raw route above, so both routes and every
+        // format store the same well formed text.
+        countOutcome({
+          index,
+          entry: wellFormedEntry({
+            id: generateLogId(),
+            teamId: source.teamId,
+            sourceId,
+            timestamp: item.timestamp ?? receiveTime,
+            level: item.level ?? "info",
+            service: item.service ?? source.name,
+            host: item.host ?? "unknown",
+            message: item.message ?? "",
+            fields: item.fields ?? {},
+          }),
         });
       } catch (error) {
-        errors.push({
-          index,
-          error: error instanceof Error ? error.message : "Invalid log entry",
-        });
+        countOutcome({ index, error });
       }
     });
-
-    // The schema bounds the array elements; bound the parsed entries here.
-    // A string element can expand into any number of entries (a leading "["
-    // is parsed as a JSON array), so a request inside the schema cap can
-    // still hold more than MAX_INGEST_BATCH entries. Reject the whole batch
-    // before anything is written or tracked.
-    if (accepted.length > MAX_INGEST_BATCH) {
-      throw new IngestBatchTooLargeError(MAX_INGEST_BATCH);
-    }
 
     // The ingest time window, in one pass over the accepted entries, after the
     // batch cap and before anything is written, emitted or tracked: an entry
@@ -139,11 +201,12 @@ export class IngestionService {
     // time, and the instant it carried goes to `fields.original_timestamp` as
     // an ISO string. Every timestamp that reaches here is a valid ISO instant
     // (the parser never hands on unreadable text), so this pass only compares
-    // instants. A field of that name the sender sent is kept as sent, and a
-    // `fields` that is not a plain object (a JSON array, which storage already
-    // refuses for its own reason) is left as it is, so nothing here turns an
-    // accepted entry into a new failure. A replaced entry stays accepted and
-    // adds nothing to `errors`. The caller's own `fields` object is never
+    // instants. A field of that name the sender sent is kept as sent, and every
+    // `fields` that reaches here is a plain object already (the repair at the two
+    // places above turned an array into JSON text under
+    // `fields.original_fields`), so nothing here turns an accepted entry into a
+    // new failure. A replaced entry stays accepted and adds nothing to `errors`.
+    // The caller's own `fields` object is never
     // written to: the entry gets a copy with the one key added. The same pass
     // also bounds the `service` and `host` of every entry at
     // SHORT_TEXT_MAX_CHARS characters (cut without splitting a surrogate pair)

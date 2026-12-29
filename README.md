@@ -14,8 +14,8 @@ Telerithm turns plain-language questions into structured queries over your logs.
 - Real-time SSE log streaming, Today view, log detail with surrounding context
 - Saved views, faceted search, histograms, automatic pattern clustering
 - Log ingestion over HTTP: structured JSON entries or raw JSON, syslog (RFC 5424/3164) and plain-text lines, with reference shippers for Docker container logs
-- Alert incidents (acknowledge, resolve, reopen, timeline), alert rules (create, edit, enable or disable, delete, mute and unmute), log source creation in Settings, maintenance windows, and notification channels for Webhook, Slack and Microsoft Teams
-- Error grouping with fingerprinting and an assignment workflow
+- Alert incidents (acknowledge, resolve, reopen and the timeline are reachable through the API only, no web control), alert rules (create, edit, enable or disable and delete in the web interface; mute and unmute through the API only), log source creation in Settings, maintenance windows (through the API only, no web control), and notification channels for Webhook, Slack and Microsoft Teams
+- Error grouping with fingerprinting, and an assignment workflow that is reachable through the API only (the web interface neither shows nor sets an assignee)
 - Team management with RBAC (Owner, Admin, Member, Viewer), invites, and an admin API; single-tenant by default, optional multi-tenant via config flag
 - Prometheus metrics endpoint (`/metrics`) covering HTTP, ingest, alert, SSE, and NLQ stats, behind the `METRICS_TOKEN` bearer token (unset: endpoint disabled)
 

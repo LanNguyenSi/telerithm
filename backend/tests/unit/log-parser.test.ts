@@ -1,6 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LogParser } from "../../src/parser/log-parser.js";
-import type { LogFormat } from "../../src/types/domain.js";
+import type { LogEntry, LogFormat } from "../../src/types/domain.js";
+
+// `parseRaw` hands the outcomes of one request element out one after another and
+// lazily: an entry, or the error of the element it could not read. A test that
+// reads a whole line collects the entries here; an element that could not be read
+// gives its error back, which is what the rows that expect a failure assert. The
+// rows that pin the one channel itself iterate `parseRaw` directly.
+function entriesOf(
+  parser: LogParser,
+  raw: string,
+  format: LogFormat | undefined,
+  teamId: string,
+  sourceId: string,
+  receivedAt: Date,
+): LogEntry[] {
+  const entries: LogEntry[] = [];
+  for (const outcome of parser.parseRaw(raw, format, teamId, sourceId, receivedAt)) {
+    if (outcome.entry !== undefined) entries.push(outcome.entry);
+    else throw outcome.error;
+  }
+  return entries;
+}
 
 describe("LogParser", () => {
   const parser = new LogParser();
@@ -31,7 +52,7 @@ describe("LogParser", () => {
 
   describe("parseRaw", () => {
     it("parses plain logs with error level detection", () => {
-      const [entry] = parser.parseRaw("payment error timeout", "plain", "team-1", "source-1", new Date());
+      const [entry] = entriesOf(parser, "payment error timeout", "plain", "team-1", "source-1", new Date());
       expect(entry.teamId).toBe("team-1");
       expect(entry.sourceId).toBe("source-1");
       expect(entry.level).toBe("error");
@@ -39,12 +60,12 @@ describe("LogParser", () => {
     });
 
     it("parses plain logs with warn level detection", () => {
-      const [entry] = parser.parseRaw("warning: disk space low", "plain", "t1", "s1", new Date());
+      const [entry] = entriesOf(parser, "warning: disk space low", "plain", "t1", "s1", new Date());
       expect(entry.level).toBe("warn");
     });
 
     it("parses plain logs defaulting to info", () => {
-      const [entry] = parser.parseRaw("user logged in successfully", "plain", "t1", "s1", new Date());
+      const [entry] = entriesOf(parser, "user logged in successfully", "plain", "t1", "s1", new Date());
       expect(entry.level).toBe("info");
     });
 
@@ -55,7 +76,7 @@ describe("LogParser", () => {
         service: "api",
         host: "web-1",
       });
-      const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+      const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
       expect(entry.level).toBe("error");
       expect(entry.service).toBe("api");
       expect(entry.host).toBe("web-1");
@@ -67,14 +88,14 @@ describe("LogParser", () => {
         { message: "first", level: "info" },
         { message: "second", level: "warn" },
       ]);
-      const entries = parser.parseRaw(json, "json", "t1", "s1", new Date());
+      const entries = entriesOf(parser, json, "json", "t1", "s1", new Date());
       expect(entries).toHaveLength(2);
       expect(entries[0].message).toBe("first");
       expect(entries[1].level).toBe("warn");
     });
 
     it("generates unique IDs for each entry", () => {
-      const entries = parser.parseRaw(
+      const entries = entriesOf(parser,
         JSON.stringify([{ message: "a" }, { message: "b" }]),
         "json",
         "t1",
@@ -91,7 +112,7 @@ describe("LogParser — parseRaw syslog formats", () => {
 
   it("parses RFC3164 syslog entry", () => {
     const raw = "<34>Oct 11 22:14:15 mymachine su: pam_unix: session opened for user root";
-    const [entry] = parser.parseRaw(raw, "syslog_rfc3164", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, raw, "syslog_rfc3164", "t1", "s1", new Date());
     expect(entry.host).toBe("mymachine");
     expect(entry.service).toBe("su");
     expect(entry.message).toBe("pam_unix: session opened for user root");
@@ -102,7 +123,7 @@ describe("LogParser — parseRaw syslog formats", () => {
   it("parses RFC5424 syslog entry", () => {
     const raw =
       "<165>1 2003-10-11T22:14:15.003Z mymachine evntslog - ID47 - BOMAn application event log entry";
-    const [entry] = parser.parseRaw(raw, "syslog_rfc5424", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, raw, "syslog_rfc5424", "t1", "s1", new Date());
     expect(entry.host).toBe("mymachine");
     expect(entry.service).toBe("evntslog");
     expect(entry.teamId).toBe("t1");
@@ -110,14 +131,14 @@ describe("LogParser — parseRaw syslog formats", () => {
 
   it("falls back to parsePlain for malformed RFC3164", () => {
     const raw = "not a valid rfc3164 message";
-    const [entry] = parser.parseRaw(raw, "syslog_rfc3164", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, raw, "syslog_rfc3164", "t1", "s1", new Date());
     expect(entry.message).toBe(raw);
     expect(entry.service).toBe("unknown");
   });
 
   it("falls back to parsePlain for malformed RFC5424", () => {
     const raw = "not a valid rfc5424 message";
-    const [entry] = parser.parseRaw(raw, "syslog_rfc5424", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, raw, "syslog_rfc5424", "t1", "s1", new Date());
     expect(entry.message).toBe(raw);
     expect(entry.service).toBe("unknown");
   });
@@ -190,7 +211,7 @@ describe("LogParser: parseRaw with a stated or an unstated format", () => {
       levels: ["info"],
     },
   ])("with no stated format, $name", ({ raw, messages, levels }) => {
-    const entries = parser.parseRaw(raw, undefined, "t1", "s1", RECEIVED);
+    const entries = entriesOf(parser, raw, undefined, "t1", "s1", RECEIVED);
     expect(entries.map((entry) => entry.message)).toEqual(messages);
     expect(entries.map((entry) => entry.level)).toEqual(levels);
   });
@@ -203,22 +224,37 @@ describe("LogParser: parseRaw with a stated or an unstated format", () => {
     "reads a JSON line as one plain line when %s is stated",
     (format) => {
       const raw = '{"message":"a","level":"warn"}';
-      expect(parser.parseRaw(raw, format, "t1", "s1", RECEIVED).map((entry) => entry.message)).toEqual([raw]);
+      expect(entriesOf(parser, raw, format, "t1", "s1", RECEIVED).map((entry) => entry.message)).toEqual([raw]);
     },
   );
 
   // Only a failed `JSON.parse` falls back to the plain line, so a stated format
-  // stays as strict as it was and an entry the mapping cannot read stays
-  // rejected: `[null]` parses as JSON, and reading the entry is what fails.
-  // Catches: a catch that widened around the mapping (every row here would
-  // become a stored plain line), and a stated format given the fallback too.
+  // stays as strict as it was: text that parses under a stated `json` is read as
+  // JSON, and text that does not is the caller's failure for that element.
+  // Catches: a fallback given to a stated format too, and a catch that widened
+  // around the parse so the failure of the element became a stored plain line.
   it.each([
     { name: "a stated json format that does not parse", raw: "[notice] server started", format: "json" as LogFormat },
     { name: "a stated json format holding a broken object", raw: "{ not json", format: "json" as LogFormat },
-    { name: "an unstated format whose JSON element the mapping cannot read", raw: "[null]", format: undefined },
-    { name: "a stated json format whose element the mapping cannot read", raw: "[null]", format: "json" as LogFormat },
   ])("throws for $name", ({ raw, format }) => {
-    expect(() => parser.parseRaw(raw, format, "t1", "s1", RECEIVED)).toThrow();
+    expect(() => entriesOf(parser, raw, format, "t1", "s1", RECEIVED)).toThrow();
+  });
+
+  // An element of a line that parses as JSON but cannot be read as an entry gives
+  // one outcome whose error is set, on the same channel as the entries and with no
+  // exception the caller could miss: `[null]` parses, and reading the entry out of
+  // it is what fails, stated or not. Catches: the per-element catch gone (the row
+  // throws instead of reporting an outcome), that catch reporting the element twice
+  // or dropping it, and the fallback reading such a line as a plain line.
+  it.each([
+    { name: "no stated format", raw: "[null]", format: undefined },
+    { name: "a stated json format", raw: "[null]", format: "json" as LogFormat },
+  ])("gives one error outcome and no entry for $name", ({ raw, format }) => {
+    const outcomes = [...parser.parseRaw(raw, format, "t1", "s1", RECEIVED)];
+
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0].entry).toBeUndefined();
+    expect(outcomes[0].error).toBeInstanceOf(Error);
   });
 });
 
@@ -227,7 +263,7 @@ describe("LogParser — JSON edge cases", () => {
 
   it("uses message as fallback for non-string JSON content", () => {
     const json = JSON.stringify({ level: "error", data: { nested: true } });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     // message should be stringified JSON when no message field
     expect(typeof entry.message).toBe("string");
   });
@@ -235,7 +271,7 @@ describe("LogParser — JSON edge cases", () => {
   it("handles JSON with timestamp field", () => {
     const ts = "2026-04-02T12:00:00.000Z";
     const json = JSON.stringify({ message: "test", level: "info", timestamp: ts });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.timestamp).toBe(ts);
   });
 
@@ -245,13 +281,13 @@ describe("LogParser — JSON edge cases", () => {
       level: "info",
       fields: { requestId: "abc123", duration: 42 },
     });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.fields).toEqual({ requestId: "abc123", duration: 42 });
   });
 
   it("uses unknown service/host for JSON without those fields", () => {
     const json = JSON.stringify({ message: "test", level: "info" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.service).toBe("unknown");
     expect(entry.host).toBe("unknown");
   });
@@ -261,44 +297,44 @@ describe("LogParser — normalizeLevel edge cases", () => {
   const parser = new LogParser();
 
   it("detects error level from 'fatal error' in plain log (normalizeLevel detects 'err' in text)", () => {
-    const [entry] = parser.parseRaw("fatal error: system crash", "plain", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, "fatal error: system crash", "plain", "t1", "s1", new Date());
     // plain mode uses normalizeLevel on raw text; 'error' appears → level=error
     expect(entry.level).toBe("error");
   });
 
   it("detects info level from debug message without error/warn keywords", () => {
-    const [entry] = parser.parseRaw("processing request id abc123", "plain", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, "processing request id abc123", "plain", "t1", "s1", new Date());
     // no level keywords → defaults to info
     expect(entry.level).toBe("info");
   });
 
   it("detects fatal level in JSON log", () => {
     const json = JSON.stringify({ message: "crash", level: "fatal" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.level).toBe("fatal");
   });
 
   it("detects debug level in JSON log", () => {
     const json = JSON.stringify({ message: "debug info", level: "debug" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.level).toBe("debug");
   });
 
   it("normalizes 'err' level variants to error in JSON", () => {
     const json = JSON.stringify({ message: "test", level: "ERR" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.level).toBe("error");
   });
 
   it("normalizes 'WARNING' level to warn in JSON", () => {
     const json = JSON.stringify({ message: "test", level: "WARNING" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.level).toBe("warn");
   });
 
   it("defaults unknown level to info in JSON", () => {
     const json = JSON.stringify({ message: "test", level: "unknown-level" });
-    const [entry] = parser.parseRaw(json, "json", "t1", "s1", new Date());
+    const [entry] = entriesOf(parser, json, "json", "t1", "s1", new Date());
     expect(entry.level).toBe("info");
   });
 });
@@ -376,7 +412,7 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
       expected: "2026-03-01T12:00:00.000Z",
     },
   ])("$name", ({ receivedAt, stamp, expected }) => {
-    const [entry] = parser.parseRaw(
+    const [entry] = entriesOf(parser,
       `<34>${stamp} mymachine su: msg`,
       "syslog_rfc3164",
       "t1",
@@ -424,7 +460,7 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
       const savedZone = process.env.TZ;
       process.env.TZ = zone;
       try {
-        const [entry] = parser.parseRaw(
+        const [entry] = entriesOf(parser,
           `<34>${stamp} mymachine su: msg`,
           "syslog_rfc3164",
           "t1",
@@ -472,7 +508,7 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
     raw,
     expected,
   }) => {
-    const [entry] = parser.parseRaw(raw, format, "t1", "s1", RECEIVED);
+    const [entry] = entriesOf(parser, raw, format, "t1", "s1", RECEIVED);
     expect(entry.timestamp).toBe(RECEIVED_ISO);
     expect(entry.fields.original_timestamp).toBe(expected);
   });
@@ -496,7 +532,7 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
     },
   ])("keeps an unreadable timestamp ($name) well formed", ({ timestamp, kept }) => {
     const raw = JSON.stringify({ message: "x", timestamp });
-    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
+    const [entry] = entriesOf(parser, raw, "json", "t1", "s1", RECEIVED);
     const actual = entry.fields.original_timestamp as string;
     expect(entry.timestamp).toBe(RECEIVED_ISO);
     expect(actual).toBe(kept);
@@ -504,26 +540,28 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
     expect(/[\uD800-\uDFFF]/.test(actual)).toBe(false);
   });
 
-  // A field named original_timestamp the sender already sent is kept as sent,
-  // not overwritten by the unreadable stamp; a `fields` that is not a plain
-  // object (an array) is left alone so the entry fails, if at all, only for the
-  // reason it already had. Both with an unreadable timestamp.
-  it("keeps a sender's own original_timestamp field when the timestamp is no date", () => {
-    const raw = JSON.stringify({
-      message: "x",
-      timestamp: "no date",
+  // What an unreadable stamp adds to a `fields` that already holds something: a
+  // field named original_timestamp the sender already sent is kept as sent and is
+  // never overwritten; a `fields` that is an array keeps its JSON text in
+  // original_fields beside the stamp's text, so neither is lost (the same field
+  // name `IngestionService.ingest` reads back for the stored entry, tested in
+  // `ingestion-service.test.ts`). Both with an unreadable timestamp.
+  it.each([
+    {
+      name: "a field of that name the sender sent",
       fields: { original_timestamp: "sent by the client", env: "prod" },
-    });
-    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
+      expected: { original_timestamp: "sent by the client", env: "prod" },
+    },
+    {
+      name: "a fields array",
+      fields: ["first", "second"],
+      expected: { original_fields: '["first","second"]', original_timestamp: "no date" },
+    },
+  ])("keeps $name when the timestamp is no date", ({ fields, expected }) => {
+    const raw = JSON.stringify({ message: "x", timestamp: "no date", fields });
+    const [entry] = entriesOf(parser, raw, "json", "t1", "s1", RECEIVED);
     expect(entry.timestamp).toBe(RECEIVED_ISO);
-    expect(entry.fields).toEqual({ original_timestamp: "sent by the client", env: "prod" });
-  });
-
-  it("leaves a fields array untouched when the timestamp is no date", () => {
-    const raw = JSON.stringify({ message: "x", timestamp: "no date", fields: ["first", "second"] });
-    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
-    expect(entry.timestamp).toBe(RECEIVED_ISO);
-    expect(entry.fields).toEqual(["first", "second"]);
+    expect(entry.fields).toEqual(expected);
   });
 });
 
