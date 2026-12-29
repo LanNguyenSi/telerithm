@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-29T09:12:05Z, the issue list, the single issue and the incident timeline give a person's address to writing roles only (`backend/src/api/rest/router.ts`, `docs/api.md`, `CHANGELOG.md`): the claims on who may read what follow the change, the others rest on routes and sections it does not touch, and line references follow. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
+
 - 2026-12-29T08:48:09Z, ingest makes every accepted entry well formed before it is stored and counts every parsed element toward the entry cap (`backend/src/ingestion/ingestion-service.ts`, `backend/src/parser/log-parser.ts`, `docs/api.md`, `CHANGELOG.md`): both docs rest on the changelog only for the `[0.1.1]` section, which is unchanged. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
 
 - 2026-12-28T14:52:28Z, a line that only looks like JSON is stored as a plain line when no format is stated (`backend/src/parser/log-parser.ts`, `docs/configuration.md`, `CHANGELOG.md`): raw strings still go through `LogParser`, and the claims on retention and the compose files do not touch ingest parsing, so they hold. Re-stamped: ingestion-pipeline.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
