@@ -21,7 +21,9 @@ const ORIGINAL_TIMESTAMP_MAX_CHARS = 100;
 
 // The field that keeps the JSON text of a `fields` the sender did not send as a
 // plain object (a JSON line can carry an array there, and the store's field
-// column holds strings). `wellFormedEntry` below is the only writer of it.
+// column holds strings). `wellFormedEntry` below writes it, and
+// `addOriginalTimestamp` below writes it too when it has to keep an unreadable
+// timestamp beside such a `fields`, so that neither is lost.
 const ORIGINAL_FIELDS_FIELD = "original_fields";
 
 // The text free of unpaired surrogates: ClickHouse refuses a whole batch for one
@@ -40,34 +42,31 @@ const FIELD_VALUE_NOT_TEXT = "A log field value cannot be stored as text";
 // string yet (an object, an array) is repaired, keys included, before the value
 // is written out as text. Repairing first is what makes the text carry U+FFFD for
 // an unpaired surrogate inside a nested value: written as it is, `JSON.stringify`
-// would escape a lone half as a `\udXXX` escape instead. A value that refers to
-// itself is named here, on the way down, rather than left to the stack running
-// out; the set holds the path being written, not every object met, so one value
-// used as two siblings is written twice, as plain `JSON.stringify` writes it.
-function repairedValue(value: unknown, path: WeakSet<object>): unknown {
+// would escape a lone half as a `\udXXX` escape instead. Nothing tracks the path
+// being written: a value that refers to itself runs the recursion out of stack,
+// which the caller reads as the same one text it reads for any other value it
+// cannot write, and one value used as two siblings is written twice, as plain
+// `JSON.stringify` writes it.
+function repairedValue(value: unknown): unknown {
   if (typeof value === "string") return wellFormed(value);
   if (typeof value !== "object" || value === null) return value;
-  if (path.has(value)) throw new TypeError(FIELD_VALUE_NOT_TEXT);
-  path.add(value);
-  try {
-    if (Array.isArray(value)) return value.map((item) => repairedValue(item, path));
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [wellFormed(key), repairedValue(item, path)]),
-    );
-  } finally {
-    path.delete(value);
-  }
+  if (Array.isArray(value)) return value.map((item) => repairedValue(item));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [wellFormed(key), repairedValue(item)]),
+  );
 }
 
-// The JSON text of a field value the field column cannot hold as it is (an
-// object, an array, and anything else that is no string, number or boolean). A
-// value that is no text at all (a function, a symbol, a big integer, a value that
-// refers to itself) throws with the one fixed text, and the caller rejects that
-// entry alone.
-function fieldText(value: unknown): string {
+// The JSON text of a value the field column cannot hold as it is (an object, an
+// array) and of a parsed JSON record that carries no `message` string, the whole
+// record written as the entry's message. A value that cannot be written at all (a
+// function, a symbol, a big integer, a value that refers to itself, nesting too
+// deep to walk) throws with the one fixed text, and the caller rejects that entry
+// alone: the reason a JavaScript failure gave is never the reason reported, and
+// nothing of the entry is quoted back.
+function wellFormedJsonText(value: unknown): string {
   let text: string | undefined;
   try {
-    text = JSON.stringify(repairedValue(value, new WeakSet()));
+    text = JSON.stringify(repairedValue(value));
   } catch {
     throw new TypeError(FIELD_VALUE_NOT_TEXT);
   }
@@ -76,12 +75,15 @@ function fieldText(value: unknown): string {
 }
 
 // One field of an accepted entry, as the field column holds it: a string
-// repaired, a number or boolean kept as it is (as before), anything else written
-// as its JSON text.
+// repaired, a number or boolean kept as it is (as before), a `null` as empty text
+// (the word `null` would read as a facet value of its own), a number the store
+// cannot read (Infinity, NaN) as its text, anything else as its JSON text.
 function fieldValueText(value: unknown): string | number | boolean {
+  if (value === null) return "";
   if (typeof value === "string") return wellFormed(value);
-  if (typeof value === "number" || typeof value === "boolean") return value;
-  return fieldText(value);
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  return wellFormedJsonText(value);
 }
 
 // The `fields` of an accepted entry as the field column holds it: a plain object
@@ -89,14 +91,17 @@ function fieldValueText(value: unknown): string | number | boolean {
 // array a JSON line can carry in `fields` is kept whole as its JSON text in
 // `ORIGINAL_FIELDS_FIELD` instead of being dropped, so the entry is stored rather
 // than refused. A `fields` that is no object at all stays the empty object the
-// parser already reads for it. A plain object is rebuilt with
-// `Object.fromEntries`, which defines every key as an own property: a key
-// named `__proto__` out of `JSON.parse` is an own property, and writing the keys
-// through an assignment would run the inherited `__proto__` setter and move that
-// value onto the object's prototype instead of keeping it as a field. The input
-// object is never written to.
+// parser already reads for it. Two keys that the repair makes equal keep the last
+// value, the order `JSON.parse` read them in being the order they are written in.
+// A plain object is rebuilt with `Object.fromEntries`, which defines every key as
+// an own property: that is what keeps a key named `__proto__` of a JSON line a
+// field of the row, because such a key out of `JSON.parse` is an own property and
+// writing the keys through an assignment would run the inherited `__proto__`
+// setter and move that value onto the object's prototype instead. A structured
+// entry over HTTP brings no such key: the ingest schema reads its `fields` first,
+// and that read drops a `__proto__` key. The input object is never written to.
 function fieldsAsText(fields: unknown): Record<string, string | number | boolean> {
-  if (Array.isArray(fields)) return { [ORIGINAL_FIELDS_FIELD]: fieldText(fields) };
+  if (Array.isArray(fields)) return { [ORIGINAL_FIELDS_FIELD]: wellFormedJsonText(fields) };
   if (typeof fields !== "object" || fields === null) return {};
   return Object.fromEntries(
     Object.entries(fields).map(([key, value]) => [wellFormed(key), fieldValueText(value)]),
@@ -128,16 +133,21 @@ export function wellFormedEntry(entry: LogEntry): LogEntry {
 
 // Add the kept text to an entry's `fields`, cut to its length first, because the
 // cut can split a surrogate pair. A field of that name the sender
-// already sent is kept as sent, and a `fields` that is not a plain object (an
-// array or null, which the JSON path can hand on) is returned untouched: the
-// parser keeps the shape it read, and `wellFormedEntry` is what makes such a
-// `fields` storable before the entry is stored. The input object is never
-// written to.
+// already sent is kept as sent. A `fields` that is an array (which the JSON path
+// can hand on) keeps its JSON text in `ORIGINAL_FIELDS_FIELD` beside the kept
+// text, so an unreadable timestamp costs that `fields` nothing and the kept text
+// nothing either; `wellFormedEntry` writes the same field for such a `fields` that
+// needs no kept text. A `fields` that is no object at all is returned untouched.
+// The input object is never written to.
 export function addOriginalTimestamp(fields: unknown, text: string): unknown {
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return fields;
+  const kept = wellFormed(text.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS));
+  if (Array.isArray(fields)) {
+    return { [ORIGINAL_FIELDS_FIELD]: wellFormedJsonText(fields), [ORIGINAL_TIMESTAMP_FIELD]: kept };
+  }
+  if (typeof fields !== "object" || fields === null) return fields;
   const carried = fields as Record<string, unknown>;
   if (ORIGINAL_TIMESTAMP_FIELD in carried) return fields;
-  return { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: wellFormed(text.slice(0, ORIGINAL_TIMESTAMP_MAX_CHARS)) };
+  return { ...carried, [ORIGINAL_TIMESTAMP_FIELD]: kept };
 }
 
 // A timestamp is read as a UTC instant. A value that is no date (not a string,
@@ -233,20 +243,23 @@ export class LogParser {
   // other text the line yields (a JSON line's message, service, host and fields,
   // a syslog line's host, app name and message) is repaired by `wellFormedEntry`,
   // which `IngestionService.ingest` calls on every entry it accepts, whichever
-  // format the line came in.
+  // format the line came in. One JSON line can hold several entries (an array):
+  // with `onRejected`, an element that cannot be read as an entry is handed to it
+  // and its siblings are still returned; without it the first one throws.
   parseRaw(
     raw: string,
     format: LogFormat | undefined,
     teamId: string,
     sourceId: string,
     receivedAt: Date,
+    onRejected?: (error: unknown) => void,
   ): LogEntry[] {
     if (format !== undefined) {
-      return this.parseAs(format, raw, teamId, sourceId, receivedAt);
+      return this.parseAs(format, raw, teamId, sourceId, receivedAt, onRejected);
     }
     const detected = this.detectFormat(raw);
     if (detected !== "json") {
-      return this.parseAs(detected, raw, teamId, sourceId, receivedAt);
+      return this.parseAs(detected, raw, teamId, sourceId, receivedAt, onRejected);
     }
     let parsed: unknown;
     try {
@@ -254,7 +267,7 @@ export class LogParser {
     } catch {
       return [this.parsePlain(wellFormed(raw), teamId, sourceId, receivedAt)];
     }
-    return this.entriesFromJson(parsed, teamId, sourceId, receivedAt);
+    return this.entriesFromJson(parsed, teamId, sourceId, receivedAt, onRejected);
   }
 
   private parseAs(
@@ -263,9 +276,10 @@ export class LogParser {
     teamId: string,
     sourceId: string,
     receivedAt: Date,
+    onRejected?: (error: unknown) => void,
   ): LogEntry[] {
     if (format === "json") {
-      return this.entriesFromJson(JSON.parse(raw), teamId, sourceId, receivedAt);
+      return this.entriesFromJson(JSON.parse(raw), teamId, sourceId, receivedAt, onRejected);
     }
     if (format === "syslog_rfc3164") {
       return [this.parseRfc3164(raw, teamId, sourceId, receivedAt)];
@@ -276,33 +290,53 @@ export class LogParser {
     return [this.parsePlain(raw, teamId, sourceId, receivedAt)];
   }
 
-  private entriesFromJson(parsed: unknown, teamId: string, sourceId: string, receivedAt: Date): LogEntry[] {
+  private entriesFromJson(
+    parsed: unknown,
+    teamId: string,
+    sourceId: string,
+    receivedAt: Date,
+    onRejected?: (error: unknown) => void,
+  ): LogEntry[] {
     const items = Array.isArray(parsed) ? parsed : [parsed];
-    return items.map((entry) => {
-      const record = entry as Record<string, unknown>;
-      const resolved = resolveTimestamp(record.timestamp, receivedAt);
-      const fields =
-        typeof record.fields === "object" && record.fields !== null
-          ? (record.fields as Record<string, string | number | boolean>)
-          : {};
-      return {
-        id: generateLogId(),
-        teamId,
-        sourceId,
-        timestamp: resolved.timestamp,
-        level: normalizeLevel(typeof record.level === "string" ? record.level : undefined),
-        service: typeof record.service === "string" ? record.service : "unknown",
-        host: typeof record.host === "string" ? record.host : "unknown",
-        message: typeof record.message === "string" ? record.message : JSON.stringify(record),
-        fields:
-          resolved.originalText === undefined
-            ? fields
-            : (addOriginalTimestamp(fields, resolved.originalText) as Record<
-                string,
-                string | number | boolean
-              >),
-      };
+    return items.flatMap((entry) => {
+      try {
+        return [this.entryFromJson(entry, teamId, sourceId, receivedAt)];
+      } catch (error) {
+        if (onRejected === undefined) throw error;
+        onRejected(error);
+        return [];
+      }
     });
+  }
+
+  private entryFromJson(entry: unknown, teamId: string, sourceId: string, receivedAt: Date): LogEntry {
+    const record = entry as Record<string, unknown>;
+    const resolved = resolveTimestamp(record.timestamp, receivedAt);
+    const fields =
+      typeof record.fields === "object" && record.fields !== null
+        ? (record.fields as Record<string, string | number | boolean>)
+        : {};
+    return {
+      id: generateLogId(),
+      teamId,
+      sourceId,
+      timestamp: resolved.timestamp,
+      level: normalizeLevel(typeof record.level === "string" ? record.level : undefined),
+      service: typeof record.service === "string" ? record.service : "unknown",
+      host: typeof record.host === "string" ? record.host : "unknown",
+      // A record that names no `message` string becomes its own JSON text,
+      // repaired on the way out by the same helper a field value takes, so this
+      // text carries U+FFFD for an unpaired surrogate instead of the escape
+      // `JSON.stringify` picks for a surrogate half.
+      message: typeof record.message === "string" ? record.message : wellFormedJsonText(record),
+      fields:
+        resolved.originalText === undefined
+          ? fields
+          : (addOriginalTimestamp(fields, resolved.originalText) as Record<
+              string,
+              string | number | boolean
+            >),
+    };
   }
 
   private parseRfc3164(raw: string, teamId: string, sourceId: string, receivedAt: Date): LogEntry {

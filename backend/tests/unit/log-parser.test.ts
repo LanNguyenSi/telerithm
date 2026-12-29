@@ -504,28 +504,28 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
     expect(/[\uD800-\uDFFF]/.test(actual)).toBe(false);
   });
 
-  // A field named original_timestamp the sender already sent is kept as sent,
-  // not overwritten by the unreadable stamp; a `fields` that is not a plain
-  // object (an array) is handed on in the shape it was read, because the parser
-  // reshapes nothing (the repair `IngestionService.ingest` applies to every entry
-  // it accepts is what turns such a `fields` into storable text, tested in
+  // What an unreadable stamp adds to a `fields` that already holds something: a
+  // field named original_timestamp the sender already sent is kept as sent and is
+  // never overwritten; a `fields` that is an array keeps its JSON text in
+  // original_fields beside the stamp's text, so neither is lost (the same field
+  // name `IngestionService.ingest` reads back for the stored entry, tested in
   // `ingestion-service.test.ts`). Both with an unreadable timestamp.
-  it("keeps a sender's own original_timestamp field when the timestamp is no date", () => {
-    const raw = JSON.stringify({
-      message: "x",
-      timestamp: "no date",
+  it.each([
+    {
+      name: "a field of that name the sender sent",
       fields: { original_timestamp: "sent by the client", env: "prod" },
-    });
+      expected: { original_timestamp: "sent by the client", env: "prod" },
+    },
+    {
+      name: "a fields array",
+      fields: ["first", "second"],
+      expected: { original_fields: '["first","second"]', original_timestamp: "no date" },
+    },
+  ])("keeps $name when the timestamp is no date", ({ fields, expected }) => {
+    const raw = JSON.stringify({ message: "x", timestamp: "no date", fields });
     const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
     expect(entry.timestamp).toBe(RECEIVED_ISO);
-    expect(entry.fields).toEqual({ original_timestamp: "sent by the client", env: "prod" });
-  });
-
-  it("leaves a fields array untouched when the timestamp is no date", () => {
-    const raw = JSON.stringify({ message: "x", timestamp: "no date", fields: ["first", "second"] });
-    const [entry] = parser.parseRaw(raw, "json", "t1", "s1", RECEIVED);
-    expect(entry.timestamp).toBe(RECEIVED_ISO);
-    expect(entry.fields).toEqual(["first", "second"]);
+    expect(entry.fields).toEqual(expected);
   });
 });
 

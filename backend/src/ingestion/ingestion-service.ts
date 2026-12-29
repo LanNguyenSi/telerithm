@@ -48,11 +48,13 @@ export class SourceNotFoundError extends Error {
 // INCORRECT_DATA. 252 TOO_MANY_PARTS is not here on purpose: the server also
 // raises it under write pressure, so it stays a 503 the shipper retries.
 // The two causes an ingest request used to reach the insert with are gone: an
-// unpaired surrogate (code 25) is replaced by U+FFFD, and a `fields` value that
-// is no string is written as its JSON text, by `wellFormedEntry`, at the two
-// places an entry is accepted, before the batch is inserted. The codes stay
-// mapped: whatever else arrives under one of them is content the store reads the
-// same way every time, so the answer must still be a 400 no forwarder retries.
+// unpaired surrogate is replaced by U+FFFD (the cause behind code 25, a broken
+// escape sequence), and a `fields` value that is no string is written as its JSON
+// text (the cause behind code 27 was a `fields` that is a JSON array), by
+// `wellFormedEntry`, at the two places an entry is accepted, before the batch is
+// inserted. The codes stay mapped: whatever else arrives under one of them is
+// content the store reads the same way every time, so the answer must still be a
+// 400 no forwarder retries.
 const CLICKHOUSE_CONTENT_REJECT_CODES = new Set(["25", "26", "27", "38", "41", "72", "117"]);
 
 // The insert failed with a ClickHouse content rejection. It carries only the
@@ -67,6 +69,14 @@ export class IngestContentRejectedError extends Error {
     super("Log batch content rejected by storage");
     this.name = "IngestContentRejectedError";
   }
+}
+
+// One element of the request that could not be turned into a stored entry is
+// reported with its own text: the fixed text `wellFormedEntry` gives for a value
+// that cannot be written, and otherwise the message of whatever the reading of
+// that element gave. The element's own content is never part of it.
+function notStoredText(error: unknown): string {
+  return error instanceof Error ? error.message : "Invalid log entry";
 }
 
 // The past edge of the ingest time window. An entry further back than this at
@@ -109,16 +119,29 @@ export class IngestionService {
         if (typeof item === "string") {
           // The stated format is handed on as it is: undefined tells the parser
           // to detect it, and only then a line that looks like JSON but is not
-          // becomes a plain line. Every entry the parser returns goes through
-          // `wellFormedEntry` before it is accepted, so a malformed string of one
-          // line (an unpaired surrogate a forwarder's cut leaves) is repaired
-          // here and costs the batch nothing; a value that cannot be written as
-          // text throws and rejects this element alone, with its index.
-          accepted.push(
-            ...this.parser
-              .parseRaw(item, payload.format, source.teamId, sourceId, receivedAt)
-              .map((entry) => wellFormedEntry(entry)),
-          );
+          // becomes a plain line. One raw element can hold any number of entries
+          // (a line that parses as a JSON array), so the entries are repaired one
+          // by one: one of them whose text cannot be written rejects that entry
+          // alone, with the index of the element it came in, and its siblings of
+          // the same element are stored like every other entry of the batch.
+          // The parser reports an element it cannot read the same way.
+          const reject = (error: unknown): void => {
+            errors.push({ index, error: notStoredText(error) });
+          };
+          for (const entry of this.parser.parseRaw(
+            item,
+            payload.format,
+            source.teamId,
+            sourceId,
+            receivedAt,
+            reject,
+          )) {
+            try {
+              accepted.push(wellFormedEntry(entry));
+            } catch (error) {
+              reject(error);
+            }
+          }
           return;
         }
 
@@ -138,10 +161,7 @@ export class IngestionService {
           }),
         );
       } catch (error) {
-        errors.push({
-          index,
-          error: error instanceof Error ? error.message : "Invalid log entry",
-        });
+        errors.push({ index, error: notStoredText(error) });
       }
     });
 
