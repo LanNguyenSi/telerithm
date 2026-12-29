@@ -765,12 +765,14 @@ describe("IngestionService.ingest time window", () => {
     expect(entry.fields).toEqual(fields);
   });
 
-  // The `fields` of a JSON string entry can be an array, which storage already
-  // refuses for its own reason. The pass must neither throw nor reshape it
-  // (a reshaped array would fail storage for a new reason). Catches: adding the
-  // field without checking the shape, which turns the entry into a different
-  // failure or breaks the ingest call.
-  it("leaves a fields array of a JSON string entry as it is and still replaces the timestamp", async () => {
+  // The `fields` of a JSON string entry can be an array. The repair at the place
+  // that accepts a parsed line keeps it whole as its JSON text in
+  // `fields.original_fields`, so the entry is stored rather than refused by
+  // storage, and the window pass still replaces the timestamp and adds
+  // `original_timestamp` to that same object. Catches: the array handed to storage
+  // as it is, the array dropped, the window pass adding its field to a value it
+  // cannot hold, and the array text cut or reshaped instead of kept.
+  it("keeps a fields array of a JSON string entry as JSON text and still replaces the timestamp", async () => {
     const json = JSON.stringify({
       message: "array fields",
       timestamp: "2126-06-15T12:00:00.000Z",
@@ -782,7 +784,28 @@ describe("IngestionService.ingest time window", () => {
     expect(result).toMatchObject({ accepted: 1, rejected: 0, errors: [] });
     const [entry] = stored();
     expect(entry.timestamp).toBe(NOW_ISO);
-    expect(entry.fields).toEqual(["first", "second"]);
+    expect(entry.fields).toEqual({
+      original_fields: '["first","second"]',
+      original_timestamp: "2126-06-15T12:00:00.000Z",
+    });
+  });
+
+  // A `__proto__` key out of `JSON.parse` is an own property of the object it
+  // parsed. The repair rebuilds `fields` key by key, so the key stays a field of
+  // the row instead of reaching the object's prototype. Catches: a rebuild that
+  // writes the keys through an assignment or an `Object.assign`, which would run
+  // the inherited `__proto__` setter and lose the field.
+  it("keeps a __proto__ key of a JSON line's fields as a field of the stored entry", async () => {
+    const result = await service.ingest(SOURCE_ID, {
+      logs: ['{"message":"x","fields":{"__proto__":"injected","env":"prod"}}'],
+    });
+
+    expect(result).toMatchObject({ accepted: 1, rejected: 0 });
+    const [entry] = stored();
+    expect(Object.getPrototypeOf(entry.fields)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(entry.fields, "__proto__")).toBe(true);
+    expect((entry.fields as Record<string, unknown>)["__proto__"]).toBe("injected");
+    expect(entry.fields.env).toBe("prod");
   });
 
   it("gives every replaced entry of one batch the same receive time, and each batch its own", async () => {
@@ -1035,6 +1058,345 @@ describe("IngestionService.ingest field length bound", () => {
       { level: "error", service: "s".repeat(200), message: "boom" },
     ]);
   });
+});
+
+// Every string of an accepted entry is well formed, and every field value has a
+// shape the field column holds, before the entry is stored, emitted or tracked:
+// an unpaired surrogate (a forwarder's cut leaves one) becomes U+FFFD in the
+// message, the service, the host, a field key and a field value, nested values
+// and keys included, on the JSON and the raw route and for every format, so one
+// malformed string costs the batch nothing. `R` is U+FFFD; the receive time is
+// fixed, so a syslog line's year and every kept value are absolute. Each row is
+// one combination of route, stated format and place of the malformed text; every
+// row also carries clean entries around the bad one, which must be stored
+// untouched. `JSON.stringify` escapes an unpaired surrogate as a `\udXXX`
+// escape, so the escaped form in a stored entry means the repair missed it.
+describe("IngestionService.ingest well formed entries", () => {
+  const NOW = new Date("2026-06-15T12:00:00.000Z");
+  const NOW_ISO = NOW.toISOString();
+  const R = "\uFFFD";
+  const ESCAPED_SURROGATE = /\\ud[0-9a-fA-F]{4}/;
+
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    service = new IngestionService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  const rows: Array<{
+    name: string;
+    logs: IngestRequestPayload["logs"];
+    format?: IngestRequestPayload["format"];
+    accepted: number;
+    entry: Partial<LogEntry>;
+  }> = [
+    {
+      name: "a structured entry with an unpaired surrogate in its message",
+      logs: [{ message: "a\uD800b" }, { message: "clean entry" }],
+      accepted: 2,
+      entry: { message: `a${R}b`, service: "web-app", host: "unknown", fields: {} },
+    },
+    {
+      name: "a structured entry with an unpaired surrogate in its service and in its host",
+      logs: [{ level: "warn", service: "s\uD800e", host: "h\uDC00o", message: "x" }],
+      accepted: 1,
+      entry: { service: `s${R}e`, host: `h${R}o`, message: "x", fields: {} },
+    },
+    {
+      name: "a structured entry with an unpaired surrogate in a field key",
+      logs: [{ message: "x", fields: { "k\uD800ey": "v" } }],
+      accepted: 1,
+      entry: { message: "x", fields: { [`k${R}ey`]: "v" } },
+    },
+    {
+      name: "a structured entry with an unpaired surrogate in a field value",
+      logs: [{ message: "x", fields: { k: "v\uD800" } }],
+      accepted: 1,
+      entry: { fields: { k: `v${R}` } },
+    },
+    {
+      name: "a structured entry with an unpaired surrogate in the original_timestamp field it sent itself",
+      logs: [{ message: "x", fields: { original_timestamp: "sent\uD800" } }],
+      accepted: 1,
+      entry: { fields: { original_timestamp: `sent${R}` } },
+    },
+    {
+      name: "a structured entry whose message holds an emoji next to an unpaired surrogate",
+      logs: [{ message: "ok \u{1F600} and \uD800" }],
+      accepted: 1,
+      entry: { message: `ok \u{1F600} and ${R}` },
+    },
+    {
+      name: "a JSON line with an unpaired surrogate in its message, no format stated",
+      logs: [JSON.stringify({ message: "a\uD800b" }), { message: "clean entry" }],
+      accepted: 2,
+      entry: { message: `a${R}b` },
+    },
+    {
+      name: "a JSON line with an unpaired surrogate in its message, json stated",
+      logs: [JSON.stringify({ message: "a\uD800b" })],
+      format: "json",
+      accepted: 1,
+      entry: { message: `a${R}b` },
+    },
+    {
+      name: "a JSON line with an unpaired surrogate in a nested field value",
+      logs: [JSON.stringify({ message: "x", fields: { outer: { inner: "in\uD800ner" } } })],
+      accepted: 1,
+      entry: { fields: { outer: `{"inner":"in${R}ner"}` } },
+    },
+    {
+      name: "a JSON line with an unpaired surrogate in a nested field key",
+      logs: [JSON.stringify({ message: "x", fields: { outer: { "\uD800": 1 } } })],
+      accepted: 1,
+      entry: { fields: { outer: `{"${R}":1}` } },
+    },
+    {
+      name: "a JSON line with an unpaired surrogate in its service and host",
+      logs: [JSON.stringify({ message: "x", service: "s\uD800", host: "h\uDC00" })],
+      accepted: 1,
+      entry: { service: `s${R}`, host: `h${R}` },
+    },
+    {
+      name: "a JSON array line whose first element holds an unpaired surrogate",
+      logs: [JSON.stringify([{ message: "a\uD800" }, { message: "b" }])],
+      accepted: 2,
+      entry: { message: `a${R}` },
+    },
+    {
+      name: "a plain line with an unpaired surrogate, no format stated",
+      logs: ["plain \uD800 line", { message: "clean entry" }],
+      accepted: 2,
+      entry: { message: `plain ${R} line`, service: "unknown", host: "unknown", fields: {} },
+    },
+    {
+      name: "a plain line with an unpaired surrogate, plain stated",
+      logs: ["plain \uDC00 line"],
+      format: "plain",
+      accepted: 1,
+      entry: { message: `plain ${R} line` },
+    },
+    {
+      name: "a line that only looks like JSON, with an unpaired surrogate",
+      logs: ["[notice] cut \uD800 here"],
+      accepted: 1,
+      entry: { message: `[notice] cut ${R} here` },
+    },
+    {
+      name: "an RFC 3164 line with an unpaired surrogate in host, service and message",
+      logs: ["<34>Jun 15 11:00:00 my\uD800machine s\uD800u: msg\uDC00", { message: "clean entry" }],
+      accepted: 2,
+      entry: { host: `my${R}machine`, service: `s${R}u`, message: `msg${R}`, fields: {} },
+    },
+    {
+      name: "an RFC 5424 line with an unpaired surrogate in host, app name and message",
+      logs: [`<165>1 ${NOW_ISO} my\uD800machine ap\uD800p ID47 - msg\uDC00`],
+      accepted: 1,
+      entry: { host: `my${R}machine`, service: `ap${R}p`, message: `msg${R}`, fields: {} },
+    },
+    {
+      name: "an RFC 3164 line with an unpaired surrogate, its format stated",
+      logs: ["<34>Jun 15 11:00:00 my\uD800machine su: msg\uDC00"],
+      format: "syslog_rfc3164",
+      accepted: 1,
+      entry: { host: `my${R}machine`, service: "su", message: `msg${R}`, fields: {} },
+    },
+    {
+      name: "an RFC 5424 line with an unpaired surrogate, its format stated",
+      logs: [`<165>1 ${NOW_ISO} my\uDC00machine ap\uD800p ID47 - msg\uDC00`],
+      format: "syslog_rfc5424",
+      accepted: 1,
+      entry: { host: `my${R}machine`, service: `ap${R}p`, message: `msg${R}`, fields: {} },
+    },
+  ];
+
+  // The malformed entry sits between two clean ones: all three are stored, and
+  // the one in the middle carries U+FFFD.
+  it("stores every entry of a batch whose middle entry has an unpaired surrogate", async () => {
+    const result = await service.ingest(SOURCE_ID, {
+      logs: ["first line", { message: "bad \uD800" }, "third line"],
+    });
+
+    expect(result).toMatchObject({ accepted: 3, rejected: 0, errors: [] });
+    expect(stored().map((entry) => entry.message)).toEqual(["first line", `bad ${R}`, "third line"]);
+  });
+
+  it.each(rows)("stores a $name with every string well formed", async ({ logs, format, accepted, entry }) => {
+    // A row without a stated format sends `format: undefined`, which is what an
+    // unstated request hands the parser.
+    const result = await service.ingest(SOURCE_ID, { logs, format });
+
+    expect(result).toMatchObject({ accepted, rejected: 0, errors: [] });
+    const entries = stored();
+    expect(entries).toHaveLength(accepted);
+    expect(entries[0]).toEqual(expect.objectContaining(entry));
+    // No unpaired surrogate anywhere in the stored entry, nested values included:
+    // none of its strings carries the escape `JSON.stringify` picks for one.
+    for (const storedEntry of entries) {
+      expect(JSON.stringify(storedEntry)).not.toMatch(ESCAPED_SURROGATE);
+    }
+  });
+
+  // A batch holding an entry whose text cannot be repaired at all must not lose
+  // the entries around it either: the malformed entry is accepted too (its text
+  // carries U+FFFD), so the batch is stored whole.
+  it("stores a batch whose only error entry has an unpaired surrogate, tracked with the repaired text", async () => {
+    await service.ingest(SOURCE_ID, {
+      logs: [{ level: "error", message: "boom \uD800 here" }, "second line"],
+    });
+    await flushChain();
+
+    expect(mockTrackErrors).toHaveBeenCalledWith(TEAM_ID, [
+      { level: "error", service: "web-app", message: `boom ${R} here` },
+    ]);
+  });
+
+  // The store, the live tail and the issue tracking read one repaired entry: the
+  // same text is in the row written, in the `log:new` event a live tail
+  // serializes, and in the message the issue is grouped by.
+  it("hands the same repaired text to the store, the live tail event and the issue tracking", async () => {
+    const emitted: LogEntry[] = [];
+    service.events.on("log:new", (entry) => emitted.push(entry));
+
+    await service.ingest(SOURCE_ID, {
+      logs: [{ level: "error", service: "svc\uD800", message: "boom \uD800" }],
+    });
+    await flushChain();
+
+    expect(stored()[0]).toEqual(expect.objectContaining({ service: `svc${R}`, message: `boom ${R}` }));
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toEqual(expect.objectContaining({ service: `svc${R}`, message: `boom ${R}` }));
+    expect(mockTrackErrors).toHaveBeenCalledWith(TEAM_ID, [
+      { level: "error", service: `svc${R}`, message: `boom ${R}` },
+    ]);
+  });
+});
+
+// A field value the field column cannot hold as it is is stored as its JSON text,
+// and a `fields` that is an array in a JSON line is kept whole as JSON text in
+// `fields.original_fields`. Numbers and booleans keep the shape they had. Catches:
+// an object or array handed to storage as it is, such a value dropped instead of
+// written, a value cut or reshaped instead of written out whole, and a number or
+// boolean turned into text it did not come as.
+describe("IngestionService.ingest field values of every shape", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    service = new IngestionService();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  const rows: Array<{ name: string; json: object; fields: Record<string, string | number | boolean> }> = [
+    {
+      name: "an object is written as its JSON text",
+      json: { message: "x", fields: { v: { a: 1, b: { c: "d" } } } },
+      fields: { v: '{"a":1,"b":{"c":"d"}}' },
+    },
+    {
+      name: "an array is written as its JSON text",
+      json: { message: "x", fields: { v: [1, "two", true, null] } },
+      fields: { v: '[1,"two",true,null]' },
+    },
+    {
+      name: "a null is written as its JSON text",
+      json: { message: "x", fields: { v: null } },
+      fields: { v: "null" },
+    },
+    {
+      name: "a number keeps its shape",
+      json: { message: "x", fields: { v: 42 } },
+      fields: { v: 42 },
+    },
+    {
+      name: "a boolean keeps its shape",
+      json: { message: "x", fields: { v: false } },
+      fields: { v: false },
+    },
+    {
+      name: "a nested unpaired surrogate is repaired inside the written text",
+      json: { message: "x", fields: { v: { deep: [{ k: "a\uD800b" }] } } },
+      fields: { v: `{"deep":[{"k":"a${"\uFFFD"}b"}]}` },
+    },
+  ];
+
+  it.each(rows)("stores a JSON line whose field value $name", async ({ json, fields }) => {
+    const result = await service.ingest(SOURCE_ID, { logs: [JSON.stringify(json)] });
+
+    expect(result).toMatchObject({ accepted: 1, rejected: 0, errors: [] });
+    expect(stored()[0].fields).toEqual(fields);
+  });
+});
+
+// A field value that cannot be turned into text at all rejects its entry alone,
+// with its index: the entries around it are stored and the batch is answered.
+// Only a structured entry can carry such a value (JSON has neither a cycle nor a
+// big integer), so this is the structured accept site.
+describe("IngestionService.ingest field values that are no text", () => {
+  let service: IngestionService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFindSourceById.mockResolvedValue(makeSource());
+    mockLogRepoInsert.mockResolvedValue(undefined);
+    mockCacheDelete.mockResolvedValue(undefined);
+    mockTrackErrors.mockResolvedValue({ notRecorded: 0 });
+    service = new IngestionService();
+  });
+
+  function stored(): LogEntry[] {
+    return mockLogRepoInsert.mock.calls[0][0] as LogEntry[];
+  }
+
+  const selfReferencing: Record<string, unknown> = { keep: "kept" };
+  selfReferencing.self = selfReferencing;
+
+  const rows: Array<{ name: string; fields: Record<string, unknown> }> = [
+    { name: "refers to itself", fields: { bad: selfReferencing } },
+    { name: "is a big integer", fields: { bad: 10n } },
+    { name: "is a function, which no JSON text describes", fields: { bad: () => 1 } },
+  ];
+
+  it.each(rows)(
+    "rejects the middle entry whose field value $name, alone and with its index",
+    async ({ fields }) => {
+      const result = await service.ingest(SOURCE_ID, {
+        logs: [
+          { level: "error", message: "before" },
+          { message: "bad secret payload", fields: fields as unknown as LogEntry["fields"] },
+          { message: "after" },
+        ],
+      });
+
+      expect(result).toMatchObject({ accepted: 2, rejected: 1 });
+      // The fixed text of the contract in `docs/api.md` ("Well formed text and
+      // field shapes"), never a JavaScript message and never a word of the entry.
+      expect(result.errors).toEqual([{ index: 1, error: "A log field value cannot be stored as text" }]);
+      expect(stored().map((entry) => entry.message)).toEqual(["before", "after"]);
+    },
+  );
 });
 
 // One warning per batch for the error events whose issue was not recorded

@@ -506,8 +506,10 @@ describe("LogParser: RFC 3164 year and timestamps that are no date", () => {
 
   // A field named original_timestamp the sender already sent is kept as sent,
   // not overwritten by the unreadable stamp; a `fields` that is not a plain
-  // object (an array) is left alone so the entry fails, if at all, only for the
-  // reason it already had. Both with an unreadable timestamp.
+  // object (an array) is handed on in the shape it was read, because the parser
+  // reshapes nothing (the repair `IngestionService.ingest` applies to every entry
+  // it accepts is what turns such a `fields` into storable text, tested in
+  // `ingestion-service.test.ts`). Both with an unreadable timestamp.
   it("keeps a sender's own original_timestamp field when the timestamp is no date", () => {
     const raw = JSON.stringify({
       message: "x",

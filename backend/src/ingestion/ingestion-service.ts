@@ -3,7 +3,12 @@ import { ClickHouseError } from "@clickhouse/client";
 import type { IngestRequestPayload, IngestResponse, LogEntry } from "../types/domain.js";
 import { LogRepository } from "../repositories/log-repository.js";
 import { TeamService } from "../services/team/team-service.js";
-import { LogParser, MAX_FUTURE_SKEW_MS, addOriginalTimestamp } from "../parser/log-parser.js";
+import {
+  LogParser,
+  MAX_FUTURE_SKEW_MS,
+  addOriginalTimestamp,
+  wellFormedEntry,
+} from "../parser/log-parser.js";
 import { IssueService, cutShortText } from "../services/issue/issue-service.js";
 import { generateId, generateLogId } from "../utils/id.js";
 import { createChildLogger } from "../logger.js";
@@ -37,12 +42,17 @@ export class SourceNotFoundError extends Error {
 // never be stored, so the router answers 400 and a forwarder that retries only
 // 429/503 drops the batch instead of resending bytes the server always rejects
 // (a retry that never succeeds blocks the shipper's queue). The names, as
-// ClickHouse's errorCodeToName gives them: 25 CANNOT_PARSE_ESCAPE_SEQUENCE
-// (an unpaired surrogate), 26 CANNOT_PARSE_QUOTED_STRING, 27
-// CANNOT_PARSE_INPUT_ASSERTION_FAILED (an array as `fields`), 38
+// ClickHouse's errorCodeToName gives them: 25 CANNOT_PARSE_ESCAPE_SEQUENCE, 26
+// CANNOT_PARSE_QUOTED_STRING, 27 CANNOT_PARSE_INPUT_ASSERTION_FAILED, 38
 // CANNOT_PARSE_DATE, 41 CANNOT_PARSE_DATETIME, 72 CANNOT_PARSE_NUMBER, 117
 // INCORRECT_DATA. 252 TOO_MANY_PARTS is not here on purpose: the server also
 // raises it under write pressure, so it stays a 503 the shipper retries.
+// The two causes an ingest request used to reach the insert with are gone: an
+// unpaired surrogate (code 25) is replaced by U+FFFD, and a `fields` value that
+// is no string is written as its JSON text, by `wellFormedEntry`, at the two
+// places an entry is accepted, before the batch is inserted. The codes stay
+// mapped: whatever else arrives under one of them is content the store reads the
+// same way every time, so the answer must still be a 400 no forwarder retries.
 const CLICKHOUSE_CONTENT_REJECT_CODES = new Set(["25", "26", "27", "38", "41", "72", "117"]);
 
 // The insert failed with a ClickHouse content rejection. It carries only the
@@ -99,22 +109,34 @@ export class IngestionService {
         if (typeof item === "string") {
           // The stated format is handed on as it is: undefined tells the parser
           // to detect it, and only then a line that looks like JSON but is not
-          // becomes a plain line.
-          accepted.push(...this.parser.parseRaw(item, payload.format, source.teamId, sourceId, receivedAt));
+          // becomes a plain line. Every entry the parser returns goes through
+          // `wellFormedEntry` before it is accepted, so a malformed string of one
+          // line (an unpaired surrogate a forwarder's cut leaves) is repaired
+          // here and costs the batch nothing; a value that cannot be written as
+          // text throws and rejects this element alone, with its index.
+          accepted.push(
+            ...this.parser
+              .parseRaw(item, payload.format, source.teamId, sourceId, receivedAt)
+              .map((entry) => wellFormedEntry(entry)),
+          );
           return;
         }
 
-        accepted.push({
-          id: generateLogId(),
-          teamId: source.teamId,
-          sourceId,
-          timestamp: item.timestamp ?? receiveTime,
-          level: item.level ?? "info",
-          service: item.service ?? source.name,
-          host: item.host ?? "unknown",
-          message: item.message ?? "",
-          fields: item.fields ?? {},
-        });
+        // The same repair as the raw route above, so both routes and every
+        // format store the same well formed text.
+        accepted.push(
+          wellFormedEntry({
+            id: generateLogId(),
+            teamId: source.teamId,
+            sourceId,
+            timestamp: item.timestamp ?? receiveTime,
+            level: item.level ?? "info",
+            service: item.service ?? source.name,
+            host: item.host ?? "unknown",
+            message: item.message ?? "",
+            fields: item.fields ?? {},
+          }),
+        );
       } catch (error) {
         errors.push({
           index,
@@ -139,11 +161,12 @@ export class IngestionService {
     // time, and the instant it carried goes to `fields.original_timestamp` as
     // an ISO string. Every timestamp that reaches here is a valid ISO instant
     // (the parser never hands on unreadable text), so this pass only compares
-    // instants. A field of that name the sender sent is kept as sent, and a
-    // `fields` that is not a plain object (a JSON array, which storage already
-    // refuses for its own reason) is left as it is, so nothing here turns an
-    // accepted entry into a new failure. A replaced entry stays accepted and
-    // adds nothing to `errors`. The caller's own `fields` object is never
+    // instants. A field of that name the sender sent is kept as sent, and every
+    // `fields` that reaches here is a plain object already (the repair at the two
+    // places above turned an array into JSON text under
+    // `fields.original_fields`), so nothing here turns an accepted entry into a
+    // new failure. A replaced entry stays accepted and adds nothing to `errors`.
+    // The caller's own `fields` object is never
     // written to: the entry gets a copy with the one key added. The same pass
     // also bounds the `service` and `host` of every entry at
     // SHORT_TEXT_MAX_CHARS characters (cut without splitting a surrogate pair)
