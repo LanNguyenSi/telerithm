@@ -1352,6 +1352,10 @@ PATH="${DF_STUB}:${PATH}" STUB_DF_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backu
 if [ "${RC}" -eq 1 ] && nothing_done "${DS}" && grep -qF "cannot read the free space of ${DS}: df failed" <<< "${OUT}"; then
   ok "df fails: refused before any dump"
 else bad "df fails: rc=${RC} out=${OUT}"; fi
+BACKUP_MIN_FREE_MB=0 PATH="${DF_STUB}:${PATH}" STUB_DF_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup dffail_off "${SCRATCH}/s-dfoff"
+if [ "${RC}" -eq 0 ] && grep -qF "Backup complete" <<< "${OUT}"; then
+  ok "0 turns the check off: df is not needed"
+else bad "0 with a failing df: rc=${RC} out=${OUT}"; fi
 
 # the output of this host's real df is understood
 DS="${SCRATCH}/s-realdf"
