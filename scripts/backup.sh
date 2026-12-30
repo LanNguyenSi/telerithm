@@ -15,9 +15,10 @@ umask 077
 # clickhouse services of that stack are not running, so a cron job cannot report
 # success for a stack that is not the one in production.
 #
-# Retention: after a successful backup it keeps the newest 10 backups and removes
-# those older than 10 days, but only directories named YYYYMMDD_HHMMSS that hold
-# both dumps (the ones this script writes). A real directory with such a name
+# Retention: after a successful backup, and after the off-host hook, it keeps
+# the newest 10 backups and removes those older than 10 days (see Copies below
+# for when a backup stays instead), but only directories named YYYYMMDD_HHMMSS
+# that hold both dumps (the ones this script writes). A real directory with such a name
 # that lacks one of the dumps (a run killed before its cleanup) goes once its
 # mtime is more than 2 whole days old (find -mtime +2: at least 3 days), only
 # if the running user can search and read it (an unsearchable one, mode 444
@@ -29,21 +30,43 @@ umask 077
 # directory with other content) is left alone too, counted in one note; the
 # run's own directory is never removed. An old backup or stale incomplete
 # directory rm cannot remove gets a WARNING on stderr naming the path; the
-# loop goes on, the off-host hook still runs, and the run exits 2 after the
-# hook block with an ERROR line (the new backup is complete and kept): silent
-# housekeeping failure fills the disk unnoticed. An old backup rm could only
+# loop goes on and the run exits 2 with an ERROR line (the new backup is
+# complete and kept): silent housekeeping failure fills the disk unnoticed.
+# An old backup rm could only
 # partly remove (dumps gone, a locked subdirectory left) is no longer complete
 # and holds a subdirectory, so it is left alone from then on: the failing run
 # exits 2, later runs exit 0 and count it in the note until removed by hand.
 # An old backup rm cannot remove at all stays complete, so later runs keep
 # warning and exiting 2 again until it is removed.
 #
-# Exit codes: 0 success; 1 any other failure (checks before the dumps, a failed
-# dump, a failed off-host hook, any other command that fails, whatever its own
-# exit status); 2 only the retention step could not remove old backups. When
-# the hook fails as well, 1 wins (the off-host copy is missing, which is the
-# worse state); the retention ERROR line is printed before the hook runs, so it
-# shows in that case too.
+# Copies: the off-host hook runs before retention. When it fails, no backup is
+# removed by rank or age, the run says so and exits 1. A stale incomplete
+# directory is no backup and still goes. A hook alone does not protect earlier
+# backups that were never copied: the next run whose hook succeeds removes them
+# by rank and age, unless confirmations are in use.
+#
+# Off-host confirmations: a plain file offhost-YYYYMMDD_HHMMSS (offhost- and
+# the name of the backup) at the top of the backup directory confirms that
+# backup; its content is not read. Whatever copies the backup creates it once
+# the copy is verified (DEPLOYMENT.md, Backup). Confirmations are in use as soon
+# as any entry of that exact name form exists, or the record .offhost-confirmed,
+# which this script writes when it sees such an entry. From then on a backup due
+# for removal that has no confirmation stays and is named on stderr. A directory,
+# a symbolic link or anything else under such a name confirms nothing. A
+# confirmation is removed only after its backup was removed. The record stays,
+# so the scheme does not end with the last confirmation: to end it, delete the
+# record and every offhost- entry. When the record cannot be written, no backup
+# is removed by rank or age and the run exits 1. The record and the plain
+# offhost- files are not counted in the note about entries left alone. Without a
+# hook and without any of these entries retention removes old backups whether
+# or not they were copied.
+#
+# Exit codes: 0 success; 1 any other failure (checks before the dumps, too
+# little free space, a failed dump, a failed off-host hook, a confirmation record
+# that cannot be written, any other command that fails, whatever its own exit
+# status); 2 only the retention step could not remove old backups. When that
+# happens in a run that also exits 1 for the hook or the record, 1 wins (the
+# worse state) and the retention ERROR line is printed all the same.
 #
 # Output (in <backup_dir>/<timestamp>/):
 #   postgres.sql.gz            pg_dump, restore with psql (DEPLOYMENT.md, Backup)
@@ -67,7 +90,14 @@ umask 077
 #                         the backup stays local. The dumps hold source API keys
 #                         in clear text: encrypt them in the hook before they
 #                         leave the host. A hook that fails makes this script
-#                         exit 1; the local backup is kept.
+#                         exit 1; the local backup is kept and no backup is
+#                         removed by rank or age.
+#   BACKUP_MIN_FREE_MB    with a hook or confirmations in use, a run writes a
+#                         dump only when the file system of the backup directory
+#                         has at least this many MB available (default 1024,
+#                         0 = off; a whole number up to 999999, anything else is
+#                         refused). Otherwise it ends with an error and removes
+#                         no old backup.
 
 # Every `cd` below is prefixed with an empty CDPATH: an exported CDPATH would
 # otherwise resolve a relative directory against it (and print it), so the
@@ -78,6 +108,13 @@ REPO_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." >/dev/null && pwd)"
 COMPOSE_FILE="${BACKUP_COMPOSE_FILE:-${REPO_ROOT}/docker-compose.traefik.yml}"
 ENV_FILE="${BACKUP_ENV_FILE:-${REPO_ROOT}/.env.production}"
 OFFHOST_HOOK="${BACKUP_OFFHOST_HOOK:-}"
+MIN_FREE_MB="${BACKUP_MIN_FREE_MB:-1024}"
+# Explicit digit class, not [0-9]: under glibc with a UTF-8 locale a range can
+# match other digits (fullwidth ones, for example), so a foreign directory with
+# such a name would count as a backup.
+TIMESTAMP_PATTERN='[0123456789]{8}_[0123456789]{6}'
+TIMESTAMP_RE="^${TIMESTAMP_PATTERN}\$"
+MARKER_RE="^offhost-${TIMESTAMP_PATTERN}\$"
 
 fail() {
   echo "[backup] ERROR: $*" >&2
@@ -91,12 +128,15 @@ fail() {
 trap 'echo "[backup] ERROR: command failed with exit $? (line ${LINENO})" >&2; exit 1' ERR
 
 [ -f "${COMPOSE_FILE}" ] || fail "compose file not found: ${COMPOSE_FILE}"
+if [[ ! "${MIN_FREE_MB}" =~ ^[0123456789]{1,6}$ ]]; then
+  fail "BACKUP_MIN_FREE_MB must be a whole number of MB from 0 to 999999, got '${MIN_FREE_MB}'"
+fi
 if [ -n "${OFFHOST_HOOK}" ]; then
   if [ ! -f "${OFFHOST_HOOK}" ] || [ ! -x "${OFFHOST_HOOK}" ]; then
     fail "BACKUP_OFFHOST_HOOK is not an executable file: ${OFFHOST_HOOK}"
   fi
-  # Made absolute here, before this script changes directory for the retention
-  # step, so a relative path resolves against where the script was started.
+  # Made absolute here, before this script changes into the backup directory,
+  # so a relative path resolves against where the script was started.
   OFFHOST_HOOK="$(CDPATH='' cd -- "$(dirname "${OFFHOST_HOOK}")" >/dev/null && pwd)/$(basename "${OFFHOST_HOOK}")"
 fi
 
@@ -119,6 +159,51 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 mkdir -p "${BACKUP_DIR}"
 BACKUP_DIR="$(CDPATH='' cd -- "${BACKUP_DIR}" >/dev/null && pwd)"
 BACKUP_PATH="${BACKUP_DIR}/${TIMESTAMP}"
+
+# Off-host confirmations (see Copies above). The record is this script's own
+# file: a confirmation goes with its backup, so the confirmations cannot be the
+# only sign that they are in use. Only the record's existence counts.
+RECORD="${BACKUP_DIR}/.offhost-confirmed"
+CONFIRMATIONS_IN_USE=0
+RECORD_FAILED=0
+# note_confirmations: sets CONFIRMATIONS_IN_USE when the record or an entry of
+# any kind named offhost-<backup name> exists, and writes the record when it is
+# missing; RECORD_FAILED is 1 when that write failed.
+note_confirmations() {
+  local found
+  RECORD_FAILED=0
+  if [ -e "${RECORD}" ] || [ -L "${RECORD}" ]; then
+    CONFIRMATIONS_IN_USE=1
+    return 0
+  fi
+  for found in "${BACKUP_DIR}"/offhost-*; do
+    if [[ "${found##*/}" =~ ${MARKER_RE} ]]; then
+      CONFIRMATIONS_IN_USE=1
+    fi
+  done
+  if [ "${CONFIRMATIONS_IN_USE}" -eq 1 ]; then
+    echo "off-host confirmations are in use: a backup is removed only once offhost-<its name> confirms its copy" \
+      > "${RECORD}" || RECORD_FAILED=1
+  fi
+}
+note_confirmations
+
+# Where copies are expected, do not start a dump that could fill the disk the
+# datastores may share: unconfirmed backups pile up while the copy fails.
+if { [ -n "${OFFHOST_HOOK}" ] || [ "${CONFIRMATIONS_IN_USE}" -eq 1 ]; } \
+  && [ "$((10#${MIN_FREE_MB}))" -gt 0 ]; then
+  # The device and the mount point can hold spaces, so the columns are not
+  # counted from the left: the available KiB is the field before the Capacity
+  # column, the first <digits>% with three plain numbers before it.
+  AVAILABLE_KB="$(df -Pk "${BACKUP_DIR}" | awk '{ for (i = 5; i <= NF; i++) if ($i ~ /^[0-9]+%$/ && $(i - 3) $(i - 2) $(i - 1) ~ /^[0-9]+$/) { print $(i - 1); exit } }')" \
+    || fail "cannot read the free space of ${BACKUP_DIR}: df failed"
+  [[ "${AVAILABLE_KB}" =~ ^[0123456789]+$ ]] \
+    || fail "cannot read the free space of ${BACKUP_DIR}: df reported no available size"
+  if [ "${AVAILABLE_KB}" -lt "$((10#${MIN_FREE_MB} * 1024))" ]; then
+    fail "not enough free space in ${BACKUP_DIR}: BACKUP_MIN_FREE_MB is ${MIN_FREE_MB} MB, ${AVAILABLE_KB} KB available; no dump is written and no old backup removed: free space and run again"
+  fi
+fi
+
 # No -p: the timestamp has one-second resolution, and a run that reused the
 # directory of another run could delete that run's finished backup when it
 # cleans up after its own failure.
@@ -165,6 +250,31 @@ mv "${BACKUP_PATH}/clickhouse_logs.native.gz.partial" "${BACKUP_PATH}/clickhouse
 echo "[backup] ClickHouse dump complete"
 DUMPS_COMPLETE=1
 
+# The hook and the retention step run inside the backup directory.
+CDPATH='' cd -- "${BACKUP_DIR}" >/dev/null
+echo "[backup] Backup complete: ${BACKUP_PATH}"
+ls -lh "${BACKUP_PATH}"
+
+# The off-host hook runs before retention: nothing is removed by rank or age
+# before the copy had its chance, and a failed copy removes none.
+HOOK_FAILED=0
+if [ -n "${OFFHOST_HOOK}" ]; then
+  echo "[backup] Running off-host hook: ${OFFHOST_HOOK}"
+  if "${OFFHOST_HOOK}" "${BACKUP_PATH}"; then
+    echo "[backup] Off-host hook complete"
+  else
+    HOOK_FAILED=1
+    echo "[backup] ERROR: off-host hook failed; the local backup is kept at ${BACKUP_PATH} and retention removes no backup by rank or age" >&2
+  fi
+else
+  echo "[backup] BACKUP_OFFHOST_HOOK not set: backup stays on this host only"
+fi
+# Looked at again: the hook may just have confirmed backups.
+note_confirmations
+if [ "${RECORD_FAILED}" -eq 1 ]; then
+  echo "[backup] ERROR: cannot write ${RECORD}, so retention removes no backup by rank or age; the backup is complete" >&2
+fi
+
 # Retention: keep the newest 10 backups and drop those older than 10 days.
 # Only entries this script wrote are candidates: a real directory (not a
 # symlink) named YYYYMMDD_HHMMSS that holds both finished dumps. Everything
@@ -189,11 +299,7 @@ DUMPS_COMPLETE=1
 # "Newest" is decided by the timestamp in the name; the age rule uses the
 # directory's modification time. The backup written by this run is never
 # removed.
-CDPATH='' cd -- "${BACKUP_DIR}" >/dev/null
-# Explicit digit class, not [0-9]: under glibc with a UTF-8 locale a range can
-# match other digits (fullwidth ones, for example), so a foreign directory with
-# such a name would count as a backup.
-TIMESTAMP_RE='^[0123456789]{8}_[0123456789]{6}$'
+
 # only_killed_run_files <dir>: true when every entry in <dir> (at any depth) is
 # a regular file (not a symlink, not a directory) with one of the four names a
 # killed run of this script can leave: postgres.sql.gz and
@@ -224,6 +330,11 @@ for entry in "${BACKUP_DIR}"/* "${BACKUP_DIR}"/.[!.]* "${BACKUP_DIR}"/..?*; do
     continue
   fi
   entry_name="${entry##*/}"
+  # The record and the confirmations are not foreign entries.
+  if [ "${entry}" = "${RECORD}" ] \
+    || { [[ "${entry_name}" =~ ${MARKER_RE} ]] && [ -f "${entry}" ] && [ ! -L "${entry}" ]; }; then
+    continue
+  fi
   if [[ "${entry_name}" =~ ${TIMESTAMP_RE} ]] \
     && [ -d "${entry}" ] && [ ! -L "${entry}" ] \
     && [ -f "${entry}/postgres.sql.gz" ] \
@@ -253,7 +364,8 @@ if [ "${LEFT_ALONE}" -gt 0 ]; then
   fi
   echo "[backup] Retention left ${LEFT_ALONE} ${NOUN} in ${BACKUP_DIR} alone (not a complete YYYYMMDD_HHMMSS backup directory written by this script)" >&2
 fi
-if [ "${#RETAINABLE[@]}" -gt 0 ]; then
+# The one place that removes backups by rank or age.
+if [ "${#RETAINABLE[@]}" -gt 0 ] && [ "${HOOK_FAILED}" -eq 0 ] && [ "${RECORD_FAILED}" -eq 0 ]; then
   RANK=0
   # Newest name first; every name here matched TIMESTAMP_RE, so it holds no
   # newline and no character that could be read as an option or a path.
@@ -264,9 +376,17 @@ if [ "${#RETAINABLE[@]}" -gt 0 ]; then
     fi
     entry="${BACKUP_DIR}/${entry_name}"
     if [ "${RANK}" -gt 10 ] || [ -n "$(find "${entry}" -maxdepth 0 -mtime +10 2>/dev/null)" ]; then
+      marker="${BACKUP_DIR}/offhost-${entry_name}"
+      if [ "${CONFIRMATIONS_IN_USE}" -eq 1 ] && { [ ! -f "${marker}" ] || [ -L "${marker}" ]; }; then
+        echo "[backup] kept the backup ${entry}: it is due for removal but its off-host copy is not confirmed (create the file ${marker} once the copy is verified)" >&2
+        continue
+      fi
       if ! rm -rf -- "${entry}"; then
         echo "[backup] WARNING: could not remove the old backup ${entry}" >&2
         RETENTION_FAILED=$((RETENTION_FAILED + 1))
+      elif [ "${CONFIRMATIONS_IN_USE}" -eq 1 ] && ! rm -f -- "${marker}"; then
+        # only now: what is left of a backup rm could not remove stays confirmed
+        echo "[backup] WARNING: removed the old backup ${entry} but not its confirmation ${marker}" >&2
       fi
     fi
   done < <(printf '%s\n' "${RETAINABLE[@]}" | LC_ALL=C sort -r)
@@ -284,24 +404,15 @@ if [ "${#STALE_INCOMPLETE[@]}" -gt 0 ]; then
     fi
   done
 fi
-# Reported now, acted on (exit 2) after the off-host hook, so the hook still
-# gets the good backup. The EXIT trap keeps it: the dumps are complete.
+# Reported here, acted on (exit status) below. The EXIT trap keeps the new
+# backup: the dumps are complete.
 if [ "${RETENTION_FAILED}" -gt 0 ]; then
   echo "[backup] ERROR: retention could not remove ${RETENTION_FAILED} old backup(s); the backup is complete" >&2
 fi
 
-echo "[backup] Backup complete: ${BACKUP_PATH}"
-ls -lh "${BACKUP_PATH}"
-
-if [ -n "${OFFHOST_HOOK}" ]; then
-  echo "[backup] Running off-host hook: ${OFFHOST_HOOK}"
-  "${OFFHOST_HOOK}" "${BACKUP_PATH}" \
-    || fail "off-host hook failed; the local backup is kept at ${BACKUP_PATH}"
-  echo "[backup] Off-host hook complete"
-else
-  echo "[backup] BACKUP_OFFHOST_HOOK not set: backup stays on this host only"
+if [ "${HOOK_FAILED}" -eq 1 ] || [ "${RECORD_FAILED}" -eq 1 ]; then
+  exit 1
 fi
-
 if [ "${RETENTION_FAILED}" -gt 0 ]; then
   exit 2
 fi

@@ -429,7 +429,7 @@ It publishes default Node process metrics plus Telerithm series for HTTP request
 
 ## Backup
 
-`scripts/backup.sh` dumps both datastores of the stack this guide deploys (`docker-compose.traefik.yml`, with `.env.production` when it exists). The ClickHouse part of it is the `logs` table only (`scripts/backup.sh:160`); `backend/clickhouse/init.sql:17` also creates an `anomalies` table, which no code writes today (see [docs/okf/clickhouse-retention-and-memory-limits.md](docs/okf/clickhouse-retention-and-memory-limits.md)), so today the dump covers every ClickHouse table that can hold data. Nothing detects the gap when that stops being true: a new ClickHouse table that code starts writing is not dumped until `scripts/backup.sh` and the restore steps below are extended for it. The script exits non-zero without writing anything when that compose file is missing or its `postgres` or `clickhouse` service is not running, so a scheduled run cannot report success for a stack that is not the production one.
+`scripts/backup.sh` dumps both datastores of the stack this guide deploys (`docker-compose.traefik.yml`, with `.env.production` when it exists). The ClickHouse part of it is the `logs` table only (`scripts/backup.sh:245`); `backend/clickhouse/init.sql:17` also creates an `anomalies` table, which no code writes today (see [docs/okf/clickhouse-retention-and-memory-limits.md](docs/okf/clickhouse-retention-and-memory-limits.md)), so today the dump covers every ClickHouse table that can hold data. Nothing detects the gap when that stops being true: a new ClickHouse table that code starts writing is not dumped until `scripts/backup.sh` and the restore steps below are extended for it. The script exits non-zero without writing anything when that compose file is missing or its `postgres` or `clickhouse` service is not running, so a scheduled run cannot report success for a stack that is not the production one.
 
 ```bash
 # Manual run
@@ -439,11 +439,12 @@ It publishes default Node process metrics plus Telerithm series for HTTP request
 0 2 * * * /root/git/telerithm/scripts/backup.sh /backups/telerithm
 ```
 
-Each run writes `<backup_dir>/<timestamp>/postgres.sql.gz` and `clickhouse_logs.native.gz` and keeps the latest 10 runs, at most 10 days. That cleanup only touches directories named `YYYYMMDD_HHMMSS` (not symlinks) that hold both dumps, plus one kind of leftover: a directory with such a name that lacks one of the dumps (a run killed before it could clean up) is removed once its modification time is more than 2 whole days old (`find -mtime +2`, so a directory 2.5 days old stays and one 3.5 days old goes) and only if everything in it is a regular file this script writes (`postgres.sql.gz`, `clickhouse_logs.native.gz` or either name with `.partial` appended; an empty directory counts), and the run prints one `Removed the stale incomplete backup directory` line per directory. Everything else in `<backup_dir>` is left alone, with one line on stderr saying how many entries (other names, files, symlinks, an incomplete directory that is not yet 3 days old, because another run may still be writing it, and an old incomplete directory that holds anything else: a foreign file, a subdirectory or a symlink, which a person may have put there); the directory of the running backup is never removed. An old backup or a stale incomplete directory that cannot be removed (permissions, a busy mount) is a warning on stderr per entry, naming the path; the run goes on, runs the off-host hook for the new backup, and then exits 2 with `ERROR: retention could not remove N old backup(s); the backup is complete`, so a cron job or monitor sees that housekeeping has stopped. The new backup is kept in that case. When `rm` removed an old backup's dumps but not the rest (a locked subdirectory), that run exits 2: the entry is no longer a complete backup and holds a subdirectory, so it is left alone from then on: later runs exit 0 and only the stderr line about entries left alone shows it, until you remove it by hand. An old backup `rm` cannot remove at all stays complete, so every later run warns and exits 2 again until it is removed. Exit codes: 0 success, 1 any other failure (checks before the dumps, a failed dump, a failed off-host hook, any other failed top-level command, whatever its own exit status), 2 only the retention step failed; when the hook fails as well, 1 wins and the retention error line is still printed. A run that fails midway removes its own directory. Environment variables:
+Each run writes `<backup_dir>/<timestamp>/postgres.sql.gz` and `clickhouse_logs.native.gz` and, after the off-host hook, keeps the latest 10 runs, at most 10 days; a failed hook or a missing confirmation keeps a backup longer (both below). That cleanup only touches directories named `YYYYMMDD_HHMMSS` (not symlinks) that hold both dumps, plus one kind of leftover: a directory with such a name that lacks one of the dumps (a run killed before it could clean up) is removed once its modification time is more than 2 whole days old (`find -mtime +2`, so a directory 2.5 days old stays and one 3.5 days old goes) and only if everything in it is a regular file this script writes (`postgres.sql.gz`, `clickhouse_logs.native.gz` or either name with `.partial` appended; an empty directory counts), and the run prints one `Removed the stale incomplete backup directory` line per directory. Everything else in `<backup_dir>` is left alone, with one line on stderr saying how many entries (other names, files, symlinks, an incomplete directory that is not yet 3 days old, because another run may still be writing it, and an old incomplete directory that holds anything else: a foreign file, a subdirectory or a symlink, which a person may have put there); the confirmation files and their record (below) are not counted; the directory of the running backup is never removed. An old backup or a stale incomplete directory that cannot be removed (permissions, a busy mount) is a warning on stderr per entry, naming the path; the run goes on and then exits 2 with `ERROR: retention could not remove N old backup(s); the backup is complete`, so a cron job or monitor sees that housekeeping has stopped. The new backup is kept in that case. When `rm` removed an old backup's dumps but not the rest (a locked subdirectory), that run exits 2: the entry is no longer a complete backup and holds a subdirectory, so it is left alone from then on: later runs exit 0 and only the stderr line about entries left alone shows it, until you remove it by hand. An old backup `rm` cannot remove at all stays complete, so every later run warns and exits 2 again until it is removed. Exit codes: 0 success, 1 any other failure (checks before the dumps, too little free space, a failed dump, a failed off-host hook, a confirmation record that cannot be written, any other failed top-level command, whatever its own exit status), 2 only the retention step failed; when the hook fails or the record cannot be written as well, 1 wins and the retention error line is still printed. A run that fails midway removes its own directory. Environment variables:
 
 - `BACKUP_COMPOSE_FILE`: compose file of the stack to back up (default: `docker-compose.traefik.yml` in the repository root).
 - `BACKUP_ENV_FILE`: env file passed to compose (default: `.env.production` in the repository root; skipped when it does not exist).
-- `BACKUP_OFFHOST_HOOK`: path of an executable that copies the finished backup off the host. It is called with the backup directory as its only argument. Unset or empty means the backup stays on this host. A failing hook makes the script exit 1 and keeps the local backup.
+- `BACKUP_OFFHOST_HOOK`: path of an executable that copies the finished backup off the host. It is called with the backup directory as its only argument. Unset or empty means the backup stays on this host. A failing hook makes the script exit 1, keeps the local backup and removes no backup by rank or age (a stale incomplete directory, which is no backup, still goes).
+- `BACKUP_MIN_FREE_MB`: free space in MB that the file system of the backup directory needs before a dump is written (default `1024`, `0` turns the check off; a whole number up to 999999, anything else is refused). It is checked only when a hook is set or confirmations are in use (below).
 
 The dumps hold user data, so the script runs with `umask 077`: the directories it creates are 0700 and the dumps 0600, whatever the caller's umask. An off-host hook inherits that umask. The script does not change the mode of a backup directory that already exists, because it may be a shared one, and it does not touch earlier backups. Tighten those once, as the user that owns them (replace `/backups/telerithm` with your backup directory; only the `YYYYMMDD_HHMMSS` directories in it and the files directly inside them are changed):
 
@@ -458,20 +459,49 @@ find -H /backups/telerithm -mindepth 2 -maxdepth 2 -type f \
 
 Dumps you made by hand with the commands below before they set `umask 077` (`backup_*.sql`, `backup.sql`, `pre-restore.sql`, `logs_backup.native`) need a `chmod 600` by name. The `umask` works on new files only: a command that writes over an existing file keeps that file's mode, so tighten or remove the old file first.
 
-A backup that stays on the server is lost with the server. Set `BACKUP_OFFHOST_HOOK` to a script that copies the directory to storage you control. The dumps hold every user's data and password hashes, and a dump taken before the migration `20261219160000_hash_log_source_keys` also holds the source API keys in clear text (see Security model), so the hook should encrypt before the data leaves the host, for example:
+A backup that stays on the server is lost with the server. Set `BACKUP_OFFHOST_HOOK` to a script that copies the backups to storage you control. The dumps hold every user's data and password hashes, and a dump taken before the migration `20261219160000_hash_log_source_keys` also holds the source API keys in clear text (see Security model), so the hook should encrypt before the data leaves the host. This example copies, verifies and then confirms; it needs `age`, `ssh`, `scp` and `sha256sum` on the server and `sha256sum` on the backup host:
 
 ```bash
 #!/usr/bin/env bash
-# /root/bin/telerithm-offsite.sh (chmod +x); $1 is the backup directory
+# /root/bin/telerithm-offsite.sh (chmod +x); $1 is the new backup directory.
+# Copies every complete backup that is not confirmed yet, so a night whose copy
+# failed is caught up by the next one.
 set -euo pipefail
-tar -C "$(dirname "$1")" -cz "$(basename "$1")" \
-  | age -r "$AGE_RECIPIENT" \
-  | ssh backup@backup-host "cat > telerithm-$(basename "$1").tar.gz.age"
+umask 077
+root="$(dirname "$1")"
+host=backup@backup-host
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+for src in "$root"/*; do
+  name="$(basename "$src")"
+  [[ "$name" =~ ^[0-9]{8}_[0-9]{6}$ ]] || continue
+  [ -f "$src/postgres.sql.gz" ] && [ -f "$src/clickhouse_logs.native.gz" ] || continue
+  [ ! -e "$root/offhost-$name" ] || continue
+  file="telerithm-$name.tar.gz.age"
+  tar -C "$root" -cz "$name" | age -r "$AGE_RECIPIENT" > "$work/$file"
+  scp -q "$work/$file" "$host:$file"
+  here="$(sha256sum < "$work/$file")"
+  there="$(ssh "$host" "sha256sum < $file")"
+  [ "$here" = "$there" ] || { echo "copy of $name not verified" >&2; exit 1; }
+  : > "$root/offhost-$name"
+  rm -f "$work/$file"
+done
 ```
 
-Then run `BACKUP_OFFHOST_HOOK=/root/bin/telerithm-offsite.sh ./scripts/backup.sh /backups/telerithm` (in cron, put the variable in the crontab line or in the cron environment). The script does not run restores: test one against a scratch stack before relying on the backups.
+Then run `BACKUP_OFFHOST_HOOK=/root/bin/telerithm-offsite.sh ./scripts/backup.sh /backups/telerithm` with `AGE_RECIPIENT` set (in cron, put both variables in the crontab line or in the cron environment). The script does not run restores: test one against a scratch stack before relying on the backups.
 
-The commands below are the manual equivalents and the restore steps. The script's ClickHouse file is gzip-compressed Native, so check and decompress both script files first, and stop if a command fails: `gunzip -t` finds a truncated archive, which `gunzip -c` would still partly write (`(umask 077; gunzip -t postgres.sql.gz && gunzip -c postgres.sql.gz > backup.sql)`, `(umask 077; gunzip -t clickhouse_logs.native.gz && gunzip -c clickhouse_logs.native.gz > logs_backup.native)`; the `umask` keeps the decompressed copies readable by you only). Every `exec` below whose output is redirected to a file uses `-T`: it turns off the pseudo-terminal Compose would otherwise allocate, whose line-ending conversion corrupts a redirected dump (`scripts/backup.sh` dumps the same way, `exec -T` at `scripts/backup.sh:150`).
+**Confirmations.** A plain file `offhost-<name of the backup>` (for example `offhost-20260101_020000`) at the top of the backup directory, not inside the backup, confirms that backup; its content is not read. Create it only once the copy is verified, as the example does; a separate copy job may do the same instead of the hook.
+
+- Confirmations are in use as soon as any entry of that exact name form exists, or the record `.offhost-confirmed`, which the script writes when it sees one. From then on a backup due for removal (by rank or age) without a confirmation stays, and each run names it on stderr. The run still exits 0, so watch the cron output.
+- A directory, a symbolic link or anything else under such a name confirms nothing. A name that only resembles the form is an ordinary foreign entry.
+- A confirmation is removed only after its backup was removed. The record stays, so the scheme does not end with the last confirmation; to end it, delete the record and every `offhost-` entry. If the record cannot be written, the run removes no backup by rank or age and exits 1.
+- Backups made before the first confirmation have none: the example copies and confirms them at its next run; otherwise create their files yourself or remove them by hand.
+
+**What protects a backup without confirmations.** A hook that creates none protects only while it fails: the failed run removes nothing by rank or age, but the next run whose hook succeeds rotates again, and an earlier backup whose own copy failed goes by rank and age like any other. With neither a hook nor a confirmation the script rotates the local backups as described above.
+
+**Disk space.** Backups that are not confirmed, or kept by a failing hook, pile up. With a hook or confirmations in use, a run that finds less than `BACKUP_MIN_FREE_MB` free stops before it writes a dump, so the backups do not fill the disk the datastores use. Such a run removes nothing either, also no confirmed backup: repair the copy job, then free space by hand, or lower `BACKUP_MIN_FREE_MB` for one run so that retention can remove what is due and confirmed.
+
+The commands below are the manual equivalents and the restore steps. The script's ClickHouse file is gzip-compressed Native, so check and decompress both script files first, and stop if a command fails: `gunzip -t` finds a truncated archive, which `gunzip -c` would still partly write (`(umask 077; gunzip -t postgres.sql.gz && gunzip -c postgres.sql.gz > backup.sql)`, `(umask 077; gunzip -t clickhouse_logs.native.gz && gunzip -c clickhouse_logs.native.gz > logs_backup.native)`; the `umask` keeps the decompressed copies readable by you only). Every `exec` below whose output is redirected to a file uses `-T`: it turns off the pseudo-terminal Compose would otherwise allocate, whose line-ending conversion corrupts a redirected dump (`scripts/backup.sh` dumps the same way, `exec -T` at `scripts/backup.sh:235`).
 
 ### PostgreSQL
 

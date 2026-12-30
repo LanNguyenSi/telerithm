@@ -43,7 +43,7 @@ case "${HOME}" in
   "${SCRATCH}"/*) ;;
   *) echo "FATAL: HOME is not inside the scratch directory" >&2; exit 2 ;;
 esac
-unset CLAUDE_CONFIG_DIR CODEX_HOME BACKUP_COMPOSE_FILE BACKUP_ENV_FILE BACKUP_OFFHOST_HOOK
+unset CLAUDE_CONFIG_DIR CODEX_HOME BACKUP_COMPOSE_FILE BACKUP_ENV_FILE BACKUP_OFFHOST_HOOK BACKUP_MIN_FREE_MB
 
 # --- stub docker -------------------------------------------------------------
 # Behaviour is steered by environment variables:
@@ -351,10 +351,15 @@ else bad "mkdir race: rc=${RC} out=${OUT} files=$(find "${D4E}" 2>/dev/null)"; f
 # --- 5. off-host hook ----------------------------------------------------------
 HOOK="${SCRATCH}/hook.sh"
 HOOK_LOG="${SCRATCH}/hook.log"
+# HOOK_MARK: the hook confirms the backup of that name. HOOK_LOCK: it then makes
+# the backup directory read-only. HOOK_FAIL: it exits non-zero.
 cat > "${HOOK}" <<'HOOKEOF'
 #!/usr/bin/env bash
 echo "hook called with: $*" >> "${HOOK_LOG}"
+echo "hook cwd: $(pwd -P)" >> "${HOOK_LOG}"
 ls "$1" >> "${HOOK_LOG}"
+[ -z "${HOOK_MARK:-}" ] || : > "$(dirname "$1")/offhost-${HOOK_MARK}"
+[ -z "${HOOK_LOCK:-}" ] || chmod 555 "$(dirname "$1")"
 [ -z "${HOOK_FAIL:-}" ]
 HOOKEOF
 chmod +x "${HOOK}"
@@ -381,8 +386,9 @@ BK6="$(find "${D6}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 if [ "${RC}" -eq 0 ] \
   && [ "$(grep -c '^hook called with:' "${HOOK_LOG}")" = "1" ] \
   && grep -qxF "hook called with: ${BK6}" "${HOOK_LOG}" \
-  && grep -q "postgres.sql.gz" "${HOOK_LOG}" && grep -q "clickhouse_logs.native.gz" "${HOOK_LOG}"; then
-  ok "hook set: called once with the backup directory holding both dumps"
+  && grep -q "postgres.sql.gz" "${HOOK_LOG}" && grep -q "clickhouse_logs.native.gz" "${HOOK_LOG}" \
+  && grep -qxF "hook cwd: ${D6}" "${HOOK_LOG}"; then
+  ok "hook set: called once, in the backup directory, with the backup directory holding both dumps"
 else bad "hook set: rc=${RC} hooklog=$(cat "${HOOK_LOG}")"; fi
 
 # 5d. set but failing: non-zero exit, local backup kept
@@ -630,6 +636,14 @@ hook_ran_on() {
   path="${line#hook called with: }"
   [ "$(dirname "${path}")" = "$1" ] && [ -s "${path}/postgres.sql.gz" ] && [ -s "${path}/clickhouse_logs.native.gz" ]
 }
+# hook_ran_on_new <dir>: the hook ran once, on the backup whose dumps are not
+# empty (the fixtures' dumps are empty files)
+hook_ran_on_new() {
+  local path
+  hook_ran_on "$1" || return 1
+  path="$(grep '^hook called with:' "${HOOK_LOG}")"
+  [ -s "${path#hook called with: }/postgres.sql.gz" ]
+}
 PROBE="${SCRATCH}/probe-locked"
 mkdir -p "${PROBE}/locked"
 chmod 555 "${PROBE}/locked"
@@ -665,26 +679,22 @@ else
     ok "retention removal (age): prune fail / hook ok: warning, loop goes on, hook runs, exit 2, new backup kept"
   else bad "prune fail / hook ok: rc=${RC} out=${OUT} hooklog=$(cat "${HOOK_LOG}")"; fi
 
-  # prune ok / hook fail: exit 1 (the hook failure), no retention error
-  DF3="${SCRATCH}/b19c"; mk_age_fixture "${DF3}" 0; : > "${HOOK_LOG}"
-  HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup pruneok_hookfail "${DF3}"
-  if [ "${RC}" -eq 1 ] && grep -q "off-host hook failed" <<< "${OUT}" && ! grep -q "retention could not remove" <<< "${OUT}" \
-    && hook_ran_on "${DF3}"; then
-    ok "retention removal: prune ok / hook fail: exit 1, hook failure reported, backup kept"
-  else bad "prune ok / hook fail: rc=${RC} out=${OUT}"; fi
-
-  # prune fail / hook fail: exit 1 wins, both reported, backup kept
-  DF4="${SCRATCH}/b19d"; mk_age_fixture "${DF4}" 1; : > "${HOOK_LOG}"
-  HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup prunefail_hookfail "${DF4}"
-  # the hook got the new backup, and after the run it is still the one complete
-  # backup with real dumps (the fixtures' dumps are empty files)
-  if [ "${RC}" -eq 1 ] && grep -q "off-host hook failed" <<< "${OUT}" \
-    && grep -qF "ERROR: retention could not remove 1 old backup(s)" <<< "${OUT}" \
-    && hook_ran_on "${DF4}" \
-    && [ "$(find "${DF4}" -mindepth 2 -maxdepth 2 -name postgres.sql.gz -size +0 | wc -l | tr -d ' ')" = "1" ] \
-    && [ "$(find "${DF4}" -mindepth 2 -maxdepth 2 -name clickhouse_logs.native.gz -size +0 | wc -l | tr -d ' ')" = "1" ]; then
-    ok "retention removal: prune fail / hook fail: exit 1 wins, both errors printed, backup kept"
-  else bad "prune fail / hook fail: rc=${RC} out=${OUT} files=$(find "${DF4}" -type f)"; fi
+  # hook fail, with old backups due (removable, or one that rm could not
+  # remove): exit 1, the run says it removes nothing and does not even try
+  for stuck in 0 1; do
+    DF3="${SCRATCH}/b19c-${stuck}"; mk_age_fixture "${DF3}" "${stuck}"; : > "${HOOK_LOG}"
+    HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup hookfail "${DF3}"
+    if [ "${RC}" -eq 1 ] \
+      && grep -qF "off-host hook failed; the local backup is kept at" <<< "${OUT}" \
+      && grep -qF "retention removes no backup by rank or age" <<< "${OUT}" \
+      && ! grep -q "WARNING" <<< "${OUT}" && ! grep -q "retention could not remove" <<< "${OUT}" \
+      && present "${DF3}/20010101_000000/postgres.sql.gz" "${DF3}/20010101_000000/clickhouse_logs.native.gz" \
+        "${DF3}/20010102_000000/postgres.sql.gz" "${DF3}/20010102_000000/clickhouse_logs.native.gz" \
+      && [ "$(valid_count "${DF3}")" = "3" ] \
+      && hook_ran_on_new "${DF3}"; then
+      ok "hook fails (a stuck old backup: ${stuck}): exit 1, no old backup removed or tried, new backup kept"
+    else bad "hook fail, stuck ${stuck}: rc=${RC} out=${OUT} files=$(find "${DF3}" -type f)"; fi
+  done
 
   # prune fail, no hook configured: exit 2, says the backup stays local
   DF5="${SCRATCH}/b19e"; mk_age_fixture "${DF5}" 1; : > "${HOOK_LOG}"
@@ -1023,6 +1033,342 @@ else
   else bad "mode-444 stale directory: rc=${RC} out=${OUT}"; fi
 fi
 chmod -R u+rwx "${SCRATCH}" 2>/dev/null
+
+# --- 6i. a failed copy hook removes nothing by rank or age ----------------------
+OLD=202001010000
+RECENT_STAMP="$(days_ago 1)"
+# the count rule: 12 recent backups plus the new one, three over the limit
+DH1="${SCRATCH}/h1"
+mkdir -p "${DH1}"
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do mk_backup "${DH1}" "200101${i}_000000" "${RECENT_STAMP}"; done
+HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup hookfail_count "${DH1}"
+if [ "${RC}" -eq 1 ] && [ "$(valid_count "${DH1}")" = "13" ]; then
+  ok "hook fails: no backup is removed by rank either"
+else bad "hook fail, count rule: rc=${RC} valid=$(valid_count "${DH1}") out=${OUT}"; fi
+
+# a confirmed backup stays too, with its confirmation
+DH2="${SCRATCH}/h2"
+mk_backup "${DH2}" 20010101_000000 "${OLD}"
+: > "${DH2}/offhost-20010101_000000"
+HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup hookfail_confirmed "${DH2}"
+if [ "${RC}" -eq 1 ] && present "${DH2}/20010101_000000/postgres.sql.gz" "${DH2}/offhost-20010101_000000"; then
+  ok "hook fails: a confirmed old backup and its confirmation stay"
+else bad "hook fail, confirmed: rc=${RC} out=${OUT} files=$(find "${DH2}")"; fi
+
+# a stale incomplete directory is no backup and still goes; one that rm cannot
+# remove is reported, and the hook failure's exit 1 wins over retention's 2
+DH3="${SCRATCH}/h3"
+mkdir -p "${DH3}/20010102_000000"
+touch -t 200001010000 "${DH3}/20010102_000000"
+STUCK3=0
+PROBE3="${SCRATCH}/probe-locked3"
+mkdir -p "${PROBE3}/locked"
+chmod 555 "${PROBE3}/locked"
+if [ "$(id -u)" != "0" ] && [ ! -w "${PROBE3}/locked" ]; then
+  STUCK3=1
+  mkdir -p "${DH3}/20010101_000000"
+  : > "${DH3}/20010101_000000/postgres.sql.gz.partial"
+  chmod 555 "${DH3}/20010101_000000"
+  touch -t 200001010000 "${DH3}/20010101_000000"
+fi
+HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup hookfail_stale "${DH3}"
+if [ "${RC}" -eq 1 ] && gone "${DH3}/20010102_000000" \
+  && { [ "${STUCK3}" -eq 0 ] || grep -qF "ERROR: retention could not remove 1 old backup(s); the backup is complete" <<< "${OUT}"; }; then
+  ok "hook fails: a stale incomplete directory still goes, exit 1 also when retention fails"
+else bad "hook fail, stale: rc=${RC} stuck=${STUCK3} out=${OUT}"; fi
+chmod -R u+rwx "${SCRATCH}" 2>/dev/null
+
+# --- 6j. off-host confirmations -------------------------------------------------
+# The plain file offhost-<name> confirms the backup <name>. Once an entry of that
+# name form, or the record .offhost-confirmed, exists, only confirmed backups are
+# removed.
+A=20010101_000000
+B=20010102_000000
+ERRF="${SCRATCH}/stderr.txt"
+# run_split <backup_dir>: runs backup.sh with stdout in OUT and stderr in ERR
+run_split() {
+  : > "${STUB_LOG}"
+  OUT="$(bash "${BACKUP_SH}" "$1" 2>"${ERRF}")"
+  RC=$?
+  ERR="$(cat "${ERRF}")"
+}
+# old_pairs <dir>: the two backups A and B, both older than 10 days
+old_pairs() { mk_backup "$1" "${A}" "${OLD}"; mk_backup "$1" "${B}" "${OLD}"; }
+# kept_named <dir> <name>: stderr names the backup as kept for want of a confirmation
+kept_named() {
+  grep -qF "kept the backup $1/$2: it is due for removal but its off-host copy is not confirmed (create the file $1/offhost-$2 once the copy is verified)" <<< "${ERR}"
+}
+# put <kind> <path>: an entry of that kind
+put() {
+  case "$1" in
+    file) : > "$2" ;;
+    directory) mkdir "$2" ;;
+    symlink-to-file) : > "${SCRATCH}/kind-file" && ln -s "${SCRATCH}/kind-file" "$2" ;;
+    symlink-to-dir) mkdir -p "${SCRATCH}/kind-dir" && ln -s "${SCRATCH}/kind-dir" "$2" ;;
+    dangling-symlink) ln -s "${SCRATCH}/kind-absent" "$2" ;;
+    fifo) mkfifo "$2" ;;
+  esac
+}
+
+# what stands under A's confirmation name: every kind starts the scheme (B stays),
+# only a plain file confirms A
+for kind in file directory symlink-to-file symlink-to-dir dangling-symlink fifo; do
+  DC1="${SCRATCH}/c1-${kind}"
+  old_pairs "${DC1}"
+  put "${kind}" "${DC1}/offhost-${A}"
+  run_split "${DC1}"
+  if [ "${kind}" = file ]; then
+    if [ "${RC}" -eq 0 ] && gone "${DC1}/${A}" "${DC1}/offhost-${A}" && present "${DC1}/${B}/postgres.sql.gz" "${DC1}/.offhost-confirmed" \
+      && kept_named "${DC1}" "${B}" && [ "$(grep -c 'kept the backup' <<< "${ERR}")" = "1" ] \
+      && ! grep -q "Retention left" <<< "${ERR}"; then
+      ok "confirmation ${kind}: the confirmed backup goes with it, the other stays and is named; neither is counted as foreign"
+    else bad "confirmation ${kind}: rc=${RC} err=${ERR} files=$(find "${DC1}")"; fi
+  else
+    if [ "${RC}" -eq 0 ] && present "${DC1}/${A}/postgres.sql.gz" "${DC1}/${B}/postgres.sql.gz" "${DC1}/offhost-${A}" "${DC1}/.offhost-confirmed" \
+      && kept_named "${DC1}" "${A}" && kept_named "${DC1}" "${B}" \
+      && grep -qF "Retention left 1 entry in ${DC1} alone" <<< "${ERR}"; then
+      ok "confirmation name holding a ${kind}: confirms nothing, both old backups stay and are named"
+    else bad "confirmation name holding a ${kind}: rc=${RC} err=${ERR} files=$(find "${DC1}")"; fi
+  fi
+done
+
+# names that only resemble a confirmation do not start the scheme
+RESEMBLES=("offhost-20010101" "offhost-20010101_00000" "offhost-20010101_0000000" "offhost-20010101-000000"
+  "offhost-2001-01-01" "offhost-${A}.partial" "xoffhost-${A}" ".offhost-${A}")
+n=0
+for name in "${RESEMBLES[@]}"; do
+  n=$((n + 1))
+  DC2="${SCRATCH}/c2-${n}"
+  old_pairs "${DC2}"
+  : > "${DC2}/${name}"
+  run_split "${DC2}"
+  if [ "${RC}" -eq 0 ] && gone "${DC2}/${A}" "${DC2}/${B}" "${DC2}/.offhost-confirmed" && present "${DC2}/${name}" \
+    && ! grep -q "kept the backup" <<< "${ERR}" && grep -qF "Retention left 1 entry in ${DC2} alone" <<< "${ERR}"; then
+    ok "name ${name}: not a confirmation, retention as without one"
+  else bad "name ${name}: rc=${RC} err=${ERR} files=$(find "${DC2}")"; fi
+done
+
+# the record alone, whatever stands under its name, keeps the scheme on
+for kind in file directory dangling-symlink; do
+  DC3="${SCRATCH}/c3-${kind}"
+  old_pairs "${DC3}"
+  put "${kind}" "${DC3}/.offhost-confirmed"
+  run_split "${DC3}"
+  if [ "${RC}" -eq 0 ] && present "${DC3}/${A}/postgres.sql.gz" "${DC3}/${B}/postgres.sql.gz" \
+    && kept_named "${DC3}" "${A}" && ! grep -q "Retention left" <<< "${ERR}"; then
+    ok "record (${kind}) without any confirmation: unconfirmed old backups stay, the record is not counted"
+  else bad "record ${kind}: rc=${RC} err=${ERR} files=$(find "${DC3}")"; fi
+done
+
+# the scheme does not end with the last confirmation
+DC4="${SCRATCH}/c4"
+mk_backup "${DC4}" "${A}" "${OLD}"
+: > "${DC4}/offhost-${A}"
+run_split "${DC4}"
+FIRST_RC="${RC}"
+mk_backup "${DC4}" "${B}" "${OLD}"
+sleep 1
+run_split "${DC4}"
+if [ "${FIRST_RC}" -eq 0 ] && [ "${RC}" -eq 0 ] && gone "${DC4}/${A}" "${DC4}/offhost-${A}" \
+  && present "${DC4}/${B}/postgres.sql.gz" && kept_named "${DC4}" "${B}"; then
+  ok "after the last confirmation went with its backup, an unconfirmed old backup still stays"
+else bad "scheme after the last confirmation: rc=${FIRST_RC}/${RC} err=${ERR} files=$(find "${DC4}")"; fi
+
+# the record is written as soon as a confirmation is seen, also by a run that
+# fails before retention: the confirmation may be gone at the next run
+DC5="${SCRATCH}/c5"
+mk_backup "${DC5}" "${A}" "${OLD}"
+: > "${DC5}/offhost-${B}"
+STUB_PG_FAIL=1 run_split "${DC5}"
+FIRST_RC="${RC}"
+rm -f "${DC5}/offhost-${B}"
+sleep 1
+run_split "${DC5}"
+if [ "${FIRST_RC}" -eq 1 ] && [ "${RC}" -eq 0 ] && present "${DC5}/${A}/postgres.sql.gz" && kept_named "${DC5}" "${A}"; then
+  ok "a failed run records the confirmation it saw: the next run keeps the unconfirmed backup"
+else bad "record from a failed run: rc=${FIRST_RC}/${RC} err=${ERR} files=$(find "${DC5}")"; fi
+
+# a confirmation the hook creates counts in the same run
+DC6="${SCRATCH}/c6"
+old_pairs "${DC6}"
+: > "${HOOK_LOG}"
+HOOK_MARK="${A}" BACKUP_OFFHOST_HOOK="${HOOK}" run_split "${DC6}"
+if [ "${RC}" -eq 0 ] && gone "${DC6}/${A}" "${DC6}/offhost-${A}" && present "${DC6}/${B}/postgres.sql.gz" "${DC6}/.offhost-confirmed" \
+  && kept_named "${DC6}" "${B}"; then
+  ok "a confirmation created by the hook counts in the same run"
+else bad "hook confirms: rc=${RC} err=${ERR} files=$(find "${DC6}")"; fi
+
+# the count rule: over the limit only the confirmed one goes; a confirmed backup
+# within the limit keeps its confirmation
+DC7="${SCRATCH}/c7"
+mkdir -p "${DC7}"
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do mk_backup "${DC7}" "200101${i}_000000" "${RECENT_STAMP}"; done
+: > "${DC7}/offhost-20010102_000000"
+: > "${DC7}/offhost-20010108_000000"
+run_split "${DC7}"
+if [ "${RC}" -eq 0 ] && gone "${DC7}/20010102_000000" "${DC7}/offhost-20010102_000000" \
+  && present "${DC7}/20010101_000000" "${DC7}/20010103_000000" "${DC7}/20010108_000000" "${DC7}/offhost-20010108_000000" \
+  && kept_named "${DC7}" 20010101_000000 && kept_named "${DC7}" 20010103_000000 \
+  && [ "$(grep -c 'kept the backup' <<< "${ERR}")" = "2" ]; then
+  ok "count rule with confirmations: only the confirmed backup over the limit goes, the others are named"
+else bad "count rule with confirmations: rc=${RC} err=${ERR} files=$(find "${DC7}" -maxdepth 1 | sort | tr '\n' ' ')"; fi
+
+# a confirmation that cannot be removed is a warning, not a failed run
+RM_STUB="${SCRATCH}/rmstub"
+mkdir -p "${RM_STUB}"
+cat > "${RM_STUB}/rm" <<'RMSTUB'
+#!/usr/bin/env bash
+case "${!#}" in */offhost-*) exit 1 ;; esac
+exec "${STUB_REAL_RM}" "$@"
+RMSTUB
+chmod +x "${RM_STUB}/rm"
+REAL_RM="$(command -v rm)"
+DC8="${SCRATCH}/c8"
+mk_backup "${DC8}" "${A}" "${OLD}"
+: > "${DC8}/offhost-${A}"
+PATH="${RM_STUB}:${PATH}" STUB_REAL_RM="${REAL_RM}" run_split "${DC8}"
+if [ "${RC}" -eq 0 ] && gone "${DC8}/${A}" && present "${DC8}/offhost-${A}" \
+  && grep -qF "WARNING: removed the old backup ${DC8}/${A} but not its confirmation ${DC8}/offhost-${A}" <<< "${ERR}"; then
+  ok "a confirmation that cannot be removed: warning, exit 0"
+else bad "confirmation removal failure: rc=${RC} err=${ERR} files=$(find "${DC8}")"; fi
+
+if [ "${STUCK3}" -eq 0 ]; then
+  echo "skip - confirmations with a stuck backup or a read-only backup directory (running as root or the directory stays writable)"
+else
+  # the confirmation stays when its backup could not be removed
+  DC9="${SCRATCH}/c9"
+  mk_stuck "${DC9}" "${A}" "${OLD}"
+  : > "${DC9}/offhost-${A}"
+  run_split "${DC9}"
+  if [ "${RC}" -eq 2 ] && present "${DC9}/${A}" "${DC9}/offhost-${A}"; then
+    ok "a confirmed backup that rm cannot remove keeps its confirmation, exit 2"
+  else bad "stuck confirmed backup: rc=${RC} err=${ERR} files=$(find "${DC9}")"; fi
+
+  # the record cannot be written (the hook confirms, then locks the directory):
+  # the confirmation alone is not acted on, because it would go with its backup
+  # and leave no sign of the scheme
+  DC10="${SCRATCH}/c10"
+  old_pairs "${DC10}"
+  : > "${HOOK_LOG}"
+  HOOK_MARK="${A}" HOOK_LOCK=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_split "${DC10}"
+  chmod 755 "${DC10}"
+  if [ "${RC}" -eq 1 ] \
+    && grep -qF "ERROR: cannot write ${DC10}/.offhost-confirmed, so retention removes no backup by rank or age" <<< "${ERR}" \
+    && present "${DC10}/${A}/postgres.sql.gz" "${DC10}/${A}/clickhouse_logs.native.gz" "${DC10}/${B}/postgres.sql.gz" "${DC10}/offhost-${A}" \
+    && gone "${DC10}/.offhost-confirmed"; then
+    ok "record not writable: exit 1, no old backup removed, not even the confirmed one"
+  else bad "record not writable: rc=${RC} err=${ERR} files=$(find "${DC10}")"; fi
+fi
+chmod -R u+rwx "${SCRATCH}" 2>/dev/null
+
+# --- 6k. free space before the dumps ---------------------------------------------
+# A stub df reports STUB_DF_AVAIL KiB (or the whole line STUB_DF_LINE).
+DF_STUB="${SCRATCH}/dfstub"
+mkdir -p "${DF_STUB}"
+cat > "${DF_STUB}/df" <<'DFSTUB'
+#!/usr/bin/env bash
+[ -z "${STUB_DF_FAIL:-}" ] || exit 1
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "${STUB_DF_LINE:-/dev/stub 100000000 1 ${STUB_DF_AVAIL:-0} 1% /}"
+DFSTUB
+chmod +x "${DF_STUB}/df"
+# nothing_done <dir>: the run wrote no dump, removed nothing and ran no hook
+nothing_done() {
+  [ "$(find "$1" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*_[0-9]*' | wc -l | tr -d ' ')" = "1" ] \
+    && present "$1/${A}/postgres.sql.gz" \
+    && ! grep -q " exec " "${STUB_LOG}" && [ ! -s "${HOOK_LOG}" ]
+}
+# label | what expects copies | BACKUP_MIN_FREE_MB (- = not set) | KiB available | outcome
+n=0
+while IFS='|' read -r label scheme floor avail want; do
+  n=$((n + 1))
+  DS="${SCRATCH}/s${n}"
+  mk_backup "${DS}" "${A}" "${OLD}"
+  hook=""
+  case "${scheme}" in
+    hook) hook="${HOOK}" ;;
+    confirmation) : > "${DS}/offhost-${B}" ;;
+    record) : > "${DS}/.offhost-confirmed" ;;
+    directory) mkdir "${DS}/offhost-${B}" ;;
+    none) ;;
+  esac
+  : > "${HOOK_LOG}"
+  : > "${STUB_LOG}"
+  env_floor=(-u BACKUP_MIN_FREE_MB)
+  [ "${floor}" = "-" ] || env_floor=("BACKUP_MIN_FREE_MB=${floor}")
+  OUT="$(env "${env_floor[@]}" PATH="${DF_STUB}:${PATH}" STUB_DF_AVAIL="${avail}" BACKUP_OFFHOST_HOOK="${hook}" \
+    bash "${BACKUP_SH}" "${DS}" 2>&1)"
+  RC=$?
+  if [ "${want}" = refused ]; then
+    shown="${floor}"
+    case "${floor}" in -|'') shown=1024 ;; esac
+    if [ "${RC}" -eq 1 ] && nothing_done "${DS}" \
+      && grep -qF "ERROR: not enough free space in ${DS}: BACKUP_MIN_FREE_MB is ${shown} MB, ${avail} KB available" <<< "${OUT}"; then
+      ok "free space, ${label}: refused before any dump"
+    else bad "free space, ${label}: rc=${RC} out=${OUT} files=$(find "${DS}")"; fi
+  else
+    if [ "${RC}" -eq 0 ] && grep -q " exec " "${STUB_LOG}" && grep -qF "Backup complete" <<< "${OUT}"; then
+      ok "free space, ${label}: the backup runs"
+    else bad "free space, ${label}: rc=${RC} out=${OUT}"; fi
+  fi
+done <<'ROWS'
+hook, one KiB under the default|hook|-|1048575|refused
+hook, exactly the default|hook|-|1048576|runs
+empty value means the default|hook||1048575|refused
+confirmation, no hook|confirmation|-|1048575|refused
+record, no hook|record|-|1048575|refused
+directory under a confirmation name|directory|-|1048575|refused
+no hook, no confirmation|none|-|1|runs
+0 turns the check off|hook|0|1|runs
+leading zero is decimal, under|hook|08|8191|refused
+leading zero is decimal, enough|hook|08|8192|runs
+own value, under|hook|2048|2097151|refused
+ROWS
+
+# label | the df line | outcome: the backup runs, or the message
+while IFS='|' read -r label line want; do
+  n=$((n + 1))
+  DS="${SCRATCH}/s${n}"
+  mk_backup "${DS}" "${A}" "${OLD}"
+  : > "${HOOK_LOG}"
+  PATH="${DF_STUB}:${PATH}" STUB_DF_LINE="${line}" BACKUP_OFFHOST_HOOK="${HOOK}" run_backup "df" "${DS}"
+  if [ "${want}" = runs ]; then
+    if [ "${RC}" -eq 0 ] && grep -qF "Backup complete" <<< "${OUT}"; then ok "df output, ${label}: the backup runs"
+    else bad "df output, ${label}: rc=${RC} out=${OUT}"; fi
+  else
+    if [ "${RC}" -eq 1 ] && nothing_done "${DS}" && grep -qF "${want}" <<< "${OUT}"; then
+      ok "df output, ${label}: refused before any dump"
+    else bad "df output, ${label}: rc=${RC} out=${OUT}"; fi
+  fi
+done <<'ROWS'
+spaces in the device and mount point|//u@nas/My Share 4000000 5 2000000 1% /Volumes/My Backups|runs
+spaces, little space|//u@nas/My Share 4000000 5 7 1% /Volumes/My Backups|7 KB available
+no size columns|/dev/stub unavailable|df reported no available size
+ROWS
+DS="${SCRATCH}/s-dffail"
+mk_backup "${DS}" "${A}" "${OLD}"
+: > "${HOOK_LOG}"
+PATH="${DF_STUB}:${PATH}" STUB_DF_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup dffail "${DS}"
+if [ "${RC}" -eq 1 ] && nothing_done "${DS}" && grep -qF "cannot read the free space of ${DS}: df failed" <<< "${OUT}"; then
+  ok "df fails: refused before any dump"
+else bad "df fails: rc=${RC} out=${OUT}"; fi
+
+# the output of this host's real df is understood
+DS="${SCRATCH}/s-realdf"
+BACKUP_MIN_FREE_MB=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup realdf "${DS}"
+if [ "${RC}" -eq 0 ]; then ok "free space: the real df output is read"
+else bad "real df: rc=${RC} out=${OUT}"; fi
+
+# an invalid limit is refused, with or without a hook, before docker is called
+for value in abc -1 1.5 14d 1000000 ' 3' '3 '; do
+  n=$((n + 1))
+  DS="${SCRATCH}/s${n}"
+  BACKUP_MIN_FREE_MB="${value}" run_backup badfloor "${DS}"
+  if [ "${RC}" -eq 1 ] && [ ! -d "${DS}" ] && [ ! -s "${STUB_LOG}" ] \
+    && grep -qF "BACKUP_MIN_FREE_MB must be a whole number of MB from 0 to 999999, got '${value}'" <<< "${OUT}"; then
+    ok "BACKUP_MIN_FREE_MB '${value}': refused before anything runs"
+  else bad "BACKUP_MIN_FREE_MB '${value}': rc=${RC} out=${OUT}"; fi
+done
 
 # --- 7. mkdir failures other than a collision -----------------------------------
 # A backup path that exists gets the collision message (covered in 4b). Any other
