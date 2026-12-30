@@ -188,7 +188,7 @@ note_confirmations() {
 }
 note_confirmations
 
-# Where copies are expected, do not start a dump that could fill the disk the
+# Where copies are expected, do not start a dump on a nearly full disk, which the
 # datastores may share: unconfirmed backups pile up while the copy fails.
 if { [ -n "${OFFHOST_HOOK}" ] || [ "${CONFIRMATIONS_IN_USE}" -eq 1 ]; } \
   && [ "$((10#${MIN_FREE_MB}))" -gt 0 ]; then
