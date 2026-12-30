@@ -53,7 +53,8 @@ umask 077
 # which this script writes when it sees such an entry. From then on a backup due
 # for removal that has no confirmation stays and is named on stderr. A directory,
 # a symbolic link or anything else under such a name confirms nothing. A
-# confirmation is removed only after its backup was removed. The record stays,
+# confirmation is removed only after its backup was removed, also when what was
+# left of that backup goes as a stale incomplete directory. The record stays,
 # so the scheme does not end with the last confirmation: to end it, delete the
 # record and every offhost- entry. When the record cannot be written, no backup
 # is removed by rank or age and the run exits 1. The record and the plain
@@ -200,7 +201,7 @@ if { [ -n "${OFFHOST_HOOK}" ] || [ "${CONFIRMATIONS_IN_USE}" -eq 1 ]; } \
   [[ "${AVAILABLE_KB}" =~ ^[0123456789]+$ ]] \
     || fail "cannot read the free space of ${BACKUP_DIR}: df reported no available size"
   if [ "${AVAILABLE_KB}" -lt "$((10#${MIN_FREE_MB} * 1024))" ]; then
-    fail "not enough free space in ${BACKUP_DIR}: BACKUP_MIN_FREE_MB is ${MIN_FREE_MB} MB, ${AVAILABLE_KB} KB available; no dump is written and no old backup removed: free space and run again"
+    fail "not enough free space in ${BACKUP_DIR}: BACKUP_MIN_FREE_MB is ${MIN_FREE_MB} MB, ${AVAILABLE_KB} KB available; no dump is written and no old backup removed. Free space and run again: by hand, only a backup with an offhost- file is safe to delete; a lower BACKUP_MIN_FREE_MB for one run lets retention remove the backups that are due, with confirmations in use only the confirmed ones"
   fi
 fi
 
@@ -398,6 +399,12 @@ if [ "${#STALE_INCOMPLETE[@]}" -gt 0 ]; then
     entry="${BACKUP_DIR}/${entry_name}"
     if rm -rf -- "${entry}"; then
       echo "[backup] Removed the stale incomplete backup directory ${entry}"
+      # A confirmed backup that became incomplete leaves its confirmation behind.
+      # Without the record that file may be the only sign of the scheme: it stays.
+      marker="${BACKUP_DIR}/offhost-${entry_name}"
+      if [ "${RECORD_FAILED}" -eq 0 ] && [ -f "${marker}" ] && [ ! -L "${marker}" ] && ! rm -f -- "${marker}"; then
+        echo "[backup] WARNING: removed the stale incomplete backup directory ${entry} but not its confirmation ${marker}" >&2
+      fi
     else
       echo "[backup] WARNING: could not remove the stale incomplete backup directory ${entry}" >&2
       RETENTION_FAILED=$((RETENTION_FAILED + 1))

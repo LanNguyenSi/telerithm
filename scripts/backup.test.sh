@@ -1041,10 +1041,19 @@ RECENT_STAMP="$(days_ago 1)"
 DH1="${SCRATCH}/h1"
 mkdir -p "${DH1}"
 for i in 01 02 03 04 05 06 07 08 09 10 11 12; do mk_backup "${DH1}" "200101${i}_000000" "${RECENT_STAMP}"; done
-HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_backup hookfail_count "${DH1}"
-if [ "${RC}" -eq 1 ] && [ "$(valid_count "${DH1}")" = "13" ]; then
-  ok "hook fails: no backup is removed by rank either"
-else bad "hook fail, count rule: rc=${RC} valid=$(valid_count "${DH1}") out=${OUT}"; fi
+ERRF="${SCRATCH}/stderr.txt"
+# run_split <backup_dir>: runs backup.sh with stdout in OUT and stderr in ERR
+run_split() {
+  : > "${STUB_LOG}"
+  OUT="$(bash "${BACKUP_SH}" "$1" 2>"${ERRF}")"
+  RC=$?
+  ERR="$(cat "${ERRF}")"
+}
+HOOK_FAIL=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_split "${DH1}"
+if [ "${RC}" -eq 1 ] && [ "$(valid_count "${DH1}")" = "13" ] \
+  && grep -qF "ERROR: off-host hook failed" <<< "${ERR}"; then
+  ok "hook fails: no backup is removed by rank either, the error is on stderr"
+else bad "hook fail, count rule: rc=${RC} valid=$(valid_count "${DH1}") out=${OUT} err=${ERR}"; fi
 
 # a confirmed backup stays too, with its confirmation
 DH2="${SCRATCH}/h2"
@@ -1084,14 +1093,6 @@ chmod -R u+rwx "${SCRATCH}" 2>/dev/null
 # removed.
 A=20010101_000000
 B=20010102_000000
-ERRF="${SCRATCH}/stderr.txt"
-# run_split <backup_dir>: runs backup.sh with stdout in OUT and stderr in ERR
-run_split() {
-  : > "${STUB_LOG}"
-  OUT="$(bash "${BACKUP_SH}" "$1" 2>"${ERRF}")"
-  RC=$?
-  ERR="$(cat "${ERRF}")"
-}
 # old_pairs <dir>: the two backups A and B, both older than 10 days
 old_pairs() { mk_backup "$1" "${A}" "${OLD}"; mk_backup "$1" "${B}" "${OLD}"; }
 # kept_named <dir> <name>: stderr names the backup as kept for want of a confirmation
@@ -1232,6 +1233,31 @@ if [ "${RC}" -eq 0 ] && gone "${DC8}/${A}" && present "${DC8}/offhost-${A}" \
   ok "a confirmation that cannot be removed: warning, exit 0"
 else bad "confirmation removal failure: rc=${RC} err=${ERR} files=$(find "${DC8}")"; fi
 
+# a stale incomplete directory (what is left of a backup) takes its plain
+# confirmation with it, and nothing else that stands under that name
+for kind in file directory symlink-to-file; do
+  DC11="${SCRATCH}/c11-${kind}"
+  mkdir -p "${DC11}/${A}"
+  : > "${DC11}/${A}/postgres.sql.gz"
+  touch -t "${OLD}" "${DC11}/${A}"
+  put "${kind}" "${DC11}/offhost-${A}"
+  run_split "${DC11}"
+  if [ "${RC}" -eq 0 ] && gone "${DC11}/${A}" && present "${DC11}/.offhost-confirmed" \
+    && ! grep -q "WARNING" <<< "${ERR}" \
+    && if [ "${kind}" = file ]; then gone "${DC11}/offhost-${A}"; else present "${DC11}/offhost-${A}"; fi; then
+    ok "stale incomplete directory with a ${kind} under its confirmation name: the directory goes, only a plain file with it"
+  else bad "stale with ${kind}: rc=${RC} err=${ERR} files=$(find "${DC11}")"; fi
+done
+DC12="${SCRATCH}/c12"
+mkdir -p "${DC12}/${A}"
+touch -t "${OLD}" "${DC12}/${A}"
+: > "${DC12}/offhost-${A}"
+PATH="${RM_STUB}:${PATH}" STUB_REAL_RM="${REAL_RM}" run_split "${DC12}"
+if [ "${RC}" -eq 0 ] && gone "${DC12}/${A}" && present "${DC12}/offhost-${A}" \
+  && grep -qF "WARNING: removed the stale incomplete backup directory ${DC12}/${A} but not its confirmation ${DC12}/offhost-${A}" <<< "${ERR}"; then
+  ok "stale incomplete directory whose confirmation cannot be removed: warning, exit 0"
+else bad "stale confirmation removal failure: rc=${RC} err=${ERR} files=$(find "${DC12}")"; fi
+
 if [ "${STUCK3}" -eq 0 ]; then
   echo "skip - confirmations with a stuck backup or a read-only backup directory (running as root or the directory stays writable)"
 else
@@ -1243,6 +1269,38 @@ else
   if [ "${RC}" -eq 2 ] && present "${DC9}/${A}" "${DC9}/offhost-${A}"; then
     ok "a confirmed backup that rm cannot remove keeps its confirmation, exit 2"
   else bad "stuck confirmed backup: rc=${RC} err=${ERR} files=$(find "${DC9}")"; fi
+
+  # a stale incomplete directory rm cannot remove keeps its confirmation
+  DC13="${SCRATCH}/c13"
+  mkdir -p "${DC13}/${A}"
+  : > "${DC13}/${A}/postgres.sql.gz.partial"
+  chmod 555 "${DC13}/${A}"
+  touch -t "${OLD}" "${DC13}/${A}"
+  : > "${DC13}/offhost-${A}"
+  run_split "${DC13}"
+  if [ "${RC}" -eq 2 ] && present "${DC13}/${A}" "${DC13}/offhost-${A}"; then
+    ok "a stale incomplete directory that rm cannot remove keeps its confirmation, exit 2"
+  else bad "stuck stale directory with a confirmation: rc=${RC} err=${ERR} files=$(find "${DC13}")"; fi
+
+  # without the record (the write failed, the directory is writable again when
+  # the stale directory goes) the confirmation is the only sign: it stays
+  UNLOCK_STUB="${SCRATCH}/unlockstub"
+  mkdir -p "${UNLOCK_STUB}"
+  cat > "${UNLOCK_STUB}/rm" <<'UNLOCKSTUB'
+#!/usr/bin/env bash
+chmod 755 "$(dirname "${!#}")"
+exec "${STUB_REAL_RM}" "$@"
+UNLOCKSTUB
+  chmod +x "${UNLOCK_STUB}/rm"
+  DC14="${SCRATCH}/c14"
+  mkdir -p "${DC14}/${A}"
+  touch -t "${OLD}" "${DC14}/${A}"
+  : > "${HOOK_LOG}"
+  PATH="${UNLOCK_STUB}:${PATH}" STUB_REAL_RM="${REAL_RM}" HOOK_MARK="${A}" HOOK_LOCK=1 BACKUP_OFFHOST_HOOK="${HOOK}" run_split "${DC14}"
+  chmod 755 "${DC14}"
+  if [ "${RC}" -eq 1 ] && gone "${DC14}/${A}" "${DC14}/.offhost-confirmed" && present "${DC14}/offhost-${A}"; then
+    ok "record not writable: a stale incomplete directory goes, its confirmation stays"
+  else bad "stale directory without a record: rc=${RC} err=${ERR} files=$(find "${DC14}")"; fi
 
   # the record cannot be written (the hook confirms, then locks the directory):
   # the confirmation alone is not acted on, because it would go with its backup
@@ -1303,7 +1361,8 @@ while IFS='|' read -r label scheme floor avail want; do
     shown="${floor}"
     case "${floor}" in -|'') shown=1024 ;; esac
     if [ "${RC}" -eq 1 ] && nothing_done "${DS}" \
-      && grep -qF "ERROR: not enough free space in ${DS}: BACKUP_MIN_FREE_MB is ${shown} MB, ${avail} KB available" <<< "${OUT}"; then
+      && grep -qF "ERROR: not enough free space in ${DS}: BACKUP_MIN_FREE_MB is ${shown} MB, ${avail} KB available" <<< "${OUT}" \
+      && grep -qF "by hand, only a backup with an offhost- file is safe to delete; a lower BACKUP_MIN_FREE_MB for one run lets retention remove" <<< "${OUT}"; then
       ok "free space, ${label}: refused before any dump"
     else bad "free space, ${label}: rc=${RC} out=${OUT} files=$(find "${DS}")"; fi
   else
@@ -1323,6 +1382,7 @@ no hook, no confirmation|none|-|1|runs
 leading zero is decimal, under|hook|08|8191|refused
 leading zero is decimal, enough|hook|08|8192|runs
 own value, under|hook|2048|2097151|refused
+smallest limit, one KiB under|hook|1|1023|refused
 ROWS
 
 # label | the df line | outcome: the backup runs, or the message
@@ -1343,6 +1403,7 @@ while IFS='|' read -r label line want; do
 done <<'ROWS'
 spaces in the device and mount point|//u@nas/My Share 4000000 5 2000000 1% /Volumes/My Backups|runs
 spaces, little space|//u@nas/My Share 4000000 5 7 1% /Volumes/My Backups|7 KB available
+a percent word in the device name|//u@nas/Team Drive at 100 50% full 4000000 5 2000000 1% /Volumes/My Backups|runs
 no size columns|/dev/stub unavailable|df reported no available size
 ROWS
 DS="${SCRATCH}/s-dffail"
