@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2027-01-01T06:15:33Z, re-stamp of `clickhouse-retention-and-memory-limits.md` and `compose-file-topology-and-drift.md` after a `CHANGELOG.md` entry on lockfile updates (`minimatch`, `brace-expansion`); no claim rests on that entry and none changed.
+
 - 2026-12-30T07:18:05Z, the backup script runs its copy hook before retention and keeps backups without a confirmation once confirmations are in use (`scripts/backup.sh`, `DEPLOYMENT.md`, `CHANGELOG.md`): the dump still covers the `logs` table only, and the claims on schema changes, users, compose files and migrations rest on sections the change does not touch. Re-stamped: clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md.
 
 - 2026-12-29T09:12:05Z, the issue list, the single issue and the incident timeline give a person's address to writing roles only (`backend/src/api/rest/router.ts`, `docs/api.md`, `CHANGELOG.md`): the claims on who may read what follow the change, the others rest on routes and sections it does not touch, and line references follow. Re-stamped: alert-evaluation-and-incident-lifecycle.md, api-authz-and-team-scoping.md, clickhouse-retention-and-memory-limits.md, compose-file-topology-and-drift.md, ingestion-pipeline.md, nlq-pipeline.md, notification-delivery-trust-boundary.md.
